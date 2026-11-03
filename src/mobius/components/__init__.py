@@ -157,6 +157,8 @@ __all__ = [
     "YouTuVLProjector",
     "YouTuVLVisionEncoder",
     "apply_rms_norm",
+    "ProportionalRope",
+    "Float32SiLU",
     "apply_rotary_pos_emb",
     "build_packed_token_offset",
     "create_attention_bias",
@@ -171,7 +173,7 @@ __all__ = [
     "siglip2_naflex_attention_mask",
 ]
 
-from mobius.components._activations import SiLU, get_activation
+from mobius.components._activations import Float32SiLU, SiLU, get_activation
 from mobius.components._attention import (
     Attention,
     FusedQKVAttention,
@@ -464,7 +466,11 @@ from mobius.components._rms_norm import (
     ScaleFreeRMSNorm,
     apply_rms_norm,
 )
-from mobius.components._rotary_embedding import apply_rotary_pos_emb, initialize_rope
+from mobius.components._rotary_embedding import (
+    ProportionalRope,
+    apply_rotary_pos_emb,
+    initialize_rope,
+)
 from mobius.components._sanm_attention import (
     SANMFFN as SANMFFN,
 )
