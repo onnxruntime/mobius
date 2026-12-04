@@ -748,6 +748,25 @@ _REGISTRATIONS: dict[str, ModelRegistration] = {
     "qwen3_5_moe": ModelRegistration(Qwen35MoECausalLMModel),
     "qwen3_moe": ModelRegistration(MoECausalLMModel),
     "qwen3_next": ModelRegistration(Qwen3NextCausalLMModel),
+    # transformers c7dbc44: Qwen4Moe subclasses Qwen4Exp without changing the math.
+    "qwen4_moe": ModelRegistration(
+        Qwen4ExpForConditionalGeneration,
+        task="qwen4-exp-vision-language",
+        config_class=Qwen4ExpConfig,
+        test_model_id="Qwen/Qwen4-35B-A3B",
+        test_revision="849378c8db0d4537b7c6731738147378729d8920",
+        family="qwen",
+        variant="multimodal+moe+gdn+qsa+ple",
+    ),
+    "qwen4_moe_text": ModelRegistration(
+        Qwen4ExpCausalLMModel,
+        task="qwen4-exp-text-generation",
+        config_class=Qwen4ExpConfig,
+        test_model_id="Qwen/Qwen4-35B-A3B",
+        test_revision="849378c8db0d4537b7c6731738147378729d8920",
+        family="qwen",
+        variant="moe+gdn+qsa+ple",
+    ),
     "qwen4_exp": ModelRegistration(
         Qwen4ExpForConditionalGeneration,
         task="qwen4-exp-vision-language",
@@ -1207,6 +1226,8 @@ _TEXT_ONLY_MODEL_TYPE: dict[str, str] = {
     # text_only=True selects the same exact decoder without the vision stages.
     "qwen4_exp": "qwen4_exp_text",
     "qwen4_exp_text": "qwen4_exp_text",
+    "qwen4_moe": "qwen4_moe_text",
+    "qwen4_moe_text": "qwen4_moe_text",
 }
 
 

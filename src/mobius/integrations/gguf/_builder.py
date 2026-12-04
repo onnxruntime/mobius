@@ -6857,11 +6857,6 @@ def build_from_gguf(
 
     lossless_packed = flags.experimental_opset29 and keep_quantized
     if mmproj is not None:
-        if lossless_packed:
-            raise ValueError(
-                "Lossless opset29 GGUF companion-projector packaging is not implemented. "
-                "Text-only lossless export is available; no requantized fallback is allowed."
-            )
         if reuse_gguf_weights:
             raise ValueError(
                 "reuse_gguf_weights=True does not yet support multimodal/mmproj packages."
@@ -6871,15 +6866,27 @@ def build_from_gguf(
         from mobius.integrations.gguf._mmproj import build_vlm_from_gguf
 
         parsed_source = {"_text_gguf_model": _gguf_model} if _gguf_model is not None else {}
-        pkg = build_vlm_from_gguf(
-            gguf_path,
-            mmproj,
-            dtype=dtype,
-            execution_provider=execution_provider,
-            image_token_id=image_token_id,
-            keep_quantized=keep_quantized,
-            **parsed_source,
-        )
+        if lossless_packed:
+            from mobius.integrations.gguf._qwen4_moe import build_qwen4_vlm
+
+            pkg = build_qwen4_vlm(
+                gguf_path,
+                mmproj,
+                dtype=dtype,
+                execution_provider=execution_provider,
+                image_token_id=image_token_id,
+                text_source=_gguf_model,
+            )
+        else:
+            pkg = build_vlm_from_gguf(
+                gguf_path,
+                mmproj,
+                dtype=dtype,
+                execution_provider=execution_provider,
+                image_token_id=image_token_id,
+                keep_quantized=keep_quantized,
+                **parsed_source,
+            )
         from mobius.integrations.gguf._arch_registry import get_arch_spec
         from mobius.integrations.gguf._component_export import (
             attach_tokenizer_export_report,
@@ -7466,13 +7473,20 @@ def build_from_gguf(
     config._gguf_nextn_predict_layers = mtp_predict_layers
     config._gguf_mtp_block_indices = mtp_block_indices
     emit_mtp_head = has_mtp_head(config)
+    if gguf_arch == "qwen4exp" and mtp_block_indices:
+        from mobius.models.qwen4_mtp import Qwen4MTPSeedModel
+        from mobius.tasks._qwen4_mtp import Qwen4MTPSeedTask
+
+        module_class = Qwen4MTPSeedModel
+        resolved_task = Qwen4MTPSeedTask()
+        emit_mtp_head = True
     if has_mtp_head(config) and static_cache:
         raise ValueError(
             "static_cache=True cannot represent the GGUF MTP head's independent "
             "dynamic concat-grow KV cache; refusing to silently omit the sidecar"
         )
 
-    if emit_mtp_head:
+    if emit_mtp_head and gguf_arch != "qwen4exp":
         config.output_final_hidden_state = True
         seed_index = int(config.num_hidden_layers) - 1
         existing = list(config.output_layer_indices or [])
@@ -7587,6 +7601,11 @@ def build_from_gguf(
     if lossless_packed:
         from mobius.integrations.gguf._packed import bind_packed_weights
 
+        name_mapper = None
+        if gguf_arch == "qwen4exp":
+            from mobius.integrations.gguf._qwen4_moe import qwen4_backbone_mapper
+
+            name_mapper = qwen4_backbone_mapper(config)
         bind_packed_weights(
             pkg,
             gguf_model,
@@ -7594,6 +7613,7 @@ def build_from_gguf(
             config,
             effective_norms=effective_norms,
             original_decay_paths=original_decay_paths,
+            name_mapper=name_mapper,
         )
         state_dict = {}
     elif preserve_quantization:
@@ -8127,6 +8147,11 @@ def _normalize_gguf_weights(
     """
     import torch
 
+    if gguf_arch == "qwen4exp":
+        from mobius.integrations.gguf._qwen4_moe import normalize_qwen4_weights
+
+        state_dict = normalize_qwen4_weights(state_dict, config)
+
     offset_norms = gguf_arch in _OFFSET_NORM_GGUF_ARCHS and not effective_norms
 
     result: dict[str, torch.Tensor] = {}
@@ -8270,7 +8295,19 @@ def _normalize_gguf_weights(
         # tensors the llama.cpp converter transforms.
         if (
             offset_norms
-            and key.endswith("norm.weight")
+            and (
+                key.endswith("norm.weight")
+                or (
+                    gguf_arch == "qwen4exp"
+                    and key.endswith(
+                        (
+                            ".ple.norm_key.weight",
+                            ".ple.norm_query.weight",
+                            ".ple.norm_conv.weight",
+                        )
+                    )
+                )
+            )
             and not key.endswith(".linear_attn.norm.weight")
         ):
             result[key] = value - 1.0

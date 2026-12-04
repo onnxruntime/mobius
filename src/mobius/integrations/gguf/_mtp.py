@@ -301,6 +301,13 @@ def mtp_architecture_capabilities() -> MappingProxyType[str, MtpArchitectureCapa
 def validate_mtp_tensor_contract(gguf_model) -> None:
     """Reject unsupported or incomplete MTP metadata/tensors before graph construction."""
     architecture = gguf_model.architecture
+    if architecture == "qwen4exp":
+        # Qwen4's grouped hidden norm and head mixer are not the Qwen3.5 NextN ABI.
+        # Its architecture validator checks the complete physical tensor closure.
+        from mobius.integrations.gguf._qwen4_exp import validate_qwen4exp_tensor_contract
+
+        validate_qwen4exp_tensor_contract(gguf_model, source="Qwen4 MTP")
+        return
     metadata = gguf_model.metadata
     tensor_names = set(gguf_model.tensor_names)
     exact_key = f"{architecture}.nextn_predict_layers"
@@ -642,6 +649,10 @@ def build_mtp_head_from_gguf(
     mtp_blocks = getattr(config, "_gguf_mtp_block_indices", None)
     if not mtp_blocks:
         return None
+    if gguf_model.architecture == "qwen4exp" and lossless_packed:
+        from mobius.integrations.gguf._qwen4_moe import build_qwen4_mtp
+
+        return build_qwen4_mtp(gguf_model, config, execution_provider=execution_provider)
     validate_mtp_tensor_contract(gguf_model)
     if len(mtp_blocks) != 1:
         raise ValueError(

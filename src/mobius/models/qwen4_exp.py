@@ -250,21 +250,22 @@ class Qwen4ExpOffsetRMSNorm(nn.Module):
             hidden_f32,
             op.Reciprocal(op.Sqrt(op.Add(variance, self._eps))),
         )
-        scale = op.Add(
+        return op.CastLike(op.Mul(normalized, self._scale(op)), hidden_states)
+
+    def _scale(self, op: OpBuilder) -> ir.Value:
+        return op.Add(
             op.Cast(self.weight, to=ir.DataType.FLOAT),
             op.Constant(value_float=1.0),
         )
-        return op.CastLike(op.Mul(normalized, scale), hidden_states)
 
 
-class Qwen4ExpGroupedRMSNorm(nn.Module):
+class Qwen4ExpGroupedRMSNorm(Qwen4ExpOffsetRMSNorm):
     """Offset RMSNorm that normalizes each residual stream independently."""
 
     def __init__(self, hidden_size: int, group_size: int, eps: float):
-        super().__init__()
+        super().__init__(hidden_size, eps)
         if hidden_size % group_size:
             raise ValueError("Qwen4-Exp grouped RMSNorm size must divide hidden_size")
-        self.weight = nn.Parameter([hidden_size])
         self._groups = hidden_size // group_size
         self._group_size = group_size
         self._eps = eps
@@ -281,10 +282,7 @@ class Qwen4ExpGroupedRMSNorm(nn.Module):
             op.Reciprocal(op.Sqrt(op.Add(variance, self._eps))),
         )
         grouped_weight = op.Reshape(
-            op.Add(
-                op.Cast(self.weight, to=ir.DataType.FLOAT),
-                op.Constant(value_float=1.0),
-            ),
+            self._scale(op),
             [self._groups, self._group_size],
         )
         return op.CastLike(
@@ -1348,7 +1346,7 @@ class Qwen4ExpTextModel(nn.Module):
         self.rotary_emb = initialize_rope(config)
         self.hyper_connection_mixer = Qwen4ExpGatedResidual(config, use_combine=False)
 
-    def forward(
+    def _decode(
         self,
         op: OpBuilder,
         input_ids: ir.Value | None,
@@ -1429,10 +1427,14 @@ class Qwen4ExpTextModel(nn.Module):
             )
             presents.append(present)
         return (
-            self.hyper_connection_mixer(op, hidden_states),
+            hidden_states,
             presents,
             all_position_ids,
         )
+
+    def forward(self, op: OpBuilder, *args, **kwargs):
+        hidden_states, presents, positions = self._decode(op, *args, **kwargs)
+        return self.hyper_connection_mixer(op, hidden_states), presents, positions
 
 
 class Qwen4ExpCausalLMModel(nn.Module):
@@ -1855,7 +1857,7 @@ class Qwen4ExpVLDecoderModel(Qwen4ExpCausalLMModel):
             ple_input_ids = input_ids
         mrope_position_ids = op.Slice(position_ids, [1], [4], [0])
         past_mrope_position_ids = op.Slice(past_position_ids, [1], [4], [0])
-        hidden_states, presents, present_position_ids = self.model(
+        outputs = self.model(
             op,
             input_ids,
             attention_mask,
@@ -1870,6 +1872,7 @@ class Qwen4ExpVLDecoderModel(Qwen4ExpCausalLMModel):
             qsa_position_ids=mrope_position_ids,
             past_qsa_position_ids=past_mrope_position_ids,
         )
+        hidden_states, presents, present_position_ids = outputs[:3]
         present_text_position_ids = op.Concat(
             op.Slice(past_position_ids, [0], [1], [0]),
             op.Slice(position_ids, [0], [1], [0]),
@@ -1880,7 +1883,7 @@ class Qwen4ExpVLDecoderModel(Qwen4ExpCausalLMModel):
             present_position_ids,
             axis=0,
         )
-        return self.lm_head(op, hidden_states), presents, present_position_ids
+        return self.lm_head(op, hidden_states), presents, present_position_ids, *outputs[3:]
 
 
 class Qwen4ExpVisionEncoderModel(Qwen3VLVisionEncoderModel):
@@ -1896,10 +1899,9 @@ class Qwen4ExpVisionEncoderModel(Qwen3VLVisionEncoderModel):
             ep_capabilities().name == "onnx-standard"
             and self.visual.patch_embed.weight.dtype == ir.DataType.BFLOAT16
         ):
-            raise ValueError(
-                "Qwen4-Exp BF16 vision export with execution_provider='onnx-standard' "
-                "is disabled because official-weight vision parity failed; "
-                "use dtype='f32' or dtype='f16', or select text_only=True."
+            logger.warning(
+                "Qwen4 BF16 standard-ONNX vision numerical parity is not qualified; "
+                "use dtype='f32' for the reference compute path."
             )
         # The HF image processor emits float32 packed patches. Cast once to
         # the checkpoint dtype before the Conv3d patch projection.

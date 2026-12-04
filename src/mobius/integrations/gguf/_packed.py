@@ -87,6 +87,7 @@ def use_original_gguf_norms(module, architecture: str) -> bool:
         _OFFSET_NORM_GGUF_ARCHS,
         _replace_child_module,
     )
+    from mobius.models.qwen4_exp import Qwen4ExpGroupedRMSNorm, Qwen4ExpOffsetRMSNorm
 
     if architecture not in _OFFSET_NORM_GGUF_ARCHS:
         return False
@@ -100,12 +101,32 @@ def use_original_gguf_norms(module, architecture: str) -> bool:
             )
             return op.CastLike(result, hidden_states)
 
+    class EffectiveQwen4Norm(Qwen4ExpOffsetRMSNorm):
+        def _scale(self, op):
+            return op.Cast(self.weight, to=ir.DataType.FLOAT)
+
+    class EffectiveQwen4GroupedNorm(Qwen4ExpGroupedRMSNorm):
+        def _scale(self, op):
+            return op.Cast(self.weight, to=ir.DataType.FLOAT)
+
     for name, child in list(module.named_modules()):
         if type(child) is OffsetRMSNorm:
             _replace_child_module(
                 module,
                 name,
                 EffectiveRMSNorm(int(child.weight.shape[0]), child.variance_epsilon),
+            )
+        elif type(child) is Qwen4ExpOffsetRMSNorm:
+            _replace_child_module(
+                module, name, EffectiveQwen4Norm(int(child.weight.shape[0]), child._eps)
+            )
+        elif type(child) is Qwen4ExpGroupedRMSNorm:
+            _replace_child_module(
+                module,
+                name,
+                EffectiveQwen4GroupedNorm(
+                    int(child.weight.shape[0]), child._group_size, child._eps
+                ),
             )
     return True
 

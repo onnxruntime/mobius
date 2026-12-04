@@ -54,6 +54,44 @@ pkg = build("meta-llama/Llama-3.2-1B", dtype="f16")
 pkg = build("meta-llama/Llama-3.2-1B", module_class=MyCustomModule)
 ```
 
+### Qwen4-35B-A3B
+
+The official `qwen4_moe`/`qwen4_moe_text` identities share the verified Qwen4-Exp
+decoder implementation, including QSA, DeltaNet, hyper-connections and sharded PLE:
+
+```python
+pkg = build(
+    "Qwen/Qwen4-35B-A3B",
+    revision="849378c8db0d4537b7c6731738147378729d8920",
+    execution_provider="onnx-standard",
+    text_only=True,
+)
+pkg.save("output/qwen4")
+```
+
+Omit `text_only=True` to export the image pipeline (`decoder`, `vision_encoder`,
+`embedding`). Native stacked safetensors experts and split engram tables use the
+normal streaming loader. This exports the ordinary HF forward path, not its
+unused training MTP parameters. Full-checkpoint runtime/precision qualification
+is separate from config compatibility and reduced numerical comparisons.
+For original-byte GGUF and its attached MTP block, see
+[`build_from_gguf()`](build_from_gguf.md#qwen4-35b-a3b).
+
+The GGUF route preserves fused DeltaNet/HC projections, stacked routed/shared
+experts, the combined PLE table and its trailing MTP block as original external
+bytes. Observed BF16, Q8_0 and UD variants use existing F32/F16/BF16, Q5_1, Q8_0,
+Q4_K/Q5_K/Q6_K and IQ1/IQ2/IQ3/IQ4 codecs; preset names mix codecs. Use the
+complete original split set, not standalone MTP or replacement engram assets.
+The same revision's `mmproj-F16.gguf` (or BF16/F32) adds images, not video.
+
+Dynamic state includes position history, DeltaNet recurrence/convolution, PLE
+convolution/context and QSA KV/indexer caches. The GGUF's single MTP block is
+attached as `package.mtp_head`; its seed is the unmixed HC-wide residual and its
+cache is independent of the decoder. Acceptance/rollback remain runtime-owned.
+This route requires ONNX opset-29 schemas and runtime kernels; export does not
+supply them. Pinned metadata, reduced numerical comparisons and saved package
+roundtrips do not qualify full-checkpoint inference or performance.
+
 ## Behavior
 
 1. Downloads the HuggingFace config via `transformers.AutoConfig`

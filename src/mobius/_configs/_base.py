@@ -1942,8 +1942,11 @@ class Qwen4ExpConfig(CausalLMConfig):
             allow_block_fp8_dense_fallback=True,
         )
         fields = _shallow_fields(base)
+        is_qwen4_moe = getattr(text, "model_type", None) == "qwen4_moe_text" or (
+            getattr(parent, "model_type", None) == "qwen4_moe"
+        )
         is_multimodal = (
-            getattr(parent, "model_type", None) == "qwen4_exp"
+            getattr(parent, "model_type", None) in {"qwen4_exp", "qwen4_moe"}
             and getattr(parent, "vision_config", None) is not None
         )
         if is_multimodal:
@@ -1969,7 +1972,7 @@ class Qwen4ExpConfig(CausalLMConfig):
                 "temporal_patch_size": 2,
                 "spatial_merge_size": 2,
                 "num_position_embeddings": 2304,
-                "out_hidden_size": 2560,
+                "out_hidden_size": base.hidden_size,
                 "hidden_act": "gelu_pytorch_tanh",
             }
             actual = {
@@ -1999,10 +2002,11 @@ class Qwen4ExpConfig(CausalLMConfig):
                 raise ValueError(
                     "Unsupported Qwen4-Exp vision variant: DeepStack must be disabled"
                 )
-            if base.hidden_size != 2560:
+            expected_hidden = 2048 if is_qwen4_moe else 2560
+            if base.hidden_size != expected_hidden:
                 raise ValueError(
                     "Unsupported Qwen4-Exp multimodal projection width: "
-                    f"expected text hidden_size 2560, got {base.hidden_size}"
+                    f"expected text hidden_size {expected_hidden}, got {base.hidden_size}"
                 )
         mamba_ssm_dtype = _resolve_dtype_value(getattr(text, "mamba_ssm_dtype", "float32"))
         if mamba_ssm_dtype is None:
@@ -2018,7 +2022,11 @@ class Qwen4ExpConfig(CausalLMConfig):
                 for value in layer_types
             ]
         fields.update(
-            model_type="qwen4_exp" if is_multimodal else "qwen4_exp_text",
+            model_type=(
+                ("qwen4_moe" if is_multimodal else "qwen4_moe_text")
+                if is_qwen4_moe
+                else ("qwen4_exp" if is_multimodal else "qwen4_exp_text")
+            ),
             layer_types=layer_types,
             hc_count=getattr(text, "hc_count", 4),
             hc_lowrank=getattr(text, "hc_lowrank", 320),

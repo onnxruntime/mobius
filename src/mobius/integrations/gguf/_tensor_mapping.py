@@ -1192,6 +1192,14 @@ _QWEN4EXP_MAPPING: dict[str, str] = {
     "blk.{bid}.hc_ffn_norm": "model.layers.{bid}.mlp_hyper_connection.hc_norm",
     "blk.{bid}.hc_ffn_inject": ("model.layers.{bid}.mlp_hyper_connection.block_inject_weight"),
     "blk.{bid}.attn_qkv": "model.layers.{bid}.linear_attn.in_proj_qkv",
+    "blk.{bid}.attn_qkv_gate": "model.layers.{bid}.linear_attn.in_proj_qkv_gate",
+    "blk.{bid}.ssm_beta_alpha": "model.layers.{bid}.linear_attn.in_proj_beta_alpha",
+    "blk.{bid}.hc_attn_down_inject": (
+        "model.layers.{bid}.attn_hyper_connection.input_mix_weight_down_inject"
+    ),
+    "blk.{bid}.hc_ffn_down_inject": (
+        "model.layers.{bid}.mlp_hyper_connection.input_mix_weight_down_inject"
+    ),
     "blk.{bid}.attn_gate": "model.layers.{bid}.linear_attn.in_proj_z",
     "blk.{bid}.ssm_beta": "model.layers.{bid}.linear_attn.in_proj_b",
     "blk.{bid}.ssm_alpha": "model.layers.{bid}.linear_attn.in_proj_a",

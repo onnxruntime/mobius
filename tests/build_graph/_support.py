@@ -26,6 +26,8 @@ _CHECKER_SKIP_MODELS: set[str] = {
     "qwen3_next",
     "qwen4_exp",
     "qwen4_exp_text",
+    "qwen4_moe",
+    "qwen4_moe_text",
     "Qwen4ExpForConditionalGeneration",
     "bamba",
     "granitemoehybrid",
