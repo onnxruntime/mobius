@@ -1584,7 +1584,9 @@ _SPECS: tuple[ProjectorSpec, ...] = (
         projector_type="qwen3vl_merger",
         enum_name="PROJECTOR_TYPE_QWEN3VL",
         modalities=_VISION_BASE,
-        target_architectures=frozenset({"qwen3vl", "qwen3vlmoe", "qwen35", "qwen35moe"}),
+        target_architectures=frozenset(
+            {"qwen3vl", "qwen3vlmoe", "qwen35", "qwen35moe", "qwen4exp"}
+        ),
         metadata=Support.SUPPORTED,
         tensor_map=Support.SUPPORTED,
         graph=Support.SUPPORTED,

@@ -362,6 +362,11 @@ CAUSAL_LM_CONFIGS: list[tuple[str, dict, bool]] = [
         dict(_TINY_QWEN4_EXP_OVERRIDES),
         True,
     ),
+    (
+        "qwen4_moe_text",
+        dict(_TINY_QWEN4_EXP_OVERRIDES),
+        False,
+    ),
     ("solar_open", {}, False),
     ("stablelm", {"partial_rotary_factor": 0.25}, True),
     (
@@ -3529,6 +3534,11 @@ def vl_overrides(model_type: str) -> dict:
         if mt == model_type:
             return dict(overrides)
     raise KeyError(f"No VL_CONFIGS entry for model_type {model_type!r}")
+
+
+VL_CONFIGS.append(
+    ("qwen4_moe", {**vl_overrides("qwen4_exp"), "model_type": "qwen4_moe"}, False)
+)
 
 
 # ---------------------------------------------------------------------------
