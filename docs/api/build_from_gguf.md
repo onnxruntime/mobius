@@ -26,8 +26,10 @@ Quantized target storage is requested by default. Use
 
 Enable `MOBIUS_EXPERIMENTAL_OPSET29=1`, retain `keep_quantized=True`, and select
 `execution_provider="onnx-standard"`. Save **beside the original GGUF file(s)**:
-Construction does not require installed opset-29 schemas. Checking and reference
-execution require ONNX with `DequantizePacked-29` and `GroupedMatMul-29` schemas.
+Most architectures do not require installed opset-29 schemas for construction;
+Qwen4's native grouped experts do. Checking and reference execution also require
+ONNX with `DequantizePacked-29`, `GroupedMatMul-29` and, for recurrent models,
+the independent-value-head `LinearAttention-29` schema.
 
 ```bash
 MOBIUS_EXPERIMENTAL_OPSET29=1 mobius build-gguf weights/model.gguf \
@@ -62,20 +64,48 @@ vision = build_mmproj_from_gguf(
 vision.save("weights")
 ```
 
-Other lossless projectors and paired `mmproj=` insertion are unsupported.
+Paired Qwen4 `mmproj=` insertion is supported as described below; other lossless
+projectors and paired architectures remain unsupported.
 MTP retains its architecture-specific sharing contract, one physical prediction
 block and independent dynamic cache; speculative acceptance policy is not included.
 
 Grouped dispatch covers ordinary/shared MLP experts, LFM2MoE and Flash-Next,
-not every specialized MoE. Unfused dequantization still needs full-bank workspace.
+not every specialized MoE. It uses standard `TopK` and `GroupedMatMul`;
+Flash-Next retains FP32 SiLU math in standard `Swish` before casting back to
+the model dtype. Decoding packed weights can still require full-bank workspace.
 Flash-Next uses the merged `LinearAttention-29` value-head ABI (onnx/onnx#8693);
 optional recurrence trajectories do not provide whole-model state rollback.
-The flag does **not** add runtime kernels. See the
+The flag does **not** add runtime kernels: successful schema checking or ONNX
+reference execution does not certify deployment in ONNX Runtime or any specific
+EP. See the
 [opset-29 survey](../gguf-capability-catalog.md#lossless-opset-29-survey).
 
 Former lossy affine/requantization routes now raise actionable errors when the
 flag is off. Exact legacy routes remain available. Explicit `--dequantize` is a
 separate float-storage choice, not source-byte preservation.
+
+## Qwen4-35B-A3B
+
+The [pinned Unsloth repository](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3ef64303abd0e81681d257437fc35d1ab0d49519)
+uses `qwen4exp` storage. Keep one **complete original split set**, including its engram shard:
+
+```python
+import os
+os.environ["MOBIUS_EXPERIMENTAL_OPSET29"] = "1"
+from mobius import build_from_gguf
+package = build_from_gguf(
+    "weights/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+    execution_provider="onnx-standard",
+)
+package.save("weights")
+```
+
+Original bytes and the attached `package.mtp_head` are preserved. Images are
+supported; video, standalone MTP and replacement engram imports are not.
+PLE uses the model's `qwen4exp.ple.eos_token_id` to reset its token history;
+the tokenizer can use a different generation stop token.
+See [Qwen4 contracts and official safetensors usage](build.md#qwen4-35b-a3b)
+for state/precision limitations. Full-checkpoint runtime inference is not qualified.
 
 ## Signature
 
@@ -108,7 +138,7 @@ def build_from_gguf(
 | `mmproj` | Companion projector GGUF for a registry-evidenced multimodal route. |
 | `image_token_id` | Processor-owned image placeholder ID for an `mmproj` package. |
 | `static_cache`, `max_seq_len` | Request a fixed-width KV cache and optionally set its length. |
-| `allow_dense_moe` | Opt in to a dense fallback for supported MoE imports. |
+| `allow_dense_moe` | Opt in to inefficient all-expert dense fallbacks (default `False`). Standard opset-29 grouped top-k dispatch does not require this opt-in; packed-bank decoding can still materialize the full weight bank. |
 | `reuse_gguf_weights` | Reuse compatible source tensor byte ranges in the saved package. |
 | `target_config` | Exact target configuration for a supported speculative draft model. |
 | `output_layer_indices` | Optional hidden-layer outputs to expose. |

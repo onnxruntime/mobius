@@ -42,6 +42,7 @@ from mobius._configs import (
     Lfm2Config,
     Lfm2MoeConfig,
     Lfm2VlConfig,
+    Lfm3Config,
     LongcatFlashConfig,
     Mamba2Config,
     MambaConfig,
@@ -236,6 +237,19 @@ CAUSAL_LM_CONFIGS: list[tuple[str, dict, bool]] = [
         True,
     ),
     (
+        "lfm3",
+        {
+            "_config_cls": Lfm3Config,
+            "num_hidden_layers": 3,
+            "layer_types": ["conv", "full_attention", "sliding_attention"],
+            "short_conv_kernel": 7,
+            "sliding_window": 8,
+            "rms_norm_eps": 1e-5,
+            "tie_word_embeddings": True,
+        },
+        True,
+    ),
+    (
         "lfm2_moe",
         {
             "_config_cls": Lfm2MoeConfig,
@@ -361,6 +375,11 @@ CAUSAL_LM_CONFIGS: list[tuple[str, dict, bool]] = [
         "qwen4_exp_text",
         dict(_TINY_QWEN4_EXP_OVERRIDES),
         True,
+    ),
+    (
+        "qwen4_moe_text",
+        dict(_TINY_QWEN4_EXP_OVERRIDES),
+        False,
     ),
     ("solar_open", {}, False),
     ("stablelm", {"partial_rotary_factor": 0.25}, True),
@@ -3529,6 +3548,11 @@ def vl_overrides(model_type: str) -> dict:
         if mt == model_type:
             return dict(overrides)
     raise KeyError(f"No VL_CONFIGS entry for model_type {model_type!r}")
+
+
+VL_CONFIGS.append(
+    ("qwen4_moe", {**vl_overrides("qwen4_exp"), "model_type": "qwen4_moe"}, False)
+)
 
 
 # ---------------------------------------------------------------------------

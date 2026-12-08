@@ -109,6 +109,8 @@ _ORT_GENAI_MODEL_TYPE: dict[str, str] = {
     "mistral": "mistral",
     "mistral3": "mistral3",
     "lfm2": "lfm2",
+    # LFM3 changes operator math, but retains LFM2's sparse KV + conv-state ABI.
+    "lfm3": "lfm2",
     "lfm2_vl": "lfm2_vl",
     # HunYuan-V1 dense / Hy-MT1.5 — generic decoder LLM type accepted by
     # ORT GenAI (see onnxruntime-genai/src/models/model_type.h LLM list).
@@ -150,6 +152,7 @@ _ORT_GENAI_MODEL_TYPE: dict[str, str] = {
 # model decoder packages use ORT GenAI's released generic DecoderOnly_Model.
 _ARCHITECTURE_SPECIFIC_TEXT_TYPES = {
     "lfm2": "lfm2",
+    "lfm3": "lfm2",
     "lfm2_vl": "lfm2",
 }
 # Composite configs are unwrapped to their text sub-config during config-mode
@@ -183,7 +186,9 @@ _CACHE_NAME = re.compile(
     r"key|value|conv_state|recurrent_state|ssm_state|"
     r"index_key|ple_conv_state|ple_context)$"
 )
-_QWEN4_EXP_MODEL_TYPES = frozenset({"qwen4_exp", "qwen4_exp_text"})
+_QWEN4_EXP_MODEL_TYPES = frozenset(
+    {"qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"}
+)
 
 
 @dataclass(frozen=True)
@@ -242,8 +247,7 @@ _QWEN_VL_MODEL_TYPES = frozenset(
         "qwen3_5_moe_vl",
         "qwen3_5_moe_text",
         "videochat_flash_qwen",
-        "qwen4_exp",
-        "qwen4_exp_text",
+        *_QWEN4_EXP_MODEL_TYPES,
     }
 )
 _QWEN35_VL_MODEL_TYPES = frozenset(

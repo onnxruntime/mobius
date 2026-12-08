@@ -110,6 +110,17 @@ def _apply_optimize(model: ir.Model, optimize: str | None) -> None:
                 )
 
     for name in rule_names:
+        if name == "packed_attention":
+            from onnx_ir.passes.common import InlinePass
+
+            from mobius.functions._component_functions import is_component_function
+
+            InlinePass(
+                criteria=lambda function: (
+                    function.name == "PackedVisionRotaryAttention"
+                    and is_component_function(function)
+                )
+            )(model)
         rules = rule_map[name]()
         rewrite(model, pattern_rewrite_rules=rules)
         print(f"Applied rewrite rule: {name}")

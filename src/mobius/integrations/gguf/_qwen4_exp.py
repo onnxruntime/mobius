@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Exact Qwen3.8 Flash-Next GGUF identity, header, and resource-policy gates."""
+"""Qwen4 and legacy Qwen3.8 GGUF header contracts and experimental import policy."""
 
 from __future__ import annotations
 
@@ -22,43 +22,32 @@ _IQ2_EXPERT_LAYERS = frozenset({1, 2, 4, 14, 16, 25, 30, 32, 37, 39, 42, 45, 46,
 
 
 class Qwen4ExpGGUFImportError(NotImplementedError):
-    """A Qwen4Exp payload has no truthful executable import route."""
+    """The requested Qwen4Exp payload mode has no original-byte import route."""
 
 
 def _payload_blocker(*, keep_quantized: bool | None) -> Qwen4ExpGGUFImportError:
-    if keep_quantized is True:
+    if keep_quantized is False:
         detail = (
-            "per_layer_token_embd.weight is an IQ4_NL embedding with no matching "
-            "GatherBlockQuantized ABI, and the rank-3 routed experts mix IQ1_S "
-            "gate/up banks with an IQ4_NL down bank. MatMulNBits is an affine "
-            "rank-2 projection ABI, while the released BlockQuantizedMoE path has "
-            "no mixed-format expert-bank ABI or real-weight runtime evidence."
-        )
-    elif keep_quantized is False:
-        detail = (
-            "per_layer_token_embd.weight expands to roughly 191 GiB as float32 "
-            "(about 95 GiB at its source BF16 logical width) by itself, "
-            f"exceeding the {_MAX_DEQUANTIZED_SINGLE_TENSOR_BYTES >> 30} GiB "
-            "single-tensor materialization limit before the expert banks are "
-            "included. The current importer materializes a complete torch tensor, "
-            "so dequantization is not a bounded-memory route."
+            "Whole-table dense materialization exceeds the bounded-memory route "
+            f"({_MAX_DEQUANTIZED_SINGLE_TENSOR_BYTES >> 30} GiB single-tensor limit). "
         )
     else:
-        detail = (
-            "The quantized tensors require unsupported embedding and mixed-format "
-            "expert-bank ABIs, while dense materialization exceeds the bounded-memory "
-            "import route."
-        )
+        detail = ""
     return Qwen4ExpGGUFImportError(
-        "Qwen3.8 Flash-Next GGUF payload import is intentionally fail-closed. "
-        f"{detail} No GGUF tensor payload was downloaded or materialized. The exact header, "
-        "configuration, shard closure, and tensor-name mapping remain supported "
-        "for preflight and future ABI work."
+        f"Qwen4 GGUF requires original-byte experimental import. {detail}"
+        "Set MOBIUS_EXPERIMENTAL_OPSET29=1, keep_quantized=True and "
+        "execution_provider='onnx-standard'; install ONNX with opset-29 schemas. "
+        "Save beside the original complete GGUF split set. "
+        "No GGUF tensor payload was downloaded or materialized."
     )
 
 
 def reject_qwen4exp_payload(*, keep_quantized: bool | None = None) -> None:
     """Reject a header-identified Qwen4Exp payload before materializing tensors."""
+    from mobius._flags import flags
+
+    if flags.experimental_opset29 and keep_quantized is not False:
+        return
     raise _payload_blocker(keep_quantized=keep_quantized)
 
 
@@ -278,6 +267,13 @@ def validate_qwen4exp_tensor_contract(
     if model.architecture != "qwen4exp":
         return
     metadata = model.metadata
+    if len(metadata.get("qwen4exp.rope.dimension_sections", ())) == 4:
+        from mobius.integrations.gguf._qwen4_moe import validate_qwen4_moe_tensors
+
+        validate_qwen4_moe_tensors(model, source=source)
+        if keep_quantized is not None:
+            reject_qwen4exp_payload(keep_quantized=keep_quantized)
+        return
     expected_scalars = {
         "general.architecture": "qwen4exp",
         "general.type": "model",
@@ -409,4 +405,4 @@ def validate_qwen4exp_tensor_contract(
     if qtype_errors:
         raise ValueError(f"Qwen4Exp GGUF qtype mismatch: {qtype_errors}")
     if keep_quantized is not None:
-        raise _payload_blocker(keep_quantized=keep_quantized)
+        reject_qwen4exp_payload(keep_quantized=keep_quantized)

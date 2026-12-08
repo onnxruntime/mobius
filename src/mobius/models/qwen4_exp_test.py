@@ -53,7 +53,7 @@ from mobius.models.qwen4_exp import (
     Qwen4ExpVisionEncoderModel,
     Qwen4ExpVLDecoderModel,
 )
-from mobius.tasks._qwen4_exp import Qwen4ExpVisionLanguageTask
+from mobius.tasks._qwen4_exp import Qwen4ExpCausalLMTask, Qwen4ExpVisionLanguageTask
 
 
 def _config(**overrides) -> Qwen4ExpConfig:
@@ -1065,7 +1065,7 @@ def _grouped_experts(config, shape):
     with override_flags(experimental_opset29=True):
         model = _standard_experts(config, shape)
     model.graph.opset_imports[""] = 29
-    model.graph.opset_imports["com.microsoft"] = 1
+    model.graph.opset_imports["mobius"] = 1
     register_function_bodies(model)
     return model
 
@@ -1074,7 +1074,10 @@ def _grouped_experts(config, shape):
 def test_opset29_standard_moe_uses_exact_grouped_banks():
     with override_flags(allow_dense_moe_experts=False):
         model = _grouped_experts(_config(num_local_experts=8), [2, 3, 16])
-    assert any(fn.name == "GroupedSwiGLUExperts" for fn in model.functions.values())
+    (call,) = [node for node in model.graph if node.op_type == "GroupedExpertDispatch"]
+    assert call.domain == "mobius"
+    assert not onnx.defs.has(call.op_type, 29, "")
+    assert call.op_identifier() in model.functions
     common.InlinePass()(model)
     nodes = list(model.graph.all_nodes())
     grouped = [node for node in nodes if node.op_type == "GroupedMatMul"]
@@ -1082,10 +1085,17 @@ def test_opset29_standard_moe_uses_exact_grouped_banks():
     assert all(node.attributes["transB"].value == 1 for node in grouped)
     assert grouped[0].inputs[1].name == "gate_up_proj"
     assert grouped[1].inputs[1].name == "down_proj"
-    assert grouped[0].inputs[2].producer().op_type == "TopK"
+    assert grouped[0].inputs[1].shape == ir.Shape([8, 16, 16])
+    assert grouped[1].inputs[1].shape == ir.Shape([8, 16, 8])
+    selected = grouped[0].inputs[2]
+    assert selected is selected.producer().outputs[1]
+    assert selected.producer().op_type == "TopK"
+    down_indices = grouped[1].inputs[2].producer()
+    assert down_indices.op_type == "Reshape"
+    assert down_indices.inputs[0] is selected
     assert all(not node.domain for node in nodes)
-    assert sum(node.op_type == "Swish" for node in nodes) == 1
-    assert not any(node.op_type in {"Scan", "NonZero", "Exp", "SwiGLU"} for node in nodes)
+    assert sum(node.op_type == "SwiGLU" for node in nodes) == 1
+    assert not any(node.op_type in {"Scan", "NonZero", "Exp", "Swish"} for node in nodes)
 
 
 @pytest.mark.opset29
@@ -1093,13 +1103,14 @@ def test_opset29_standard_moe_uses_exact_grouped_banks():
 def test_opset29_grouped_swiglu_preserves_float32_activation_opmath(dtype):
     model = _grouped_experts(_config(dtype=dtype), [2, 3, 16])
     common.InlinePass()(model)
+    assert not any(node.op_type == "SwiGLU" for node in model.graph)
     swish = next(node for node in model.graph if node.op_type == "Swish")
     cast_in = swish.inputs[0].producer()
     assert cast_in.op_type == "Cast"
     assert cast_in.attributes["to"].value == ir.DataType.FLOAT
     (cast_out,) = swish.outputs[0].consumers()
-    assert cast_out.op_type == "CastLike"
-    assert cast_out.inputs[1].dtype == dtype
+    assert cast_out.op_type == "Cast"
+    assert cast_out.attributes["to"].value == dtype
     (product,) = cast_out.outputs[0].consumers()
     assert product.op_type == "Mul"
 
@@ -1283,6 +1294,7 @@ def test_standard_moe_independent_reference(top_k, normalize, shape, routes):
         (False, ir.DataType.BFLOAT16),
         (True, ir.DataType.FLOAT),
         (True, ir.DataType.FLOAT16),
+        (True, ir.DataType.BFLOAT16),
     ],
 )
 def test_standard_all_components_before_after_weights(multimodal, dtype):
@@ -1318,21 +1330,43 @@ def test_standard_all_components_before_after_weights(multimodal, dtype):
         onnx.checker.check_model(ir.to_proto(model), full_check=True)
 
 
-def test_standard_bfloat16_multimodal_export_rejects_unqualified_vision():
+def test_standard_bfloat16_multimodal_export_preserves_dtype(caplog):
     config = _vl_config(dtype=ir.DataType.BFLOAT16)
     module = Qwen4ExpForConditionalGeneration(config)
-    with pytest.raises(ValueError, match=r"BF16 vision export.*official-weight vision parity"):
-        build_from_module(
-            module,
-            config,
-            task="qwen4-exp-vision-language",
-            execution_provider="onnx-standard",
+    package = build_from_module(
+        module,
+        config,
+        task="qwen4-exp-vision-language",
+        execution_provider="onnx-standard",
+    )
+    assert set(package) == {"decoder", "vision_encoder", "embedding"}
+    assert "known official-weight numerical discrepancies" in caplog.text
+    vision = package["vision_encoder"]
+    pixels = next(value for value in vision.graph.inputs if value.name == "pixel_values")
+    assert pixels.dtype == ir.DataType.FLOAT
+    cast = next(
+        node for node in vision.graph if node.op_type == "Cast" and node.inputs[0] is pixels
+    )
+    assert cast.outputs[0].dtype == ir.DataType.BFLOAT16
+    for component, output in (
+        ("decoder", "logits"),
+        ("vision_encoder", "image_features"),
+        ("embedding", "inputs_embeds"),
+    ):
+        model = package[component]
+        assert next(value for value in model.graph.outputs if value.name == output).dtype == (
+            ir.DataType.BFLOAT16
         )
+        weights = [
+            value for value in model.graph.initializers.values() if value.const_value is None
+        ]
+        assert weights
+        assert all(value.dtype == ir.DataType.BFLOAT16 for value in weights)
 
 
 @pytest.mark.parametrize("config_dtype", [ir.DataType.FLOAT, ir.DataType.BFLOAT16])
 @pytest.mark.parametrize("ep", ["onnx-standard", "default", "cuda"])
-def test_bfloat16_vision_export_guard_uses_cast_weight_dtype(config_dtype, ep):
+def test_bfloat16_vision_export_caveat_uses_cast_weight_dtype(config_dtype, ep, caplog):
     config = _vl_config(dtype=config_dtype)
     module = Qwen4ExpVisionEncoderModel(config)
     _cast_module_dtype(module, ir.DataType.BFLOAT16)
@@ -1340,15 +1374,12 @@ def test_bfloat16_vision_export_guard_uses_cast_weight_dtype(config_dtype, ep):
     pixels = create_test_input(builder, "pixel_values", [4, 1536])
     grid = create_test_input(builder, "image_grid_thw", [1, 3], ir.DataType.INT64)
     with build_context(ep_registry.require(ep), ir.DataType.BFLOAT16):
-        if ep == "onnx-standard":
-            with pytest.raises(
-                ValueError, match=r"BF16 vision export.*official-weight vision parity"
-            ):
-                module(op, pixels, grid)
-        else:
-            features = module(op, pixels, grid)
-            assert features.producer() is not None
-            assert module.visual.patch_embed.weight.dtype == ir.DataType.BFLOAT16
+        features = module(op, pixels, grid)
+    assert features.producer() is not None
+    assert module.visual.patch_embed.weight.dtype == ir.DataType.BFLOAT16
+    assert ("known official-weight numerical discrepancies" in caplog.text) == (
+        ep == "onnx-standard"
+    )
 
 
 @pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16, ir.DataType.BFLOAT16])
@@ -2770,9 +2801,13 @@ def _initial_states() -> dict[str, np.ndarray]:
     }
 
 
-@pytest.mark.parametrize("ep", ["default", "onnx-standard"])
+@pytest.mark.parametrize("ep", [None, "default", "onnx-standard"])
 def test_random_weight_prefill_matches_token_by_token_decode(ep):
-    _config_value, _module, model = _build(_config(num_experts_per_tok=2), ep=ep)
+    config = _config(num_experts_per_tok=2)
+    if ep is None:
+        model = Qwen4ExpCausalLMTask().build(Qwen4ExpCausalLMModel(config), config)["model"]
+    else:
+        _config_value, _module, model = _build(config, ep=ep)
     rng = np.random.default_rng(0)
     for value in model.graph.initializers.values():
         if value.const_value is None:

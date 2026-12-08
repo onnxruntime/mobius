@@ -97,15 +97,18 @@ with mobius.override_flags(experimental_opset29=True):
 ```
 
 This shares explicit offset/grouped/post-gated normalization, full-cache
-depthwise convolution, residual-stream read, grouped SwiGLU expert, and packed
-vision rotary-attention bodies used by Qwen4-Exp and Qwen3-VL. Calls use local
-`com.microsoft` functions with configuration-specialized overloads,
-not opaque runtime kernels. Parameters remain caller-owned initializers.
+depthwise convolution, residual-stream read, grouped expert dispatch, and packed
+vision rotary-attention bodies used by Qwen4-Exp and Qwen3-VL. Calls bind to local
+functions with configuration-specialized overloads, not opaque runtime kernels.
+`mobius::GroupedExpertDispatch` is a Möbius-local wrapper, not a standard ONNX
+operator. The other wrappers use `com.microsoft`. Parameters remain caller-owned
+initializers.
 Every retained body and its reachable function closure must resolve to
-schema-valid standard ONNX operators. Sparse `GroupedMatMul` dispatch remains
-grouped and uses `TopK`-selected indices; no all-expert dense expansion is
-introduced. The experts use FP32 `Swish` and cast back before multiplying by
-the up projection to preserve model-dtype rounding. The bodies also retain
+schema-valid standard ONNX operators. Sparse `GroupedMatMul` (since opset 29)
+dispatch uses indices from `TopK` (24) for both packed banks without expanding
+all experts. FP32 experts use standard `SwiGLU` (28). FP16 and BF16 experts
+use FP32 `Swish` (24), then cast back before multiplying by the up projection:
+same-type `SwiGLU` cannot express that intermediate rounding. The bodies also retain
 standard `RMSNormalization`, `RotaryEmbedding`, `Attention`, and on opset 29
 `CausalConvWithState`, adapting the latter's internal history without changing
 Qwen4-Exp's external full-kernel cache.

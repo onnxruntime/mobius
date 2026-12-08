@@ -13,7 +13,6 @@ import json
 from pathlib import Path
 
 import numpy as np
-import onnx
 import onnx_ir as ir
 import onnxruntime as ort
 import pytest
@@ -22,6 +21,7 @@ import transformers
 
 from mobius._configs import ArchitectureConfig
 from mobius._model_package import ModelPackage
+from mobius._optimizations import validate_standard_onnx
 from mobius.integrations._weight_loading import apply_weights
 from mobius.integrations.transformers._builder import build_transformers_model
 
@@ -52,13 +52,7 @@ def _hf_config(*, reduced: bool = False):
 
 
 def _assert_standard(model: ir.Model) -> None:
-    assert not model.functions, "standard-only export must inline local functions"
-    nodes = list(model.graph.all_nodes())
-    for node in nodes:
-        assert node.domain in {"", "ai.onnx"}, (node.domain, node.op_type)
-        onnx.defs.get_schema(
-            node.op_type, model.opset_imports.get(node.domain, model.opset_imports[""]), ""
-        )
+    validate_standard_onnx(model)
 
 
 def _build(config, path: Path, dtype: str, *, text_only: bool = True):

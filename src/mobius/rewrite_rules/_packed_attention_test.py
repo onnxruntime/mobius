@@ -8,8 +8,10 @@ from __future__ import annotations
 import numpy as np
 import onnx_ir as ir
 import pytest
+from onnx_ir.passes.common import InlinePass
 from onnxscript.rewriter import rewrite
 
+from mobius.__main__ import _apply_optimize
 from mobius._builder import build_from_module
 from mobius._configs import ArchitectureConfig, VisionConfig
 from mobius._testing.ort_inference import OnnxModelSession
@@ -68,6 +70,7 @@ class TestPackedAttentionRules:
             task="qwen3-vl-vision-language",
         )
         onnx_model = onnx_pkg["model"]
+        InlinePass()(onnx_model)
 
         counts_before = count_ops(onnx_model)
         assert counts_before["Attention"] == 4  # 2 vision + 2 text decoder
@@ -149,7 +152,7 @@ class TestPackedAttentionRules:
                     np.random.randn(*list(init.shape)).astype(np.float32)
                 )
 
-        rewrite(onnx_model, pattern_rewrite_rules=packed_attention_rules())
+        _apply_optimize(onnx_model, "packed_attention")
         assert count_ops(onnx_model)["PackedMultiHeadAttention"] == 2
 
         import tempfile

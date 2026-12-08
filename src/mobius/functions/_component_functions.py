@@ -70,17 +70,18 @@ def full_cache_depthwise_conv1d(
     )
 
 
-def grouped_swiglu_experts(
+def grouped_expert_dispatch(
     *,
     top_k: int,
     normalize: int,
     intermediate_size: int,
     hidden_size: int,
+    activation_dtype: int,
     opset_version: int = OPSET_VERSION,
 ) -> ir.Function:
     if opset_version != 29:
         raise ValueError(
-            "GroupedSwiGLUExperts requires opset 29; rebuild with experimental_opset29"
+            "GroupedExpertDispatch requires opset 29; rebuild with experimental_opset29"
         )
 
     def body(op, hidden, probabilities, gate_up_proj, down_proj):
@@ -94,9 +95,13 @@ def grouped_swiglu_experts(
         gate, up = op.Split(
             projected, [intermediate_size, intermediate_size], axis=-1, _outputs=2
         )
-        # SwiGLU cannot express the FP32 activation followed by a model-dtype product.
-        gate_f32 = op.Cast(gate, to=ir.DataType.FLOAT)
-        activated = op.Mul(op.CastLike(op.Swish(gate_f32), hidden), up)
+        if activation_dtype == ir.DataType.FLOAT:
+            activated = op.SwiGLU(gate, up)
+        else:
+            # SwiGLU ties both inputs and its output to one dtype. Narrow the
+            # FP32 Swish result before the model-dtype product, not after it.
+            gate_f32 = op.Cast(gate, to=ir.DataType.FLOAT)
+            activated = op.Mul(op.Cast(op.Swish(gate_f32), to=activation_dtype), up)
         down = op.GroupedMatMul(
             op.Reshape(activated, [-1, intermediate_size]),
             down_proj,
@@ -114,8 +119,8 @@ def grouped_swiglu_experts(
             ir.Value(name="gate_up_proj"),
             ir.Value(name="down_proj"),
         ],
-        domain="com.microsoft",
-        name="GroupedSwiGLUExperts",
+        domain="mobius",
+        name="GroupedExpertDispatch",
         opset_imports={"": opset_version},
     )
 
@@ -174,21 +179,21 @@ def packed_vision_rotary_attention(
     )
 
 
-COMPONENT_FUNCTION_BUILDERS: dict[str, Callable[..., ir.Function]] = {
-    "OffsetRMSNorm": offset_rms_norm,
-    "GroupedOffsetRMSNorm": offset_rms_norm,
-    "PostGatedRMSNorm": post_gated_rms_norm,
-    "ResidualStreamRead": residual_stream_read,
-    "FullCacheDepthwiseConv1d": full_cache_depthwise_conv1d,
-    "GroupedSwiGLUExperts": grouped_swiglu_experts,
-    "PackedVisionRotaryAttention": packed_vision_rotary_attention,
+COMPONENT_FUNCTION_BUILDERS: dict[tuple[str, str], Callable[..., ir.Function]] = {
+    ("com.microsoft", "OffsetRMSNorm"): offset_rms_norm,
+    ("com.microsoft", "GroupedOffsetRMSNorm"): offset_rms_norm,
+    ("com.microsoft", "PostGatedRMSNorm"): post_gated_rms_norm,
+    ("com.microsoft", "ResidualStreamRead"): residual_stream_read,
+    ("com.microsoft", "FullCacheDepthwiseConv1d"): full_cache_depthwise_conv1d,
+    ("mobius", "GroupedExpertDispatch"): grouped_expert_dispatch,
+    ("com.microsoft", "PackedVisionRotaryAttention"): packed_vision_rotary_attention,
 }
 
 
 def is_component_function(function: ir.Function) -> bool:
+    key = (function.domain, function.name)
     return (
-        function.domain == "com.microsoft"
-        and function.name in COMPONENT_FUNCTION_BUILDERS
+        key in COMPONENT_FUNCTION_BUILDERS
         and function.metadata_props.get(FUNCTION_BODY_METADATA_KEY)
         == FUNCTION_BODY_METADATA_VALUE
     )
@@ -201,8 +206,8 @@ def register_component_bodies(model: ir.Model) -> None:
     roots = [model.graph, *(fn.graph for fn in model.functions.values())]
     for root in roots:
         for node in root.all_nodes():
-            factory = COMPONENT_FUNCTION_BUILDERS.get(node.op_type)
-            if node.domain != "com.microsoft" or factory is None:
+            factory = COMPONENT_FUNCTION_BUILDERS.get((node.domain, node.op_type))
+            if factory is None:
                 continue
             source = model.functions.get(node.op_identifier())
             if source is not None and not is_component_function(source):
@@ -217,7 +222,7 @@ def register_component_bodies(model: ir.Model) -> None:
                 )
             if root.opset_imports.get(node.domain) != 1:
                 raise ValueError(
-                    f"{node.op_type} body requires com.microsoft opset 1; "
+                    f"{node.op_type} body requires {node.domain} opset 1; "
                     "restore the function-domain import before registration."
                 )
             # ONNX FLOAT attributes serialize as float32; identities must remain

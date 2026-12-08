@@ -257,10 +257,10 @@ class Qwen4ExpGroupedRMSNorm(nn.Module):
         super().__init__()
         if hidden_size % group_size:
             raise ValueError("Qwen4-Exp grouped RMSNorm size must divide hidden_size")
-        self.weight = nn.Parameter([hidden_size])
         self._groups = hidden_size // group_size
         self._group_size = group_size
         self._eps = eps
+        self.weight = nn.Parameter([hidden_size])
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value) -> ir.Value:
         result = op.GroupedOffsetRMSNorm(
@@ -1092,9 +1092,9 @@ class Qwen4ExpExperts(nn.Module):
     def _grouped_dispatch(
         self, op: OpBuilder, hidden: ir.Value, probabilities: ir.Value
     ) -> ir.Value:
-        """Exact opset-29 dispatch over the existing packed expert banks."""
+        """Call a Möbius-local function over the existing packed expert banks."""
         assert self._top_k is not None
-        result = op.GroupedSwiGLUExperts(
+        result = op.GroupedExpertDispatch(
             hidden,
             probabilities,
             self.gate_up_proj,
@@ -1103,7 +1103,9 @@ class Qwen4ExpExperts(nn.Module):
             normalize=int(self._normalize),
             intermediate_size=self._intermediate_size,
             hidden_size=self._hidden_size,
-            _domain="com.microsoft",
+            activation_dtype=int(self._dtype),
+            _domain="mobius",
+            _version=1,
         )
         result.type, result.shape = hidden.type, hidden.shape
         return result
@@ -1149,7 +1151,7 @@ class Qwen4ExpExperts(nn.Module):
             _outputs=2,
         )
         # Match Torch SiLU's FP32 opmath, rounding before the model-dtype up product.
-        # A separate low-precision Sigmoid loses tails before gate multiplication.
+        # ORT 1.31 CPU does not reproduce SiLU's negative tails with Swish here.
         gate_f32 = aop.Cast(gate, to=ir.DataType.FLOAT)
         silu_f32 = aop.Div(
             gate_f32,
@@ -1302,7 +1304,7 @@ class Qwen4ExpTextModel(nn.Module):
         self.rotary_emb = initialize_rope(config)
         self.hyper_connection_mixer = Qwen4ExpGatedResidual(config, use_combine=False)
 
-    def forward(
+    def _decode(
         self,
         op: OpBuilder,
         input_ids: ir.Value | None,
@@ -1383,10 +1385,14 @@ class Qwen4ExpTextModel(nn.Module):
             )
             presents.append(present)
         return (
-            self.hyper_connection_mixer(op, hidden_states),
+            hidden_states,
             presents,
             all_position_ids,
         )
+
+    def forward(self, op: OpBuilder, *args, **kwargs):
+        hidden_states, presents, positions = self._decode(op, *args, **kwargs)
+        return self.hyper_connection_mixer(op, hidden_states), presents, positions
 
 
 class Qwen4ExpCausalLMModel(nn.Module):
@@ -1809,7 +1815,7 @@ class Qwen4ExpVLDecoderModel(Qwen4ExpCausalLMModel):
             ple_input_ids = input_ids
         mrope_position_ids = op.Slice(position_ids, [1], [4], [0])
         past_mrope_position_ids = op.Slice(past_position_ids, [1], [4], [0])
-        hidden_states, presents, present_position_ids = self.model(
+        outputs = self.model(
             op,
             input_ids,
             attention_mask,
@@ -1824,6 +1830,7 @@ class Qwen4ExpVLDecoderModel(Qwen4ExpCausalLMModel):
             qsa_position_ids=mrope_position_ids,
             past_qsa_position_ids=past_mrope_position_ids,
         )
+        hidden_states, presents, present_position_ids = outputs[:3]
         present_text_position_ids = op.Concat(
             op.Slice(past_position_ids, [0], [1], [0]),
             op.Slice(position_ids, [0], [1], [0]),
@@ -1834,7 +1841,7 @@ class Qwen4ExpVLDecoderModel(Qwen4ExpCausalLMModel):
             present_position_ids,
             axis=0,
         )
-        return self.lm_head(op, hidden_states), presents, present_position_ids
+        return self.lm_head(op, hidden_states), presents, present_position_ids, *outputs[3:]
 
 
 class Qwen4ExpVisionEncoderModel(Qwen3VLVisionEncoderModel):
@@ -1850,10 +1857,12 @@ class Qwen4ExpVisionEncoderModel(Qwen3VLVisionEncoderModel):
             ep_capabilities().name == "onnx-standard"
             and self.visual.patch_embed.weight.dtype == ir.DataType.BFLOAT16
         ):
-            raise ValueError(
+            logger.warning(
                 "Qwen4-Exp BF16 vision export with execution_provider='onnx-standard' "
-                "is disabled because official-weight vision parity failed; "
-                "use dtype='f32' or dtype='f16', or select text_only=True."
+                "has known official-weight numerical discrepancies (maximum absolute "
+                "error 0.04052734375 at rtol=atol=1e-2). Exporting the requested BF16 "
+                "graph; validate image-text outputs before deployment, or use "
+                "dtype='f32' or dtype='f16'."
             )
         # The HF image processor emits float32 packed patches. Cast once to
         # the checkpoint dtype before the Conv3d patch projection.

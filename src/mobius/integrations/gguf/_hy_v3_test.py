@@ -326,6 +326,26 @@ def test_hy_v3_gguf_builds_trunk_and_independent_mtp(
     )
 
 
+@pytest.mark.opset29
+def test_hy_v3_packed_mtp_requires_dense_opt_in(tmp_path: Path, caplog) -> None:
+    from mobius._flags import override_flags
+    from mobius.integrations.gguf import SparseMoEExportError, build_from_gguf
+
+    path = tmp_path / "tiny-hy-v3.gguf"
+    _write_hy_v3(path, fused_experts=False)
+    with override_flags(experimental_opset29=True, allow_dense_moe_experts=False):
+        with pytest.raises(
+            SparseMoEExportError, match=r"hy_v3 MTP head.*all-expert MoE execution"
+        ):
+            build_from_gguf(path, execution_provider="onnx-standard")
+        package = build_from_gguf(
+            path, execution_provider="onnx-standard", allow_dense_moe=True
+        )
+    assert package.mtp_head is not None
+    assert "hy_v3 MTP head" in caplog.text
+    assert "every expert for every token" in caplog.text
+
+
 def test_hy_v3_target_only_split_builds_without_sidecar(tmp_path: Path) -> None:
     from mobius.integrations.gguf import build_from_gguf
 
