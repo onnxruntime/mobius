@@ -36,7 +36,6 @@ from mobius._testing.ort_inference import (
     _numpy_to_ort_value,
     _ort_value_to_numpy,
 )
-from mobius.functions._lowering_test_utils import expand_grouped_matmul
 from mobius.integrations._block_quant import BlockQuantScheme
 from mobius.integrations._weight_loading import (
     apply_weights,
@@ -1067,18 +1066,44 @@ def _grouped_experts(config, shape):
     return model
 
 
+@pytest.mark.opset29
 def test_opset29_standard_moe_uses_exact_grouped_banks():
-    model = _grouped_experts(_config(num_local_experts=8), [2, 3, 16])
+    with override_flags(allow_dense_moe_experts=False):
+        model = _grouped_experts(_config(num_local_experts=8), [2, 3, 16])
     nodes = list(model.graph.all_nodes())
     grouped = [node for node in nodes if node.op_type == "GroupedMatMul"]
     assert len(grouped) == 2
     assert all(node.attributes["transB"].value == 1 for node in grouped)
     assert grouped[0].inputs[1].name == "gate_up_proj"
     assert grouped[1].inputs[1].name == "down_proj"
-    assert not any(node.op_type in {"Scan", "NonZero"} for node in nodes)
+    assert grouped[0].inputs[2].producer().op_type == "TopK"
+    assert all(not node.domain for node in nodes)
+    assert sum(node.op_type == "Swish" for node in nodes) == 1
+    assert not any(node.op_type in {"Scan", "NonZero", "Exp"} for node in nodes)
 
 
-def test_opset29_grouped_moe_matches_existing_standard_dispatch():
+@pytest.mark.opset29
+@pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16, ir.DataType.BFLOAT16])
+def test_opset29_grouped_swiglu_preserves_float32_activation_opmath(dtype):
+    model = _grouped_experts(_config(dtype=dtype), [2, 3, 16])
+    swish = next(node for node in model.graph if node.op_type == "Swish")
+    cast_in = swish.inputs[0].producer()
+    assert cast_in.op_type == "Cast"
+    assert cast_in.attributes["to"].value == ir.DataType.FLOAT
+    (cast_out,) = swish.outputs[0].consumers()
+    assert cast_out.op_type == "Cast"
+    assert cast_out.attributes["to"].value == dtype
+    (product,) = cast_out.outputs[0].consumers()
+    assert product.op_type == "Mul"
+
+
+@pytest.mark.opset29
+@pytest.mark.skipif(
+    not onnx.defs.has("GroupedMatMul", 29), reason="Requires GroupedMatMul-29."
+)
+def test_opset29_grouped_moe_matches_existing_standard_dispatch(tmp_path):
+    from onnx.reference import ReferenceEvaluator
+
     config = _config(
         num_local_experts=4,
         num_experts_per_tok=2,
@@ -1105,11 +1130,10 @@ def test_opset29_grouped_moe_matches_existing_standard_dispatch():
         expected = session.run(feeds)["output"]
     finally:
         session.close()
-    session = OnnxModelSession(expand_grouped_matmul(grouped))
-    try:
-        actual = session.run(feeds)["output"]
-    finally:
-        session.close()
+    path = tmp_path / "grouped.onnx"
+    ir.save(grouped, path)
+    onnx.checker.check_model(str(path), full_check=True)
+    (actual,) = ReferenceEvaluator(str(path)).run(None, feeds)
     np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=1e-7)
 
 
@@ -1252,6 +1276,7 @@ def test_standard_moe_independent_reference(top_k, normalize, shape, routes):
         (False, ir.DataType.BFLOAT16),
         (True, ir.DataType.FLOAT),
         (True, ir.DataType.FLOAT16),
+        (True, ir.DataType.BFLOAT16),
     ],
 )
 def test_standard_all_components_before_after_weights(multimodal, dtype):
@@ -1286,21 +1311,43 @@ def test_standard_all_components_before_after_weights(multimodal, dtype):
         onnx.checker.check_model(ir.to_proto(model), full_check=True)
 
 
-def test_standard_bfloat16_multimodal_export_rejects_unqualified_vision():
+def test_standard_bfloat16_multimodal_export_preserves_dtype(caplog):
     config = _vl_config(dtype=ir.DataType.BFLOAT16)
     module = Qwen4ExpForConditionalGeneration(config)
-    with pytest.raises(ValueError, match=r"BF16 vision export.*official-weight vision parity"):
-        build_from_module(
-            module,
-            config,
-            task="qwen4-exp-vision-language",
-            execution_provider="onnx-standard",
+    package = build_from_module(
+        module,
+        config,
+        task="qwen4-exp-vision-language",
+        execution_provider="onnx-standard",
+    )
+    assert set(package) == {"decoder", "vision_encoder", "embedding"}
+    assert "known official-weight numerical discrepancies" in caplog.text
+    vision = package["vision_encoder"]
+    pixels = next(value for value in vision.graph.inputs if value.name == "pixel_values")
+    assert pixels.dtype == ir.DataType.FLOAT
+    cast = next(
+        node for node in vision.graph if node.op_type == "Cast" and node.inputs[0] is pixels
+    )
+    assert cast.outputs[0].dtype == ir.DataType.BFLOAT16
+    for component, output in (
+        ("decoder", "logits"),
+        ("vision_encoder", "image_features"),
+        ("embedding", "inputs_embeds"),
+    ):
+        model = package[component]
+        assert next(value for value in model.graph.outputs if value.name == output).dtype == (
+            ir.DataType.BFLOAT16
         )
+        weights = [
+            value for value in model.graph.initializers.values() if value.const_value is None
+        ]
+        assert weights
+        assert all(value.dtype == ir.DataType.BFLOAT16 for value in weights)
 
 
 @pytest.mark.parametrize("config_dtype", [ir.DataType.FLOAT, ir.DataType.BFLOAT16])
 @pytest.mark.parametrize("ep", ["onnx-standard", "default", "cuda"])
-def test_bfloat16_vision_export_guard_uses_cast_weight_dtype(config_dtype, ep):
+def test_bfloat16_vision_export_caveat_uses_cast_weight_dtype(config_dtype, ep, caplog):
     config = _vl_config(dtype=config_dtype)
     module = Qwen4ExpVisionEncoderModel(config)
     _cast_module_dtype(module, ir.DataType.BFLOAT16)
@@ -1308,15 +1355,12 @@ def test_bfloat16_vision_export_guard_uses_cast_weight_dtype(config_dtype, ep):
     pixels = create_test_input(builder, "pixel_values", [4, 1536])
     grid = create_test_input(builder, "image_grid_thw", [1, 3], ir.DataType.INT64)
     with build_context(ep_registry.require(ep), ir.DataType.BFLOAT16):
-        if ep == "onnx-standard":
-            with pytest.raises(
-                ValueError, match=r"BF16 vision export.*official-weight vision parity"
-            ):
-                module(op, pixels, grid)
-        else:
-            features = module(op, pixels, grid)
-            assert features.producer() is not None
-            assert module.visual.patch_embed.weight.dtype == ir.DataType.BFLOAT16
+        features = module(op, pixels, grid)
+    assert features.producer() is not None
+    assert module.visual.patch_embed.weight.dtype == ir.DataType.BFLOAT16
+    assert ("known official-weight numerical discrepancies" in caplog.text) == (
+        ep == "onnx-standard"
+    )
 
 
 @pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16, ir.DataType.BFLOAT16])

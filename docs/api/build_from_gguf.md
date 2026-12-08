@@ -70,10 +70,14 @@ MTP retains its architecture-specific sharing contract, one physical prediction
 block and independent dynamic cache; speculative acceptance policy is not included.
 
 Grouped dispatch covers ordinary/shared MLP experts, LFM2MoE and Flash-Next,
-not every specialized MoE. Unfused dequantization still needs full-bank workspace.
+not every specialized MoE. It uses standard `TopK` and `GroupedMatMul`;
+Flash-Next retains FP32 SiLU math in standard `Swish` before casting back to
+the model dtype. Decoding packed weights can still require full-bank workspace.
 Flash-Next uses the merged `LinearAttention-29` value-head ABI (onnx/onnx#8693);
 optional recurrence trajectories do not provide whole-model state rollback.
-The flag does **not** add runtime kernels. See the
+The flag does **not** add runtime kernels: successful schema checking or ONNX
+reference execution does not certify deployment in ONNX Runtime or any specific
+EP. See the
 [opset-29 survey](../gguf-capability-catalog.md#lossless-opset-29-survey).
 
 Former lossy affine/requantization routes now raise actionable errors when the
@@ -134,7 +138,7 @@ def build_from_gguf(
 | `mmproj` | Companion projector GGUF for a registry-evidenced multimodal route. |
 | `image_token_id` | Processor-owned image placeholder ID for an `mmproj` package. |
 | `static_cache`, `max_seq_len` | Request a fixed-width KV cache and optionally set its length. |
-| `allow_dense_moe` | Opt in to a dense fallback for supported MoE imports. |
+| `allow_dense_moe` | Opt in to inefficient all-expert dense fallbacks (default `False`). Standard opset-29 grouped top-k dispatch does not require this opt-in; packed-bank decoding can still materialize the full weight bank. |
 | `reuse_gguf_weights` | Reuse compatible source tensor byte ranges in the saved package. |
 | `target_config` | Exact target configuration for a supported speculative draft model. |
 | `output_layer_indices` | Optional hidden-layer outputs to expose. |
