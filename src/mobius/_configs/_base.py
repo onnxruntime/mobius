@@ -190,6 +190,25 @@ def _deepseek_v4_compress_ratios(config) -> list[int] | None:
     ]
 
 
+# Model types whose HuggingFace ``attention_bias`` only adds biases to the
+# q/k/v projections; ``o_proj`` is always built with ``bias=False``.  Treating
+# ``attention_bias`` as an o_proj switch for these models creates an o_proj
+# bias initializer that the checkpoint never fills.
+_QKV_ONLY_ATTENTION_BIAS_MODEL_TYPES: frozenset[str] = frozenset(
+    {
+        "glm",
+        "glm4",
+        "glm4_moe",
+        "helium",
+        "solar_open",
+    }
+)
+
+# Model types that gate the o_proj bias with a separate
+# ``attention_out_bias`` field (``attention_bias`` covers q/k/v only).
+_SEPARATE_ATTENTION_OUT_BIAS_MODEL_TYPES: frozenset[str] = frozenset({"seed_oss"})
+
+
 # Models that use RoPE but hardcode rope_theta entirely in model __init__,
 # not in config JSON.  These are NOT detectable via config introspection
 # without trust_remote_code.  When a new model fails L2 with missing RoPE:
@@ -1112,7 +1131,11 @@ class ArchitectureConfig(BaseModelConfig):
                 )
             ),
             attn_o_bias=(
-                getattr(config, "add_bias_linear", False)
+                bool(getattr(config, "attention_out_bias", False))
+                if model_type in _SEPARATE_ATTENTION_OUT_BIAS_MODEL_TYPES
+                else False
+                if model_type in _QKV_ONLY_ATTENTION_BIAS_MODEL_TYPES
+                else getattr(config, "add_bias_linear", False)
                 or getattr(
                     config,
                     "attention_bias",
