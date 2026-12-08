@@ -16,8 +16,6 @@ on:
 
 permissions:
   contents: read
-  issues: write
-  pull-requests: write
 
 concurrency:
   group: arch-diff-${{ github.event.pull_request.number }}
@@ -32,17 +30,17 @@ jobs:
     name: Architecture Diff
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
       - name: Setup Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
 
       - name: Cache pip
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/pip
           key: pip-arch-diff-${{ hashFiles('pyproject.toml') }}
@@ -61,40 +59,8 @@ jobs:
             --head-ref ${{ env.HEAD_REF }} \
             --output arch_diff.md
 
-      - name: Comment on PR
-        if: >-
-          github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository
-        continue-on-error: true
-        uses: actions/github-script@v9
-        with:
-          script: |
-            const fs = require('fs');
-            const body = fs.readFileSync('arch_diff.md', 'utf8');
-            const { data: comments } = await github.rest.issues.listComments({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-            });
-            const marker = 'arch-diff-bot';
-            const existing = comments.find(c => c.body.includes(marker));
-            const params = {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: body,
-            };
-            if (existing) {
-              await github.rest.issues.updateComment({
-                ...params, comment_id: existing.id,
-              });
-            } else {
-              await github.rest.issues.createComment({
-                ...params, issue_number: context.issue.number,
-              });
-            }
-
       - name: Upload results artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: arch-diff-results
           path: arch_diff.md
