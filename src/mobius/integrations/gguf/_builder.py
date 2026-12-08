@@ -350,6 +350,34 @@ def _assert_sparse_moe_capability(module, config, *, source: str, allow_dense: b
     )
 
 
+def _assert_grouped_moe_capability(module, *, source: str, allow_dense: bool) -> None:
+    """Reject remaining all-expert modules, not selected-expert grouped dispatch."""
+    from onnxscript import nn
+
+    from mobius.components import GroupedMoELayer
+
+    dense_paths = [
+        name
+        for name, child in module.named_modules()
+        if not isinstance(child, GroupedMoELayer)
+        and isinstance(getattr(child, "experts", None), nn.ModuleList)
+    ]
+    if not dense_paths:
+        return
+    detail = (
+        f"GGUF {source!r} retains all-expert MoE execution at {dense_paths} after "
+        "opset-29 grouped replacement. These modules evaluate every expert for "
+        "every token; they are not GroupedMatMul selected-expert dispatch."
+    )
+    if allow_dense:
+        logger.warning("allow_dense_moe: %s No throughput claim is made.", detail)
+        return
+    raise SparseMoEExportError(
+        f"{detail} Add an exact grouped lowering, or explicitly opt in to the "
+        "inefficient fallback with allow_dense_moe=True for correctness study."
+    )
+
+
 def _fuse_native_block_moe(pkg, *, allow_dense: bool) -> int:
     """Collapse routed native-block expert storms into sparse ``BlockQuantizedMoE``.
 
@@ -6855,6 +6883,8 @@ def build_from_gguf(
     # build_from_gguf as the single public entry point (text-only or multimodal).
     from mobius._flags import flags
 
+    if allow_dense_moe is None:
+        allow_dense_moe = flags.allow_dense_moe_experts
     lossless_packed = flags.experimental_opset29 and keep_quantized
     if mmproj is not None:
         if reuse_gguf_weights:
@@ -6875,6 +6905,7 @@ def build_from_gguf(
                 dtype=dtype,
                 execution_provider=execution_provider,
                 image_token_id=image_token_id,
+                allow_dense_moe=allow_dense_moe,
                 text_source=_gguf_model,
             )
         else:
@@ -6987,11 +7018,6 @@ def build_from_gguf(
             "static_cache=True cannot be combined with an explicit task "
             "override; the static cache is wired through CausalLMTask."
         )
-
-    from mobius._flags import flags as _mobius_flags
-
-    if allow_dense_moe is None:
-        allow_dense_moe = _mobius_flags.allow_dense_moe_experts
 
     # 1. Parse GGUF file (auto-download from HF Hub when given "owner/repo[:filename]").
     #    A ``-000i-of-000N.gguf`` split set is assembled directly from its shards
@@ -7569,6 +7595,7 @@ def build_from_gguf(
             execution_provider=execution_provider,
             on_preflight=combine_mtp_report,
             lossless_packed=lossless_packed,
+            allow_dense_moe=allow_dense_moe,
         )
         if not mtp_preflight_received:
             warning = quantization_report.warning_message()
@@ -7576,6 +7603,9 @@ def build_from_gguf(
                 logger.warning("%s", warning)
     if lossless_packed:
         _replace_grouped_moe_layers(module)
+        _assert_grouped_moe_capability(
+            module, source=str(gguf_path), allow_dense=allow_dense_moe
+        )
     effective_norms = False
     original_decay_paths: frozenset[str] = frozenset()
     if lossless_packed:

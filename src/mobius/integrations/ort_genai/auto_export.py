@@ -183,7 +183,9 @@ _CACHE_NAME = re.compile(
     r"key|value|conv_state|recurrent_state|ssm_state|"
     r"index_key|ple_conv_state|ple_context)$"
 )
-_QWEN4_EXP_MODEL_TYPES = frozenset({"qwen4_exp", "qwen4_exp_text"})
+_QWEN4_EXP_MODEL_TYPES = frozenset(
+    {"qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"}
+)
 
 
 @dataclass(frozen=True)
@@ -242,8 +244,7 @@ _QWEN_VL_MODEL_TYPES = frozenset(
         "qwen3_5_moe_vl",
         "qwen3_5_moe_text",
         "videochat_flash_qwen",
-        "qwen4_exp",
-        "qwen4_exp_text",
+        *_QWEN4_EXP_MODEL_TYPES,
     }
 )
 _QWEN35_VL_MODEL_TYPES = frozenset(

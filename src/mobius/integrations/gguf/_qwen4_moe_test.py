@@ -193,6 +193,16 @@ def _write_qwen4(
     return next(path.parent.glob(f"{path.stem}*00001*.gguf")) if split else path
 
 
+def _assert_packed_ple_decodes_selected_rows(model):
+    payload = model.graph.initializers["gguf.source.per_layer_token_embd.weight"]
+    uses = [node for node in model.graph.all_nodes() if payload in node.inputs]
+    assert uses and all(node.op_type == "Slice" for node in uses)
+    for sliced in uses:
+        [(decode, _)] = sliced.outputs[0].uses()
+        assert decode.op_type == "DequantizePacked"
+        assert tuple(decode.attributes["shape"].as_ints()) == (64,)
+
+
 @pytest.mark.opset29
 @requires_opset29
 @pytest.mark.parametrize("fused,mixed,split", [(True, True, True), (False, False, False)])
@@ -209,6 +219,8 @@ def test_public_qwen4_gguf_original_bytes_and_mtp_roundtrip(tmp_path, fused, mix
     assert package.config.num_hidden_layers == 3
     assert package.config.split_ngram_parts == 1
     assert any(v.name == "mtp_seed" for v in package["model"].graph.outputs)
+    if mixed:
+        _assert_packed_ple_decodes_selected_rows(package["model"])
     assert "unmixed-hyper-connection" in mtp_model.metadata_props["mobius.mtp_seed"]
     for model in (package["model"], mtp_model):
         assert all(v.const_value is not None for v in model.graph.initializers.values())
@@ -257,9 +269,23 @@ def test_qwen4_inconsistent_source_semantics_are_rejected(tmp_path, key, value, 
 
 @pytest.mark.opset29
 @requires_opset29
-def test_public_qwen4_paired_vision_original_bytes(tmp_path):
+@pytest.mark.parametrize(
+    "explicit,flag,expected", [(None, True, True), (False, True, False), (True, False, True)]
+)
+def test_public_qwen4_paired_vision_original_bytes(
+    tmp_path, monkeypatch, explicit, flag, expected
+):
+    from mobius.integrations.gguf import _builder
     from mobius.integrations.gguf._qwen_glm_projector_test import _qwen3vl_sidecar
 
+    checked = []
+    assert_capability = _builder._assert_grouped_moe_capability
+
+    def check(module, *, source, allow_dense):
+        checked.append((type(module).__name__, allow_dense))
+        assert_capability(module, source=source, allow_dense=allow_dense)
+
+    monkeypatch.setattr(_builder, "_assert_grouped_moe_capability", check)
     text = _write_qwen4(tmp_path / "weights.gguf", mixed=True)
     fake = _qwen3vl_sidecar()
     fake.metadata["clip.vision.is_deepstack_layers"] = [False]
@@ -293,11 +319,20 @@ def test_public_qwen4_paired_vision_original_bytes(tmp_path):
     writer.write_tensors_to_file()
     writer.close()
 
-    with override_flags(experimental_opset29=True):
+    with override_flags(experimental_opset29=True, allow_dense_moe_experts=flag):
         package = build_from_gguf(
-            text, mmproj=sidecar_path, execution_provider="onnx-standard"
+            text,
+            mmproj=sidecar_path,
+            execution_provider="onnx-standard",
+            allow_dense_moe=explicit,
         )
+    assert set(checked) == {
+        ("Qwen4MTPSeedModel", expected),
+        ("Qwen4ExpForConditionalGeneration", expected),
+        ("Qwen4MTPModel", expected),
+    }
     assert set(package) == {"decoder", "vision_encoder", "embedding"}
+    _assert_packed_ple_decodes_selected_rows(package["decoder"])
     assert package.mtp_head is not None
     assert package.config.image_token_id == 30
     assert any(v.name == "mtp_seed" for v in package["decoder"].graph.outputs)

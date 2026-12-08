@@ -245,12 +245,8 @@ class Qwen4ExpOffsetRMSNorm(nn.Module):
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value) -> ir.Value:
         hidden_f32 = op.Cast(hidden_states, to=ir.DataType.FLOAT)
-        variance = op.ReduceMean(op.Mul(hidden_f32, hidden_f32), [-1], keepdims=True)
-        normalized = op.Mul(
-            hidden_f32,
-            op.Reciprocal(op.Sqrt(op.Add(variance, self._eps))),
-        )
-        return op.CastLike(op.Mul(normalized, self._scale(op)), hidden_states)
+        normalized = op.RMSNormalization(hidden_f32, self._scale(op), epsilon=self._eps)
+        return op.CastLike(normalized, hidden_states)
 
     def _scale(self, op: OpBuilder) -> ir.Value:
         return op.Add(
@@ -276,17 +272,13 @@ class Qwen4ExpGroupedRMSNorm(Qwen4ExpOffsetRMSNorm):
             op.Cast(hidden_states, to=ir.DataType.FLOAT),
             [-1, self._groups, self._group_size],
         )
-        variance = op.ReduceMean(op.Mul(grouped, grouped), [-1], keepdims=True)
-        normalized = op.Mul(
-            grouped,
-            op.Reciprocal(op.Sqrt(op.Add(variance, self._eps))),
-        )
         grouped_weight = op.Reshape(
             self._scale(op),
             [self._groups, self._group_size],
         )
+        normalized = op.RMSNormalization(grouped, grouped_weight, epsilon=self._eps)
         return op.CastLike(
-            op.Reshape(op.Mul(normalized, grouped_weight), original_shape),
+            op.Reshape(normalized, original_shape),
             hidden_states,
         )
 
@@ -1138,11 +1130,7 @@ class Qwen4ExpExperts(nn.Module):
         )
         # Preserve Flash-Next's FP32 SiLU opmath and model-dtype product.
         gate_f32 = op.Cast(gate, to=ir.DataType.FLOAT)
-        silu_f32 = op.Div(
-            gate_f32,
-            op.Add(op.Constant(value_float=1.0), op.Exp(op.Neg(gate_f32))),
-        )
-        activated = op.Mul(op.Cast(silu_f32, to=self._dtype), up)
+        activated = op.Mul(op.Cast(op.Swish(gate_f32), to=self._dtype), up)
         down = op.GroupedMatMul(
             op.Reshape(activated, [-1, self._intermediate_size]),
             self.down_proj,
@@ -1193,7 +1181,7 @@ class Qwen4ExpExperts(nn.Module):
             _outputs=2,
         )
         # Match Torch SiLU's FP32 opmath, rounding before the model-dtype up product.
-        # A separate low-precision Sigmoid loses tails before gate multiplication.
+        # ORT 1.31 CPU does not reproduce SiLU's negative tails with Swish here.
         gate_f32 = aop.Cast(gate, to=ir.DataType.FLOAT)
         silu_f32 = aop.Div(
             gate_f32,
@@ -1899,9 +1887,10 @@ class Qwen4ExpVisionEncoderModel(Qwen3VLVisionEncoderModel):
             ep_capabilities().name == "onnx-standard"
             and self.visual.patch_embed.weight.dtype == ir.DataType.BFLOAT16
         ):
-            logger.warning(
-                "Qwen4 BF16 standard-ONNX vision numerical parity is not qualified; "
-                "use dtype='f32' for the reference compute path."
+            raise ValueError(
+                "Qwen4 BF16 vision export with execution_provider='onnx-standard' "
+                "is disabled because official-weight vision parity failed; "
+                "use dtype='f32' or dtype='f16', or export text only."
             )
         # The HF image processor emits float32 packed patches. Cast once to
         # the checkpoint dtype before the Conv3d patch projection.

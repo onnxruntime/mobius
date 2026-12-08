@@ -74,6 +74,8 @@ Omit `text_only=True` to export the image pipeline (`decoder`, `vision_encoder`,
 normal streaming loader. This exports the ordinary HF forward path, not its
 unused training MTP parameters. Full-checkpoint runtime/precision qualification
 is separate from config compatibility and reduced numerical comparisons.
+Standard-ONNX image export rejects BF16 because official-weight vision parity
+failed; use `dtype="f32"` or `dtype="f16"` for images, or `text_only=True` for BF16.
 For original-byte GGUF and its attached MTP block, see
 [`build_from_gguf()`](build_from_gguf.md#qwen4-35b-a3b).
 
@@ -83,6 +85,8 @@ bytes. Observed BF16, Q8_0 and UD variants use existing F32/F16/BF16, Q5_1, Q8_0
 Q4_K/Q5_K/Q6_K and IQ1/IQ2/IQ3/IQ4 codecs; preset names mix codecs. Use the
 complete original split set, not standalone MTP or replacement engram assets.
 The same revision's `mmproj-F16.gguf` (or BF16/F32) adds images, not video.
+The BF16 vision compute restriction also applies to paired GGUF exports,
+independently of the mmproj's on-disk weight dtype.
 
 Dynamic state includes position history, DeltaNet recurrence/convolution, PLE
 convolution/context and QSA KV/indexer caches. The GGUF's single MTP block is

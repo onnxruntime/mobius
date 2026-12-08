@@ -1075,7 +1075,10 @@ def test_opset29_standard_moe_uses_exact_grouped_banks():
     assert all(node.attributes["transB"].value == 1 for node in grouped)
     assert grouped[0].inputs[1].name == "gate_up_proj"
     assert grouped[1].inputs[1].name == "down_proj"
-    assert not any(node.op_type in {"Scan", "NonZero"} for node in nodes)
+    assert grouped[0].inputs[2].producer().op_type == "TopK"
+    (swish,) = [node for node in nodes if node.op_type == "Swish"]
+    assert swish.inputs[0].producer().attributes["to"].value == ir.DataType.FLOAT
+    assert not any(node.op_type in {"Scan", "NonZero", "Exp"} for node in nodes)
 
 
 def test_opset29_grouped_moe_matches_existing_standard_dispatch():
@@ -1286,22 +1289,21 @@ def test_standard_all_components_before_after_weights(multimodal, dtype):
         onnx.checker.check_model(ir.to_proto(model), full_check=True)
 
 
-def test_standard_bfloat16_multimodal_export_warns_unqualified_vision(caplog):
+def test_standard_bfloat16_multimodal_export_rejects_unqualified_vision():
     config = _vl_config(dtype=ir.DataType.BFLOAT16)
     module = Qwen4ExpForConditionalGeneration(config)
-    package = build_from_module(
-        module,
-        config,
-        task="qwen4-exp-vision-language",
-        execution_provider="onnx-standard",
-    )
-    assert "vision_encoder" in package
-    assert "BF16 standard-ONNX vision numerical parity is not qualified" in caplog.text
+    with pytest.raises(ValueError, match=r"BF16 vision export.*official-weight vision parity"):
+        build_from_module(
+            module,
+            config,
+            task="qwen4-exp-vision-language",
+            execution_provider="onnx-standard",
+        )
 
 
 @pytest.mark.parametrize("config_dtype", [ir.DataType.FLOAT, ir.DataType.BFLOAT16])
 @pytest.mark.parametrize("ep", ["onnx-standard", "default", "cuda"])
-def test_bfloat16_vision_export_warning_uses_cast_weight_dtype(config_dtype, ep, caplog):
+def test_bfloat16_vision_export_guard_uses_cast_weight_dtype(config_dtype, ep):
     config = _vl_config(dtype=config_dtype)
     module = Qwen4ExpVisionEncoderModel(config)
     _cast_module_dtype(module, ir.DataType.BFLOAT16)
@@ -1309,10 +1311,15 @@ def test_bfloat16_vision_export_warning_uses_cast_weight_dtype(config_dtype, ep,
     pixels = create_test_input(builder, "pixel_values", [4, 1536])
     grid = create_test_input(builder, "image_grid_thw", [1, 3], ir.DataType.INT64)
     with build_context(ep_registry.require(ep), ir.DataType.BFLOAT16):
-        features = module(op, pixels, grid)
-        assert features.producer() is not None
-        assert module.visual.patch_embed.weight.dtype == ir.DataType.BFLOAT16
-    assert ("numerical parity is not qualified" in caplog.text) == (ep == "onnx-standard")
+        if ep == "onnx-standard":
+            with pytest.raises(
+                ValueError, match=r"BF16 vision export.*official-weight vision parity"
+            ):
+                module(op, pixels, grid)
+        else:
+            features = module(op, pixels, grid)
+            assert features.producer() is not None
+            assert module.visual.patch_embed.weight.dtype == ir.DataType.BFLOAT16
 
 
 @pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16, ir.DataType.BFLOAT16])
