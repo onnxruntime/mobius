@@ -16,6 +16,7 @@ import numpy as np
 import onnx_ir as ir
 import pytest
 
+from mobius._flags import flags
 from mobius.integrations.ort_genai.auto_export import (
     _copy_tokenizer_files,
     _copy_tokenizer_files_from_local,
@@ -304,6 +305,13 @@ class TestSelectOrtModelType:
                 rope_type="longrope",
             )
             == model_type
+        )
+
+    def test_longrope_always_long_uses_generic_decoder(self, monkeypatch):
+        monkeypatch.setattr(flags, "longrope_always_long", True)
+        assert (
+            _select_ort_model_type("phi3", "phi3", is_decoder_only=True, rope_type="longrope")
+            == "decoder"
         )
 
 
@@ -4070,6 +4078,16 @@ def test_phi3_longrope_runtime_type_is_preserved(tmp_path, model_type):
 @pytest.mark.parametrize("model_type", ["phi3", "phi3small", "phimoe"])
 def test_phi3_without_longrope_emits_generic_decoder(tmp_path, model_type):
     result = write_ort_genai_config(_make_fake_llm_pkg(model_type), str(tmp_path))
+    with open(result["genai_config"], encoding="utf-8") as handle:
+        config = json.load(handle)
+    assert config["model"]["type"] == "decoder"
+
+
+def test_phi3_longrope_always_long_emits_generic_decoder(tmp_path, monkeypatch):
+    monkeypatch.setattr(flags, "longrope_always_long", True)
+    pkg = _make_fake_llm_pkg("phi3")
+    pkg.config.rope_type = "longrope"
+    result = write_ort_genai_config(pkg, str(tmp_path))
     with open(result["genai_config"], encoding="utf-8") as handle:
         config = json.load(handle)
     assert config["model"]["type"] == "decoder"

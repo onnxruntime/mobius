@@ -5,9 +5,12 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 
+from mobius._flags import flags
 from mobius._testing import create_test_builder, create_test_input, make_config
 from mobius.components._rotary_embedding import (
     ChunkedMRope,
@@ -127,6 +130,20 @@ class TestRopeVariants:
         rope = LongRope(config)
         assert rope.has_long_cache
         assert next(iter(rope.cos_cache.shape)) == 96
+
+    def test_long_rope_always_long_uses_only_long_factors(self, monkeypatch):
+        monkeypatch.setattr(flags, "longrope_always_long", True)
+        config = make_config(
+            max_position_embeddings=64,
+            original_max_position_embeddings=32,
+            rope_scaling={"short_factor": [1.0] * 8, "long_factor": [4.0] * 8},
+        )
+        rope = LongRope(config)
+        assert not rope.has_long_cache
+        assert list(rope.cos_cache.shape) == [64, 8]
+        scale = math.sqrt(1 + math.log(2.0) / math.log(32))
+        expected_cos, _ = _get_cos_sin_cache(64, _get_default_inv_freq(config) / 4.0, scale)
+        np.testing.assert_allclose(rope.cos_cache.const_value.numpy(), expected_cos, rtol=1e-6)
 
     def test_dynamic_ntk_rope_with_factor(self):
         """DynamicNTKRope with factor (standard, no alpha) applies NTK scaling."""
