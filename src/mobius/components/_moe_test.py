@@ -11,8 +11,11 @@ import pytest
 import torch
 import torch.nn.functional as torch_functional
 
+from mobius._build_context import build_context
 from mobius._builder import _cast_module_dtype
 from mobius._configs import QuantizationConfig
+from mobius._execution_providers import ep_registry
+from mobius._flags import override_flags
 from mobius._testing import (
     create_test_builder,
     create_test_input,
@@ -107,33 +110,34 @@ class TestMoELayer:
         layer = MoELayer(config)
         assert len(layer.experts) == 8
 
-    def test_moe_layer_linear_class_used_for_dense_expert_fallback(self):
-        # When the config doesn't match the native QMoE ABI (e.g. no
-        # quantization here), MoELayer falls back to per-expert dense MLPs.
-        # linear_class must be threaded through to that fallback, not just
-        # to the fused QMoE path -- otherwise quantized dense-fallback
-        # experts would silently lose quantization.
+    def test_custom_expert_linear_cannot_use_grouped_export(self):
+        from mobius._moe_policy import SparseMoEExportError
         from mobius.components._common import Linear
 
-        created = []
-
         class TrackingLinear(Linear):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, **kwargs)
-                created.append(self)
+            pass
 
         config = make_config(num_local_experts=4, num_experts_per_tok=2)
         layer = MoELayer(config, linear_class=TrackingLinear)
-        assert layer.experts is not None
-        assert len(created) > 0
-        assert all(isinstance(p, TrackingLinear) for p in created)
+        builder, op, _ = create_test_builder()
+        hidden = create_test_input(builder, "hidden", [1, 8, 64])
+        with (
+            override_flags(experimental_opset29=True),
+            build_context(ep_registry.require("onnx-standard")),
+            pytest.raises(SparseMoEExportError, match="ordinary unquantized MLP experts"),
+        ):
+            layer(op, hidden)
 
     def test_moe_layer_forward(self):
         config = make_config(num_local_experts=4, num_experts_per_tok=2)
         layer = MoELayer(config)
         builder, op, graph = create_test_builder()
         hidden = create_test_input(builder, "hidden", [1, 8, 64])
-        result = layer(op, hidden)
+        with (
+            override_flags(experimental_opset29=True),
+            build_context(ep_registry.require("onnx-standard")),
+        ):
+            result = layer(op, hidden)
         builder._adapt_outputs([result], "")
         assert graph.num_nodes() > 0
 
@@ -158,7 +162,11 @@ class TestMoELayer:
         layer = MoELayer(config, gate=gate)
         builder, op, graph = create_test_builder()
         hidden = create_test_input(builder, "hidden", [1, 8, 64])
-        result = layer(op, hidden)
+        with (
+            override_flags(experimental_opset29=True),
+            build_context(ep_registry.require("onnx-standard")),
+        ):
+            result = layer(op, hidden)
         builder._adapt_outputs([result], "")
         assert graph.num_nodes() > 0
 
@@ -173,12 +181,27 @@ class TestMoELayer:
             hidden_act=activation,
             mlp_bias=bias,
         )
-        grouped = GroupedMoELayer(MoELayer(config))
+        grouped = MoELayer(config)
         graph, builder = _make_graph(name="grouped_moe")
         hidden = builder.input("hidden", dtype=ir.DataType.FLOAT, shape=[2, 3, 4])
-        builder.add_output(grouped(builder.op, hidden), "output")
+        with (
+            override_flags(experimental_opset29=True),
+            build_context(ep_registry.require("onnx-standard")),
+        ):
+            builder.add_output(grouped(builder.op, hidden), "output")
         model = _make_model(graph)
         model.graph.opset_imports[""] = 29
+        selected = next(node.outputs[1] for node in graph if node.op_type == "TopK")
+        expert_matmuls = [node for node in graph if node.op_type == "GroupedMatMul"]
+        assert len(expert_matmuls) == 3
+        assert all(node.inputs[1].dtype == ir.DataType.FLOAT for node in expert_matmuls)
+        ids = expert_matmuls[0].inputs[2]
+        assert ids.producer().inputs[0] is selected
+        assert expert_matmuls[1].inputs[2] is ids
+        assert expert_matmuls[2].inputs[2].producer().inputs[0] is ids
+        assert not any(
+            node.op_type in {"DequantizeLinear", "DequantizePacked"} for node in graph
+        )
 
         rng = np.random.default_rng(0)
         state = {}
@@ -243,7 +266,11 @@ class TestMoELayer:
             layer = GroupedMoELayer(MoELayer(config))
             builder, op, graph = create_test_builder()
             hidden = create_test_input(builder, "hidden", [1, 8, 64])
-            builder._adapt_outputs([layer(op, hidden)], "")
+            with (
+                override_flags(experimental_opset29=True),
+                build_context(ep_registry.require("onnx-standard")),
+            ):
+                builder._adapt_outputs([layer(op, hidden)], "")
             counts.append(
                 (
                     graph.num_nodes(),

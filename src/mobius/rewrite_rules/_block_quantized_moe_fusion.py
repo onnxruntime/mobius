@@ -795,39 +795,18 @@ def _remove_dead_nodes(graph: ir.Graph) -> None:
             del graph.initializers[name]
 
 
-def _fail_closed(layer: _DenseMoELayer, reason: _UnfusableError, *, allow_dense: bool) -> None:
-    """Fail closed (or, when opted in, keep the dense fallback) for one layer.
-
-    Raises :class:`~mobius.integrations.gguf.SparseMoEExportError` -- the same
-    typed capability error the GGUF builder's sparse-MoE honesty gate uses -- so
-    a routed native-block MoE that cannot be sparse-fused aborts export instead
-    of silently shipping a dense-all-expert graph. ``allow_dense`` downgrades the
-    abort to a loud warning that leaves the runnable dense fallback in place.
-    """
+def _fail_closed(layer: _DenseMoELayer, reason: _UnfusableError) -> None:
+    """Reject a nonmatching native-block schema fixture."""
     detail = (
         f"routed native-block MoE at {layer.selected_experts.name!r} cannot be "
         f"expressed as one sparse pkg.nxrt::BlockQuantizedMoE node: {reason}"
     )
-    if allow_dense:
-        logger.warning(
-            "allow_dense_moe: %s. Keeping the per-expert BlockQuantizedMatMul "
-            "dense fallback (every expert runs for every token; not a "
-            "performance path, no throughput claim).",
-            detail,
-        )
-        return
-    # Imported lazily: the typed error lives in the GGUF export layer, and this
-    # generic rewrite must not pull that (huggingface_hub/gguf) stack in at
-    # import time -- only when it actually has to fail an export closed.
-    from mobius.integrations.gguf import SparseMoEExportError
+    from mobius._moe_policy import SparseMoEExportError
 
     raise SparseMoEExportError(
         f"Sparse-MoE export blocker: {detail}. No sparse top-k BlockQuantizedMoE "
         "fusion was applied, so exporting would build a dense-all-expert graph "
-        "(every expert evaluated for every token) with no performance guarantee, "
-        "so the build fails closed by default. To allow the dense fallback, re-run with "
-        "allow_dense_moe=True (or set MOBIUS_ALLOW_DENSE_MOE_EXPERTS=1); this "
-        "makes no throughput claim."
+        "(every expert evaluated for every token), which is unsupported."
     ) from reason
 
 
@@ -835,9 +814,21 @@ def fuse_block_quantized_moe(
     model: ir.Model,
     *,
     allow_dense_moe: bool | None = None,
+) -> int:
+    """Reject the retired GGUF native-block MoE export path."""
+    from mobius._moe_policy import reject_dense_moe_opt_in, unsupported_moe
+
+    reject_dense_moe_opt_in(allow_dense_moe)
+    raise unsupported_moe("pkg.nxrt::BlockQuantizedMoE is not an export route.")
+
+
+def _fuse_block_quantized_moe_fixture(
+    model: ir.Model,
+    *,
+    allow_dense_moe: bool | None = None,
     _allow_perproj_v2_schema: bool = False,
 ) -> int:
-    """Fuse every dense-fallback native-block MoE subgraph into ``BlockQuantizedMoE``.
+    """Build test fixtures for the retired ``BlockQuantizedMoE`` ABI.
 
     Reuses the existing ``BlockQuantizedMatMul`` native blocks byte-for-byte
     (pure expert-major stack/concat, no requantization). Routing is reconstructed
@@ -854,24 +845,18 @@ def fuse_block_quantized_moe(
     formats across experts, a per-expert bias, an incomplete/untraceable expert
     group, ragged packed shapes -- raises
     :class:`~mobius.integrations.gguf.SparseMoEExportError` by default.
-    Explicit dense opt-in retains the existing graph with a warning instead.
+    This low-level schema rewrite is not used by the production exporter.
 
     Args:
         model: The IR model to rewrite in place.
-        allow_dense_moe: When ``True``, an unfusable routed native-block layer is
-            left as the runnable dense fallback (with a loud warning) instead of
-            failing closed. When ``None`` (default), the value of the
-            ``allow_dense_moe_experts`` flag / ``MOBIUS_ALLOW_DENSE_MOE_EXPERTS``
-            environment variable is used (default ``False``). This makes no
-            throughput claim and never enables an unsupported fused ABI.
+        allow_dense_moe: Obsolete. Passing ``True`` raises ``SparseMoEExportError``.
         _allow_perproj_v2_schema: Private, test-only switch. A layer that mixes
             native formats across its fc1/fc2/fc3 banks (e.g. GLM-5.2 UD-IQ1 with
             an iq1 gate/up and a higher-bit down) can only be expressed with the
             ``block_layout_version=2`` per-projection ``BlockQuantizedMoE`` ABI.
             No shipped onnx-genai runtime implements that ABI, so this defaults to
             ``False`` (fail closed): the production ``build_from_gguf`` path never
-            sets it, and a mixed-format layer rejects by default (or retains its
-            dense graph with explicit opt-in) rather than emitting an unrunnable
+            sets it, and a mixed-format layer rejects rather than emitting an unrunnable
             v2 node. It is ``True`` only in schema-construction tests
             that assert the v2 node's shape; that node is not runnable and must
             never be shipped. Until a real typed runtime-capability handshake
@@ -881,13 +866,11 @@ def fuse_block_quantized_moe(
         The number of MoE layers fused.
 
     Raises:
-        SparseMoEExportError: A routed native-block MoE layer cannot be sparse
-            fused and ``allow_dense_moe=True`` was not requested.
+        SparseMoEExportError: The candidate cannot be fused.
     """
-    if allow_dense_moe is None:
-        from mobius._flags import flags
+    from mobius._moe_policy import reject_dense_moe_opt_in
 
-        allow_dense_moe = flags.allow_dense_moe_experts
+    reject_dense_moe_opt_in(allow_dense_moe)
 
     graph = model.graph
     selectors = _find_moe_selectors(graph)
@@ -907,7 +890,7 @@ def fuse_block_quantized_moe(
                 _plan_layer(layer, index, allow_perproj_v2_schema=_allow_perproj_v2_schema)
             )
         except _UnfusableError as reason:
-            _fail_closed(layer, reason, allow_dense=allow_dense_moe)
+            _fail_closed(layer, reason)
 
     # Pass 2: emit only after every candidate validated (all-or-fail-closed).
     for plan in plans:

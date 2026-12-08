@@ -13,12 +13,15 @@ from typing import ClassVar
 import onnx_ir as ir
 from onnxscript import OpBuilder, nn
 
+from mobius._build_context import ep_capabilities
 from mobius._configs import ArchitectureConfig, QuantizationConfig
+from mobius._moe_policy import require_grouped_moe, supports_native_moe, unsupported_moe
 from mobius._weight_utils import (
     QMoEQuantizationLayout,
     resolve_qmoe_quantization,
     supported_qmoe_quantization,
 )
+from mobius.components._common import Linear
 from mobius.components._mlp import MLP
 
 
@@ -574,9 +577,18 @@ class MoELayer(nn.Module):
     def _qmoe_forward(self, op: OpBuilder, hidden_states: ir.Value, *gate_args):
         quantization = self._qmoe_quantization
         assert quantization is not None
+        if not supports_native_moe(packed=True) or quantization.has_int3:
+            raise unsupported_moe(
+                f"No qualified native packed QMoE ABI on {ep_capabilities().name!r}; "
+                "GroupedMatMul-29 accepts floating expert banks only."
+            )
         router_probs, router_weights, normalize, output_scale = (
             _realize_gate_and_get_qmoe_routing(op, self.gate, hidden_states, *gate_args)
         )
+        if ep_capabilities().name == "cuda" and router_weights is not None:
+            if type(self.gate) is not SoftmaxTopKGate or not normalize:
+                raise unsupported_moe("CUDA QMoE does not honor explicit routing weights.")
+            router_weights = None
 
         router_probs = _flatten_to_2d(op, router_probs)
         if router_weights is not None:
@@ -674,56 +686,27 @@ class MoELayer(nn.Module):
     def forward(self, op: OpBuilder, hidden_states: ir.Value, *gate_args):
         if self.experts is None:
             return self._qmoe_forward(op, hidden_states, *gate_args)
+        return self._grouped_forward(op, hidden_states, *gate_args)
 
-        routing_weights, selected_experts = self.gate(op, hidden_states, *gate_args)
-
-        result = None
-        for expert_idx, expert in enumerate(self.experts):
-            expert_output = expert(op, hidden_states)
-            expert_id = op.Constant(value_int=expert_idx)
-            match = op.Equal(selected_experts, expert_id)
-            match_float = op.CastLike(match, routing_weights)
-            weighted = op.Mul(routing_weights, match_float)
-            weight = op.ReduceSum(weighted, [-1], keepdims=True)
-            contribution = op.Mul(expert_output, weight)
-            if result is None:
-                result = contribution
-            else:
-                result = op.Add(result, contribution)
-
-        return result
-
-
-class GroupedMoELayer(MoELayer):
-    """Ordinary gated experts with unchanged routing and GroupedMatMul-29.
-
-    Keeps the loop representation's parameter names, but computes only selected
-    experts. Custom expert classes are rejected rather than approximated.
-    """
-
-    def __init__(self, source: MoELayer):
-        nn.Module.__init__(self)
-        if source.experts is None or any(type(e) is not MLP for e in source.experts):
-            raise ValueError("GroupedMoELayer requires ordinary unquantized MLP experts.")
-        for name in ("gate_proj", "up_proj", "down_proj"):
-            bias_presence = {getattr(e, name).bias is not None for e in source.experts}
-            if len(bias_presence) != 1:
-                raise ValueError(
-                    f"GroupedMoELayer requires consistent {name} bias presence across experts."
-                )
-        self.num_experts = source.num_experts
-        self.top_k = source.top_k
-        self.gate = source.gate
-        self.experts = source.experts
-
-    def forward(self, op: OpBuilder, hidden_states: ir.Value, *gate_args):
-        routing_weights, selected_experts = self.gate(op, hidden_states, *gate_args)
-        # Calls realize each child in its original scope. Unused loop nodes are
-        # removed by the normal exporter; only these qualified weights survive.
+    def _grouped_forward(
+        self, op: OpBuilder, hidden_states: ir.Value, *gate_args, fp32_weighting: bool = False
+    ):
+        require_grouped_moe()
         experts = self.experts
-        if experts is None or not isinstance(experts[0], MLP):
-            raise ValueError("GroupedMoELayer requires ordinary MLP experts.")
-        banks: dict[str, list] = {name: [] for name in ("gate_proj", "up_proj", "down_proj")}
+        projections = ("gate_proj", "up_proj", "down_proj")
+        if not experts or any(
+            type(expert) is not MLP
+            or any(type(getattr(expert, name)) is not Linear for name in projections)
+            for expert in experts
+        ):
+            raise unsupported_moe(
+                "Grouped dispatch requires ordinary unquantized MLP experts."
+            )
+        for name in projections:
+            if len({getattr(expert, name).bias is not None for expert in experts}) != 1:
+                raise unsupported_moe(f"Inconsistent {name} bias presence across experts.")
+        routing_weights, selected_experts = self.gate(op, hidden_states, *gate_args)
+        banks: dict[str, list] = {name: [] for name in projections}
         biases: dict[str, list] = {name: [] for name in banks}
         for expert in experts:
             op.builder.push_module(expert.name or "expert", type(expert).__qualname__)
@@ -769,8 +752,27 @@ class GroupedMoELayer(MoELayer):
         if bias_banks["down_proj"] is not None:
             projected = op.Add(projected, op.Gather(bias_banks["down_proj"], ids, axis=0))
         routing = op.Reshape(routing_weights, [-1, self.top_k, 1])
-        combined = op.ReduceSum(op.Mul(projected, routing), [1], keepdims=False)
+        weighted = (
+            op.CastLike(op.Mul(op.Cast(projected, to=ir.DataType.FLOAT), routing), projected)
+            if fp32_weighting
+            else op.Mul(projected, op.CastLike(routing, projected))
+        )
+        combined = op.ReduceSum(weighted, [1], keepdims=False)
         return op.Reshape(combined, op.Shape(hidden_states))
+
+
+class GroupedMoELayer(MoELayer):
+    """Explicit grouped adapter retaining the source's qualified parameter names."""
+
+    def __init__(self, source: MoELayer):
+        nn.Module.__init__(self)
+        self.num_experts = source.num_experts
+        self.top_k = source.top_k
+        self.gate = source.gate
+        self.experts = source.experts
+
+    def forward(self, op: OpBuilder, hidden_states: ir.Value, *gate_args):
+        return self._grouped_forward(op, hidden_states, *gate_args)
 
 
 class GroupedGatedSharedMoELayer(GroupedMoELayer):

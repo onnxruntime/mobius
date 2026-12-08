@@ -18,6 +18,7 @@ import torch
 from onnxscript import OpBuilder, nn
 
 from mobius._configs import ArchitectureConfig, LongcatFlashConfig
+from mobius._moe_policy import unsupported_moe
 from mobius.components import (
     MLP,
     Embedding,
@@ -244,31 +245,9 @@ class _LongcatFlashMoE(nn.Module):
         )
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value):
-        routing_weights, selected_experts = self.router(op, hidden_states)
-        # routing_weights: (B*S, top_k), selected_experts: (B*S, top_k)
-
-        result = None
-        total_experts = self.n_routed_experts + self.zero_expert_num
-        for expert_idx in range(total_experts):
-            if expert_idx < self.n_routed_experts:
-                # Real expert: apply gate/up/down MLP projection
-                expert_output = self.experts[expert_idx](op, hidden_states)
-            else:
-                # Identity/zero expert: output is the input unchanged
-                expert_output = hidden_states
-
-            expert_id = op.Constant(value_int=expert_idx)
-            match = op.Equal(selected_experts, expert_id)
-            match_float = op.Cast(match, to=1)  # (B*S, top_k) FLOAT
-            weighted = op.Mul(routing_weights, match_float)
-            weight = op.ReduceSum(weighted, [-1], keepdims=True)  # (B*S, 1)
-            contribution = op.Mul(expert_output, weight)
-            if result is None:
-                result = contribution
-            else:
-                result = op.Add(result, contribution)
-
-        return result
+        raise unsupported_moe(
+            "LongCat Flash identity experts have no qualified sparse lowering."
+        )
 
 
 class LongcatFlashDecoderLayer(nn.Module):

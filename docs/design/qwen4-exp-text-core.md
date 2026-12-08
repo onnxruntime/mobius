@@ -100,36 +100,14 @@ before deployment, or select FP32/FP16. BF16 text-only exports and other EPs
 are unchanged. Successful export does not establish numerical qualification.
 
 With experimental opset 29, routed experts use two standard `GroupedMatMul`
-calls driven by top-k expert IDs. This is selected-expert dispatch, not the
-inefficient fallback that evaluates every expert for every token, and does not
-require `allow_dense_moe=True`. When packed source weights are decoded into a
-full bank before grouped dispatch, that materialization cost remains separate;
-the graph alone makes no quantized-kernel throughput claim. Actual all-expert
-native-block fallbacks remain disabled by default and require explicit opt-in.
-
-The standard expert dispatch selects TopK from float32 router probabilities
-with a one-dimensional INT64 K tensor. When requested, it divides the selected
-probabilities by their float32 sum (not a second softmax), then casts route
-weights to model dtype. A single Scan traverses ascending expert IDs and carries
-only the `[T,H]` output accumulator, with no scan-output history. NonZero finds
-token/route pairs for each expert; an If skips empty experts. The nonempty branch
-scalar-gathers the expert's contiguous `[2I,H]` gate/up and `[H,I]` down matrices
-from lexically captured parent banks, applies SwiGLU, multiplies by route weights,
-and replaces the affected accumulator rows with their old values plus the
-contribution. SiLU evaluates `gate / (1 + exp(-gate))` in FP32 and casts its
-result back before multiplying by `up`, preserving HF's activation rounding
-without prematurely materializing a low-precision sigmoid. Expert projections,
-the up product, and accumulation stay in model dtype; optional routed scaling
-is applied after accumulation. The shared sigmoid-gated expert is unchanged.
-
-The compute graph is independent of expert count: E=2 and E=512 tiny fixtures
-have the same recursive node count and exactly two MatMuls in the expert body.
-Weight storage remains O(EHI); per-expert activation workspace is O(RI+RH),
-where R<=T, plus routing `[T,K]` and accumulator `[T,H]`. There are no
-`[T,K,H,I]` gathered banks or dense `[T,E,I]` activations. Scan still visits all
-E experts and may incur control-flow, NonZero, and scatter overhead; this is
-not a sparse-kernel performance claim. Existing FP8 QDQ bank reconstruction can
-remain O(E) in runtime memory and is not optimized by this dispatch.
+calls driven by top-k expert IDs and accept only floating expert banks.
+Without opset 29, a qualified native `com.microsoft::MoE` path is required.
+Packed routed source banks are rejected rather than decoded in full.
+Grouped dispatch selects from FP32 softmax probabilities and optionally
+renormalizes the selected routes. Native MoE receives logits and owns the
+softmax, so the probabilities are never softmaxed twice. The shared
+sigmoid-gated expert is unchanged. The retired opset-24 Scan is a test oracle,
+not an export route.
 
 Standard-only validation runs after optimization, after package opset lowering,
 and after Transformers dense/streaming/QDQ binding. It recursively checks main
@@ -320,18 +298,9 @@ single aggregate: all 3,101 `mtp.*` tensors are marked
 `model.visual.*` tensors are identified as belonging to the dependent
 multimodal PR.
 
-```bash
-mobius build \
-  --model unsloth/Qwen3.8-Flash-Next-FP8 \
-  --revision 41cc25fe32cc20053a59c89716196897580cddf6 \
-  --text-only \
-  --external-data safetensors \
-  --max-shard-size 5GB \
-  output/
-```
-
-Pass `--dequantize` (or API `keep_quantized=False`) only when an explicitly
-dense BF16 reconstruction is required.
+This QDQ path applies to non-routed weights. Checkpoints with FP8 routed
+expert projections, including packed Qwen4 Exp expert checkpoints, are
+rejected with `SparseMoEExportError`, including with `--dequantize`.
 
 The FP8 loader currently targets the text-only component and reports visual
 tensors separately. The branch includes the multimodal graph implementation,

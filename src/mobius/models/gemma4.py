@@ -37,6 +37,7 @@ from mobius._build_context import ep_capabilities, is_prefill_prefix_pruning_ena
 from mobius._configs import ArchitectureConfig, Gemma4Config, QuantizationConfig
 from mobius._constants import GEMMA4_CUSTOM_GEGLU_METADATA_KEY
 from mobius._flags import flags
+from mobius._moe_policy import require_grouped_moe, supports_native_moe, unsupported_moe
 from mobius._weight_utils import (
     QMoEQuantizationLayout,
     is_packed_quant_key,
@@ -2085,8 +2086,8 @@ class Gemma4DecoderLayer(nn.Module):
             caps = ep_capabilities()
             custom_geglu = caps.name == "cuda" and flags.gemma4_custom_geglu
             if self.moe is not None:
-                if not (caps.supports_fused_moe and custom_geglu):
-                    raise NotImplementedError(
+                if not (supports_native_moe(packed=True) and custom_geglu):
+                    raise unsupported_moe(
                         "Quantized Gemma4 MoE requires a GEGLU-capable custom CUDA runtime "
                         "and MOBIUS_GEMMA4_CUSTOM_GEGLU=1."
                     )
@@ -2095,7 +2096,7 @@ class Gemma4DecoderLayer(nn.Module):
                     normed_flat,
                 )
             elif (
-                caps.supports_fused_moe
+                supports_native_moe()
                 and self._fused_moe_activation is not None
                 and (self._fused_moe_activation != "geglu" or custom_geglu)
             ):
@@ -2162,10 +2163,9 @@ class Gemma4DecoderLayer(nn.Module):
                     moe_result = _mark_custom_geglu_runtime(moe_result)
                 moe_out_flat = op.CastLike(moe_result, normed_flat)  # [B*S, H]
             else:
-                # EPs without fused MoE support fall back to a static
-                # per-expert unroll.
+                require_grouped_moe()
                 router_logits = self.router(op, residual_flat)
-                moe_out_flat = self._dispatch_moe_fallback(
+                moe_out_flat = self._dispatch_grouped_moe(
                     op,
                     normed_flat,
                     op.Softmax(op.Cast(router_logits, to=ir.DataType.FLOAT), axis=-1),
@@ -2195,30 +2195,13 @@ class Gemma4DecoderLayer(nn.Module):
 
         return hidden_states, present_key_value
 
-    def _dispatch_moe_fallback(
+    def _dispatch_grouped_moe(
         self,
         op: OpBuilder,
         normed_flat: ir.Value,
         router_probs: ir.Value,
     ) -> ir.Value:
-        """Fallback expert dispatch when the fused MoE op is unavailable.
-
-        Vectorized dense evaluation: every expert is evaluated for every token
-        with batched ``Einsum`` GEMMs, then masked by a scattered top-K routing
-        weight. This emits O(1) ONNX nodes per layer (independent of expert
-        count), unlike a per-expert static unroll which produces O(E x K) nodes
-        (~6k per layer at E=128/K=8 — impractical for large MoE checkpoints).
-
-        This preserves the reference activation and routing boundaries, but
-        kernel-dependent accumulation still requires numerical qualification.
-
-        Args:
-            normed_flat: [T, H] — pre-normed input for the experts (T = B*S).
-            router_probs: [T, E] — full softmax router probabilities.
-
-        Returns:
-            [T, H] — weighted sum of expert outputs.
-        """
+        """Apply exact expert activation and scaling to the selected routes."""
         moe_inter = self._moe_intermediate_size
 
         # Top-K selection: top_weights_raw/top_indices both [T, K]
@@ -2235,54 +2218,31 @@ class Gemma4DecoderLayer(nn.Module):
         pes_topk = op.Gather(self.router.per_expert_scale, top_indices, axis=0)  # [T, K]
         top_weights = op.Mul(top_weights, op.CastLike(pes_topk, top_weights))  # [T, K]
 
-        # Scatter the renormalized top-K weights back to a dense [T, E] vector.
-        num_tokens = op.Shape(normed_flat, start=0, end=1)  # [1]
-        dense_shape = op.Concat(
-            num_tokens, op.Constant(value_ints=[self._num_experts]), axis=0
-        )  # [T, E]
-        dense_w = op.CastLike(
-            op.ConstantOfShape(dense_shape, value=ir.tensor(np.zeros(1, dtype=np.float32))),
-            top_weights,
-        )
-        selected = op.ScatterElements(
-            op.Cast(dense_w, to=ir.DataType.BOOL),
-            top_indices,
-            op.ConstantOfShape(
-                op.Shape(top_indices), value=ir.tensor(np.ones(1, dtype=np.bool_))
-            ),
-            axis=1,
-        )  # [T, E], independent of routing weights or learned expert scales
-        dense_w = op.ScatterElements(dense_w, top_indices, top_weights, axis=1)  # [T, E]
-
         # fc1_experts_weights [E, 2*moe_inter, H] stores gate rows then up rows.
         gate_w = op.Slice(self.fc1_experts_weights, [0], [moe_inter], [1])  # [E, moe_inter, H]
         up_w = op.Slice(
             self.fc1_experts_weights, [moe_inter], [2 * moe_inter], [1]
         )  # [E, moe_inter, H]
 
-        # Dense per-expert gate/up projections: [T, H] x [E, moe_inter, H] -> [T, E, moe_inter]
-        gate = op.Einsum(normed_flat, gate_w, equation="th,eih->tei")
-        up = op.Einsum(normed_flat, up_w, equation="th,eih->tei")
+        gate = op.GroupedMatMul(normed_flat, gate_w, top_indices, transB=1)
+        up = op.GroupedMatMul(normed_flat, up_w, top_indices, transB=1)
         # Exact expert activation via ACT2FN: ``gelu_pytorch_tanh`` -> tanh-approx
         # GELU, bare ``gelu`` -> erf GELU, ``silu``/``swish`` -> Swish, etc. This
         # preserves the distinction between erf GELU and tanh-GEGLU.
         activated = self._moe_act_fn(op, gate)
-        inter = op.Mul(activated, up)  # [T, E, moe_inter]
-
-        # Down projection: [T, E, moe_inter] x [E, H, moe_inter] -> [T, E, H]
-        expert_out = op.Einsum(inter, self.fc2_experts_weights, equation="tei,ehi->teh")
-
-        # Sparse HF dispatch never evaluates unselected experts. Multiplying
-        # their nonfinite outputs by zero would contaminate selected results.
-        expert_out = op.Where(
-            op.Unsqueeze(selected, [2]), expert_out, op.CastLike(0.0, expert_out)
+        inter = op.Mul(activated, up)  # [T, k, moe_inter]
+        expert_out = op.GroupedMatMul(
+            op.Reshape(inter, [-1, moe_inter]),
+            self.fc2_experts_weights,
+            op.Reshape(top_indices, [-1, 1]),
+            transB=1,
         )
-        # Weight by the dense routing vector and sum over experts.
+        expert_out = op.Reshape(expert_out, [-1, self._top_k, self._hidden_size])
         # HF rounds each FP32-weighted contribution back to the expert dtype.
         weighted = op.CastLike(
-            op.Mul(op.Cast(expert_out, to=ir.DataType.FLOAT), op.Unsqueeze(dense_w, [2])),
+            op.Mul(op.Cast(expert_out, to=ir.DataType.FLOAT), op.Unsqueeze(top_weights, [2])),
             expert_out,
-        )  # [T, E, H] * [T, E, 1]
+        )
         return op.ReduceSum(weighted, [1], keepdims=0)  # [T, H]
 
 

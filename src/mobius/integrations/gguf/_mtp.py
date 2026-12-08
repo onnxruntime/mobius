@@ -633,6 +633,7 @@ def build_mtp_head_from_gguf(
     subdirectory alongside the backbone.
     """
     from mobius._builder import build_from_module
+    from mobius._moe_policy import reject_dense_moe_opt_in
     from mobius.integrations.gguf._builder import (
         _is_native_block_weight,
         _is_quantized_weight,
@@ -640,6 +641,7 @@ def build_mtp_head_from_gguf(
         _load_quantized_state_dict,
         _normalize_gguf_weights,
         _preflight_quantization_report,
+        _reject_packed_routed_experts,
         _replace_native_block_linears,
     )
     from mobius.integrations.gguf._tensor_processors import process_tensors
@@ -650,6 +652,15 @@ def build_mtp_head_from_gguf(
     mtp_blocks = getattr(config, "_gguf_mtp_block_indices", None)
     if not mtp_blocks:
         return None
+    reject_dense_moe_opt_in(allow_dense_moe)
+    _reject_packed_routed_experts(
+        gguf_model,
+        tensor_names=(
+            name
+            for name in gguf_model.tensor_names
+            if any(name.startswith(f"blk.{index}.") for index in mtp_blocks)
+        ),
+    )
     if gguf_model.architecture == "qwen4exp" and lossless_packed:
         from mobius.integrations.gguf._qwen4_moe import build_qwen4_mtp
 
@@ -687,16 +698,8 @@ def build_mtp_head_from_gguf(
         mtp_config.use_expert_bias = f"blk.{mtp_block_index}.exp_probs_b" in tensor_names
     module = HyV3MtpModel(mtp_config) if is_hy_v3 else Qwen35MtpModel(mtp_config)
     if lossless_packed:
-        from mobius.integrations.gguf._builder import (
-            _assert_grouped_moe_capability,
-            _replace_grouped_moe_layers,
-        )
         from mobius.integrations.gguf._packed import use_original_gguf_norms
 
-        _replace_grouped_moe_layers(module)
-        _assert_grouped_moe_capability(
-            module, source=f"{gguf_arch} MTP head", allow_dense=allow_dense_moe
-        )
         effective_norms = use_original_gguf_norms(module, gguf_arch)
 
     def _mapper(gguf_name: str, _arch: str) -> str | None:

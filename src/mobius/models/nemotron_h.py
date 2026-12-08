@@ -36,6 +36,7 @@ import torch
 from onnxscript import OpBuilder, nn
 
 from mobius._configs import NemotronHConfig
+from mobius._moe_policy import unsupported_moe
 from mobius._weight_utils import tie_word_embeddings
 from mobius.components import (
     FCMLP,
@@ -354,41 +355,7 @@ class NemotronHMoEBlock(nn.Module):
             )
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value):
-        residual = hidden_states
-
-        # Gate routes on original hidden states
-        routing_weights, selected_experts = self.gate(op, hidden_states)
-
-        # Optional latent projection before expert dispatch
-        if self._has_latent:
-            hidden_states = self.fc1_latent_proj(op, hidden_states)
-
-        # Loop-over-experts dispatch: each expert processes all tokens,
-        # then results are masked and weighted by routing weights
-        result = None
-        for expert_idx, expert in enumerate(self.experts):
-            expert_output = expert(op, hidden_states)
-            expert_id = op.Constant(value_int=expert_idx)
-            # match: True where this expert was selected
-            match = op.Equal(selected_experts, expert_id)
-            match_float = op.CastLike(match, routing_weights)
-            weighted = op.Mul(routing_weights, match_float)
-            # Sum matched routing weights across top_k dim → per-token weight
-            weight = op.ReduceSum(weighted, [-1], keepdims=True)
-            contribution = op.Mul(expert_output, weight)
-            if result is None:
-                result = contribution
-            else:
-                result = op.Add(result, contribution)
-
-        # Optional latent projection back to hidden_size
-        if self._has_latent:
-            result = self.fc2_latent_proj(op, result)
-
-        # Add shared expert output (operates on original hidden states)
-        shared_output = self.shared_experts(op, residual)
-        result = op.Add(result, shared_output)
-        return result
+        raise unsupported_moe("NemotronH ReLU2 experts have no qualified sparse lowering.")
 
 
 class NemotronHMoELayer(nn.Module):

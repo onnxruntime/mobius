@@ -138,7 +138,14 @@ def build_from_gguf(
 | `mmproj` | Companion projector GGUF for a registry-evidenced multimodal route. |
 | `image_token_id` | Processor-owned image placeholder ID for an `mmproj` package. |
 | `static_cache`, `max_seq_len` | Request a fixed-width KV cache and optionally set its length. |
-| `allow_dense_moe` | Opt in to inefficient all-expert dense fallbacks (default `False`). Standard opset-29 grouped top-k dispatch does not require this opt-in; packed-bank decoding can still materialize the full weight bank. |
+| `allow_dense_moe` | Obsolete. `True` raises `SparseMoEExportError`. |
+
+For routed MoE, GGUF export requires floating source expert projections and an
+exact selected-expert route. Use `execution_provider="onnx-standard"` with
+experimental opset 29 for supported floating architectures. Packed GGUF expert
+banks are rejected from their tensor descriptors before decoding, including
+with `keep_quantized=False` and in MTP heads. This does not restrict packed
+non-expert weights or ordinary shared experts.
 | `reuse_gguf_weights` | Reuse compatible source tensor byte ranges in the saved package. |
 | `target_config` | Exact target configuration for a supported speculative draft model. |
 | `output_layer_indices` | Optional hidden-layer outputs to expose. |

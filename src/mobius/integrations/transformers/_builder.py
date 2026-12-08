@@ -22,6 +22,7 @@ from mobius._component_quantization import (
 )
 from mobius._configs import QuantizedWeightFormat
 from mobius._model_package import ModelPackage
+from mobius._moe_policy import unsupported_moe
 from mobius._registry import registry
 from mobius._weight_utils import WeightTransform
 from mobius.integrations._weight_loading import (
@@ -94,7 +95,7 @@ def _validate_native_gptoss_build_contract(
     if not _is_native_gptoss_mxfp4(config):
         return
     if execution_provider != "cuda":
-        raise ValueError(
+        raise unsupported_moe(
             "Native GPT-OSS MXFP4 requires explicit CUDA export. Pass "
             "--execution-provider cuda and --dtype f16 (or bf16); the default/CPU "
             "provider has no lossless fallback. ORT must be built with FP4 QMoE "
@@ -102,7 +103,7 @@ def _validate_native_gptoss_build_contract(
             "the available SM80 fallback/runtime configuration."
         )
     if config.dtype not in {ir.DataType.FLOAT16, ir.DataType.BFLOAT16}:
-        raise ValueError(
+        raise unsupported_moe(
             "Native GPT-OSS MXFP4 requires dtype='f16' or 'bf16' with "
             "--execution-provider cuda. ORT must be built with FP4 QMoE enabled "
             "(CUDA >=12.8); pre-Blackwell GPUs such as A100 may require the "
@@ -110,23 +111,25 @@ def _validate_native_gptoss_build_contract(
         )
 
 
-def _apply_gptoss_mxfp4_source_policy(
+def _validate_gptoss_mxfp4_source_policy(
     config,
     *,
     is_gptoss_mxfp4_source: bool,
     keep_quantized: bool,
     execution_provider: str,
-):
-    """Apply the build policy frozen from the original checkpoint config."""
+) -> None:
+    """Check the packed source contract before model or weight construction."""
     if not is_gptoss_mxfp4_source:
-        return config, False
+        return
     if keep_quantized:
         _validate_native_gptoss_build_contract(
             config,
             execution_provider=execution_provider,
         )
-        return config, False
-    return dataclasses.replace(config, quantization=None), True
+        return
+    raise unsupported_moe(
+        "GPT-OSS MXFP4 cannot use keep_quantized=False; export with native CUDA FP4 QMoE."
+    )
 
 
 def _is_qwen4_exp_composite(config) -> bool:
@@ -627,7 +630,7 @@ def build_transformers_model(
             "for the Microsoft W4A16/W8A16 custom-op ABI. Use dtype='f16' or "
             "set keep_quantized=False (--dequantize)."
         )
-    config, dequantize_gptoss_mxfp4 = _apply_gptoss_mxfp4_source_policy(
+    _validate_gptoss_mxfp4_source_policy(
         config,
         is_gptoss_mxfp4_source=is_gptoss_mxfp4_source,
         keep_quantized=keep_quantized,
@@ -690,8 +693,6 @@ def build_transformers_model(
         hf_config=parent_config,
     )
     model_module = module_class(config)
-    if dequantize_gptoss_mxfp4:
-        model_module._dequantize_mxfp4_checkpoint = True
     attach_hf_component_sources(
         model_module,
         model_type=model_type,
@@ -797,12 +798,6 @@ def build_transformers_model(
             )
         else:
             weight_transforms: dict[str, WeightTransform] = {}
-            if dequantize_gptoss_mxfp4:
-                logger.warning(
-                    "Explicit dense GPT-OSS MXFP4 reconstruction eagerly loads and "
-                    "dequantizes the checkpoint and can require substantial host "
-                    "memory. The default native MXFP4 streaming path is bounded."
-                )
             state_dict = _download_weights(model_id, revision=revision)
             if (
                 vibevoice_sources is not None

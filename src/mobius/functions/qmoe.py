@@ -1,17 +1,14 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Opset-29 reference function for the raw, blockwise INT4 CPU QMoE ABI."""
+"""Validation for the native raw blockwise INT4 QMoE ABI."""
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
 
-import numpy as np
 import onnx_ir as ir
-from onnxscript import OpBuilder
-from onnxscript._internal.builder import build_function
 
 from mobius.functions._moe_utils import (
     validate_block,
@@ -251,137 +248,11 @@ def validate_call(node: ir.Node) -> QMoEFunctionConfig:
 
 
 def qmoe(config: QMoEFunctionConfig) -> ir.Function:
-    """Create a fresh opset-29 body retaining all fifteen native positional slots."""
-    c = _validate_config(config)
+    """Reject lowering a native packed QMoE call to standard ONNX."""
+    from mobius._moe_policy import unsupported_moe
 
-    def body(
-        op: OpBuilder,
-        x,
-        router,
-        w1,
-        scale1,
-        bias1,
-        w2,
-        scale2,
-        bias2,
-        w3,
-        scale3,
-        bias3,
-        zero_points1,
-        zero_points2,
-        zero_points3,
-        router_weights,
-    ):
-        half = c.dtype == ir.DataType.FLOAT16
-
-        def ints(values: list[int]):
-            return op.Constant(value_ints=values)
-
-        def scalar(value: float):
-            return op.Constant(value_float=float(value))
-
-        def compute(value):
-            return op.Cast(value, to=ir.DataType.FLOAT) if half else value
-
-        def unpack(packed, shape: list[int]):
-            # TODO: Use a standard raw nibble-unpack operator if ONNX adds one.
-            # BitCast requires equal bit widths; DequantizePacked is GGUF-specific.
-            mask = op.Constant(value=ir.tensor(np.uint8(15)))
-            shift = op.Constant(value=ir.tensor(np.uint8(4)))
-            low = op.BitwiseAnd(packed, mask)
-            high = op.BitShift(packed, shift, direction="RIGHT")
-            pairs = op.Concat(
-                op.Unsqueeze(low, ints([-1])), op.Unsqueeze(high, ints([-1])), axis=-1
-            )
-            return op.Reshape(pairs, ints(shape))
-
-        def dequantize(
-            packed, scale, zero_points, has_zero_points: bool, rows: int, width: int
-        ):
-            weights = op.Cast(unpack(packed, [c.experts, rows, width]), to=ir.DataType.UINT4)
-            blocks = width // c.block
-            if has_zero_points:
-                zeros = unpack(zero_points, [c.experts, rows, -1])
-                zeros = op.Slice(zeros, ints([0]), ints([blocks]), ints([2]))
-            else:
-                # Native QMoE defaults to 8, whereas omitted ONNX DQ zeros mean 0.
-                zeros = op.ConstantOfShape(
-                    op.Shape(scale), value=ir.tensor(np.array([8], dtype=np.uint8))
-                )
-            zeros = op.Cast(zeros, to=ir.DataType.UINT4)
-            return op.DequantizeLinear(weights, scale, zeros, axis=2, block_size=c.block)
-
-        router, scale1, scale2 = compute(router), compute(scale1), compute(scale2)
-        # QMoE selects logits first, with descending expert-ID ties.
-        # With a negative step, end=-E-1 includes expert 0.
-        reversed_router = op.Slice(
-            router, ints([c.experts - 1]), ints([-c.experts - 1]), ints([1]), ints([-1])
-        )
-        logits, indices = op.TopK(reversed_router, ints([c.k]), axis=1, sorted=1, _outputs=2)
-        selected = op.Sub(ints([c.experts - 1]), indices)
-        if c.router_weights:
-            routing = op.GatherElements(compute(router_weights), selected, axis=1)
-            if c.normalize:
-                total = op.ReduceSum(routing, ints([1]), keepdims=1)
-                zero = op.Equal(total, scalar(0))
-                safe_total = op.Where(zero, scalar(1), total)
-                routing = op.Where(zero, scalar(0), op.Div(routing, safe_total))
-        else:
-            routing = op.Softmax(logits, axis=1)
-        # CPU does not enqueue routes <=1e-8, including negative scales.
-        active = op.Greater(routing, scalar(1e-8))
-        first_weights = dequantize(
-            w1, scale1, zero_points1, c.zero_points1, 2 * c.intermediate, c.hidden
-        )
-        down_weights = dequantize(
-            w2, scale2, zero_points2, c.zero_points2, c.hidden, c.intermediate
-        )
-        flat = op.Reshape(compute(x), ints([-1, c.hidden]))
-        first = op.GroupedMatMul(flat, first_weights, selected, transB=1)  # [T,k,2I]
-        # Interleaved FC1 outputs: even positions are gate, odd positions are up.
-        gate = op.Slice(first, ints([0]), ints([2 * c.intermediate]), ints([2]), ints([2]))
-        up = op.Slice(first, ints([1]), ints([2 * c.intermediate]), ints([2]), ints([2]))
-        if math.isfinite(c.limit):
-            gate = op.Min(gate, scalar(c.limit))
-            up = op.Clip(up, scalar(-c.limit), scalar(c.limit))
-        activated = op.SwiGLU(gate, op.Add(up, scalar(c.beta)), alpha=c.alpha)
-        down = op.GroupedMatMul(
-            op.Reshape(activated, ints([-1, c.intermediate])),
-            down_weights,
-            op.Reshape(selected, ints([-1, 1])),
-            transB=1,
-        )
-        down = op.Reshape(down, ints([-1, c.k, c.hidden]))
-        weighted = op.Mul(down, op.Unsqueeze(routing, ints([2])))
-        # Where also masks NaNs from inactive expert computation.
-        weighted = op.Where(op.Unsqueeze(active, ints([2])), weighted, scalar(0))
-        result = op.ReduceSum(weighted, ints([1]), keepdims=0)
-        result = op.Reshape(result, op.Shape(x), allowzero=1)
-        return op.Cast(result, to=ir.DataType.FLOAT16) if half else result
-
-    return build_function(
-        body,
-        [
-            ir.Value(name=name)
-            for name in (
-                "input",
-                "router_probs",
-                "fc1_experts_weights",
-                "fc1_scales",
-                "fc1_bias",
-                "fc2_experts_weights",
-                "fc2_scales",
-                "fc2_bias",
-                "fc3_experts_weights",
-                "fc3_scales",
-                "fc3_bias",
-                "fc1_zero_points",
-                "fc2_zero_points",
-                "fc3_zero_points",
-                "router_weights",
-            )
-        ],
-        domain="com.microsoft",
-        name="QMoE",
-        opset_imports={"": 29},
+    _validate_config(config)
+    raise unsupported_moe(
+        "QMoE has no standard packed lowering: GroupedMatMul-29 "
+        "accepts floating expert banks only."
     )

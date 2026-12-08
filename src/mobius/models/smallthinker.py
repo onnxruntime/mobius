@@ -19,6 +19,7 @@ import torch
 from onnxscript import OpBuilder, nn
 
 from mobius._configs import ArchitectureConfig
+from mobius._moe_policy import unsupported_moe
 from mobius.components import MLP, Attention, RMSNorm, create_attention_bias, initialize_rope
 from mobius.models.base import CausalLMModel, embedding_for_config, linear_class_for_config
 
@@ -102,20 +103,7 @@ class SmallThinkerMoELayer(nn.Module):
         expert_hidden_states: ir.Value,
         router_hidden_states: ir.Value,
     ):
-        routing_weights, selected_experts = self.gate(op, router_hidden_states)
-        result = None
-        for expert_index, expert in enumerate(self.experts):
-            expert_output = expert(op, expert_hidden_states)
-            matches = op.Equal(selected_experts, op.Constant(value_int=expert_index))
-            selected = op.Mul(routing_weights, op.CastLike(matches, routing_weights))
-            weight = op.CastLike(
-                op.ReduceSum(selected, [-1], keepdims=True),
-                expert_output,
-            )
-            contribution = op.Mul(expert_output, weight)
-            result = contribution if result is None else op.Add(result, contribution)
-        assert result is not None
-        return result
+        raise unsupported_moe("SmallThinker ReGLU experts have no qualified sparse lowering.")
 
 
 class SmallThinkerDecoderLayer(nn.Module):

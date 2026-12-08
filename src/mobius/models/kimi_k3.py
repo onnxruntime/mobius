@@ -12,6 +12,7 @@ import torch
 from onnxscript import OpBuilder, nn
 
 from mobius._configs import ArchitectureConfig, KimiK3Config
+from mobius._moe_policy import unsupported_moe
 from mobius.components import Linear, RMSNorm, create_attention_bias
 from mobius.models.base import (
     CausalLMModel,
@@ -376,21 +377,7 @@ class _KimiK3RoutedMoE(nn.Module):
         )
 
     def forward(self, op: OpBuilder, routing_input: ir.Value, latent: ir.Value) -> ir.Value:
-        routing_weights, selected_experts = self.gate(op, routing_input)
-        routed = None
-        for expert_idx, expert in enumerate(self.experts):
-            expert_output = expert(op, latent)
-            match = op.Equal(selected_experts, op.Constant(value_int=expert_idx))
-            weight = op.ReduceSum(
-                op.Mul(routing_weights, op.CastLike(match, routing_weights)),
-                [-1],
-                keepdims=True,
-            )
-            weight = op.CastLike(weight, expert_output)
-            contribution = op.Mul(expert_output, weight)
-            routed = contribution if routed is None else op.Add(routed, contribution)
-        assert routed is not None
-        return routed
+        raise unsupported_moe("Kimi K3 latent SiTU experts have no qualified sparse lowering.")
 
 
 class _KimiK3LatentMoE(nn.Module):

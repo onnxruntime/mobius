@@ -897,7 +897,7 @@ _SPECS: tuple[GGUFArchitectureSpec, ...] = (
         runtime=Support.DEFERRED,
         reason=(
             "Original-byte graph import requires experimental opset 29 and "
-            "onnx-standard. Mixed expert banks use selected-expert GroupedMatMul; "
+            "onnx-standard. Floating expert banks use selected-expert GroupedMatMul; "
             "runtime kernels and full-checkpoint numerical parity are not qualified."
         ),
     ),

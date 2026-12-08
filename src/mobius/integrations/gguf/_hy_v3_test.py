@@ -292,11 +292,15 @@ def test_hy_v3_exact_contract_rejects_noncontiguous_dense_schedule() -> None:
 def test_hy_v3_gguf_builds_trunk_and_independent_mtp(
     tmp_path: Path, fused_experts: bool
 ) -> None:
+    from mobius._flags import override_flags
     from mobius.integrations.gguf import build_from_gguf
 
     path = tmp_path / "tiny-hy-v3.gguf"
     _write_hy_v3(path, fused_experts=fused_experts)
-    package = build_from_gguf(path, keep_quantized=False)
+    with override_flags(experimental_opset29=True):
+        package = build_from_gguf(
+            path, keep_quantized=False, execution_provider="onnx-standard"
+        )
 
     assert package.mtp_head is not None
     trunk = package["model"]
@@ -327,31 +331,33 @@ def test_hy_v3_gguf_builds_trunk_and_independent_mtp(
 
 
 @pytest.mark.opset29
-def test_hy_v3_packed_mtp_requires_dense_opt_in(tmp_path: Path, caplog) -> None:
+def test_hy_v3_mtp_has_no_dense_opt_in(tmp_path: Path) -> None:
     from mobius._flags import override_flags
     from mobius.integrations.gguf import SparseMoEExportError, build_from_gguf
 
     path = tmp_path / "tiny-hy-v3.gguf"
     _write_hy_v3(path, fused_experts=False)
-    with override_flags(experimental_opset29=True, allow_dense_moe_experts=False):
-        with pytest.raises(
-            SparseMoEExportError, match=r"hy_v3 MTP head.*all-expert MoE execution"
-        ):
-            build_from_gguf(path, execution_provider="onnx-standard")
-        package = build_from_gguf(
-            path, execution_provider="onnx-standard", allow_dense_moe=True
-        )
-    assert package.mtp_head is not None
-    assert "hy_v3 MTP head" in caplog.text
-    assert "every expert for every token" in caplog.text
+    with (
+        override_flags(experimental_opset29=True, allow_dense_moe_experts=False),
+        pytest.raises(SparseMoEExportError, match="opt-in was removed"),
+    ):
+        build_from_gguf(path, execution_provider="onnx-standard", allow_dense_moe=True)
 
 
 def test_hy_v3_target_only_split_builds_without_sidecar(tmp_path: Path) -> None:
+    from mobius._flags import override_flags
     from mobius.integrations.gguf import build_from_gguf
 
     path = tmp_path / "tiny-hy-v3-target.gguf"
     _write_hy_v3(path, include_mtp=False, qkv_bias=True)
-    package = build_from_gguf(path, keep_quantized=False, static_cache=True, max_seq_len=32)
+    with override_flags(experimental_opset29=True):
+        package = build_from_gguf(
+            path,
+            keep_quantized=False,
+            static_cache=True,
+            max_seq_len=32,
+            execution_provider="onnx-standard",
+        )
 
     assert package.mtp_head is None
     assert sum(node.op_type == "Attention" for node in package["model"].graph) == 2

@@ -14,6 +14,7 @@ from onnx_ir import tensor_adapters
 from onnxscript import OpBuilder, nn
 
 from mobius._configs import ArchitectureConfig, GrokGGUFConfig, GroveMoEGGUFConfig
+from mobius._moe_policy import unsupported_moe
 from mobius._weight_utils import (
     WeightTransform,
     is_packed_quant_key,
@@ -721,17 +722,7 @@ class GroveMoEBlock(nn.Module):
         routing_weights: ir.Value,
         selected_experts: ir.Value,
     ) -> ir.Value:
-        result = None
-        for expert_index, expert in enumerate(experts):
-            expert_output = expert(op, hidden_states)
-            matches = op.Equal(selected_experts, op.Constant(value_int=expert_index))
-            weights = op.Mul(routing_weights, op.CastLike(matches, routing_weights))
-            weight = op.ReduceSum(weights, [-1], keepdims=True)
-            contribution = op.Mul(expert_output, weight)
-            result = contribution if result is None else op.Add(result, contribution)
-        if result is None:
-            raise RuntimeError("GroveMoE expert bank cannot be empty")
-        return result
+        raise unsupported_moe("GroveMoE has no qualified sparse lowering for its dual banks.")
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value) -> ir.Value:
         router_logits = self.gate(op, hidden_states)  # (B, S, E)

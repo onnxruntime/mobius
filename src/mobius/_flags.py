@@ -219,17 +219,7 @@ class _Flags:
     allow_dense_moe_experts: bool = dataclasses.field(
         default_factory=lambda: _env_bool("MOBIUS_ALLOW_DENSE_MOE_EXPERTS", False)
     )
-    """Opt in to inefficient all-expert MoE execution when sparse fusion is unavailable.
-
-    Default ``False``: reject native-block fallbacks that evaluate every expert
-    for every token. Set ``MOBIUS_ALLOW_DENSE_MOE_EXPERTS=1`` or pass
-    ``allow_dense_moe=True`` only for correctness study, without a throughput
-    claim. Source, layout, and architecture validation remain enforced.
-
-    Standard opset-29 ``GroupedMatMul`` dispatch computes only selected experts
-    and does not require this opt-in. Full-bank weight dequantization, when
-    present, is a separate materialization cost, not all-expert execution.
-    """
+    """Obsolete compatibility sentinel: builds reject it when enabled."""
 
 
 # Global singleton — import and use this directly.

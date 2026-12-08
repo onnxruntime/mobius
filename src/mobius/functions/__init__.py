@@ -54,7 +54,6 @@ from mobius.functions.packed_multi_head_attention import (
     packed_multi_head_attention,
 )
 from mobius.functions.qmoe import QMoEFunctionConfig, qmoe
-from mobius.functions.qmoe import validate_call as validate_qmoe_call
 from mobius.functions.skip_layer_normalization import (
     skip_layer_normalization,
     skip_simplified_layer_normalization,
@@ -169,9 +168,7 @@ def _register_moe_bodies(model: ir.Model) -> None:
         raise ValueError("MoE fallback requires experimental_opset29=True")
     if _core_opset_version(model.graph.opset_imports) != 29:
         raise ValueError("MoE fallback requires opset 29; rebuild under experimental opset29")
-    specializations: dict[
-        ir.OperatorIdentifier, tuple[MoEFunctionConfig | QMoEFunctionConfig, str]
-    ] = {}
+    specializations: dict[ir.OperatorIdentifier, tuple[MoEFunctionConfig, str]] = {}
     calls: list[tuple[ir.Node, str]] = []
     # Validate every target before any function construction.
     roots = [model.graph, *(fn.graph for fn in model.functions.values())]
@@ -189,14 +186,19 @@ def _register_moe_bodies(model: ir.Model) -> None:
             # Unknown user overloads are not native operator calls.
             if node.overload and source is None:
                 continue
+            if node.op_type == "QMoE":
+                from mobius._moe_policy import unsupported_moe
+
+                raise unsupported_moe(
+                    "QMoE has no standard packed lowering: GroupedMatMul-29 "
+                    "accepts floating expert banks only."
+                )
             if _core_opset_version(root.opset_imports) != 29:
                 raise ValueError(
                     f"{node.op_type} fallback: containing function must use opset 29; "
                     "rebuild under experimental opset29"
                 )
-            config = (
-                validate_moe_call(node) if node.op_type == "MoE" else validate_qmoe_call(node)
-            )
+            config = validate_moe_call(node)
             identity = _config_identity(config)
             overload = "mobius_" + hashlib.sha256(identity.encode()).hexdigest()
             identifier = (_DOMAIN, node.op_type, overload)
@@ -230,7 +232,7 @@ def _register_moe_bodies(model: ir.Model) -> None:
     # Build all unique bodies without changing the model, so build failures are atomic.
     additions: dict[ir.OperatorIdentifier, ir.Function] = {}
     for identifier, (config, identity) in specializations.items():
-        function = moe(config) if isinstance(config, MoEFunctionConfig) else qmoe(config)
+        function = moe(config)
         function.overload = identifier[2]
         function.metadata_props[FUNCTION_BODY_METADATA_KEY] = FUNCTION_BODY_METADATA_VALUE
         function.metadata_props[_MOE_CONFIG_METADATA] = identity
@@ -269,12 +271,13 @@ def register_function_bodies(model: ir.Model, *, moe_fallback: bool = False) -> 
     With ``moe_fallback=True``, ``flags.experimental_opset29`` must be enabled
     and the model root must already use opset 29, even without native targets;
     rebuild existing opset-24 models rather than converting their imports.
-    Native MoE/QMoE calls receive
+    Native floating MoE calls receive
     configuration-specialized overloads and matching function bodies, without
     changing their inputs or attributes. Caller-owned or conflicting source
-    and destination functions are rejected rather than overwritten.
+    and destination functions are rejected rather than overwritten. Native
+    QMoE calls are rejected because standard ONNX cannot consume those packed banks.
 
-    All MoE/QMoE targets are validated and all needed bodies are constructed
+    All MoE targets are validated and all needed bodies are constructed
     before changing their call overloads, output annotations, or registered
     functions. This target-specific guarantee does not cover subsequent failures
     in the ordinary function registry.

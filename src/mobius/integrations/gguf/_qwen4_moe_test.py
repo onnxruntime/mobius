@@ -219,6 +219,15 @@ def test_public_qwen4_gguf_original_bytes_and_mtp_roundtrip(tmp_path, fused, mix
     original = {
         p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in tmp_path.glob("*.gguf")
     }
+    if mixed:
+        from mobius import SparseMoEExportError
+
+        with (
+            override_flags(experimental_opset29=True),
+            pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"),
+        ):
+            build_from_gguf(source, execution_provider="onnx-standard")
+        return
     with override_flags(experimental_opset29=True):
         package = build_from_gguf(source, execution_provider="onnx-standard")
     assert set(package) == {"model"}
@@ -315,24 +324,12 @@ def test_qwen4_tensor_contract_rejects_truncated_packed_expert_bank(tmp_path):
 
 @pytest.mark.opset29
 @requires_opset29
-@pytest.mark.parametrize(
-    "explicit,flag,expected", [(None, True, True), (False, True, False), (True, False, True)]
-)
-def test_public_qwen4_paired_vision_original_bytes(
-    tmp_path, monkeypatch, explicit, flag, expected
-):
-    from mobius.integrations.gguf import _builder
+@pytest.mark.parametrize("explicit,flag", [(None, False), (False, True), (True, False)])
+def test_public_qwen4_paired_vision_original_bytes(tmp_path, explicit, flag):
+    from mobius import SparseMoEExportError
     from mobius.integrations.gguf._qwen_glm_projector_test import _qwen3vl_sidecar
 
-    checked = []
-    assert_capability = _builder._assert_grouped_moe_capability
-
-    def check(module, *, source, allow_dense):
-        checked.append((type(module).__name__, allow_dense))
-        assert_capability(module, source=source, allow_dense=allow_dense)
-
-    monkeypatch.setattr(_builder, "_assert_grouped_moe_capability", check)
-    text = _write_qwen4(tmp_path / "weights.gguf", mixed=True)
+    text = _write_qwen4(tmp_path / "weights.gguf")
     fake = _qwen3vl_sidecar()
     fake.metadata["clip.vision.is_deepstack_layers"] = [False]
     fake.metadata["clip.vision.projection_dim"] = 256
@@ -365,20 +362,22 @@ def test_public_qwen4_paired_vision_original_bytes(
     writer.write_tensors_to_file()
     writer.close()
 
-    with override_flags(experimental_opset29=True, allow_dense_moe_experts=flag):
+    if flag or explicit:
+        with (
+            override_flags(experimental_opset29=True, allow_dense_moe_experts=flag),
+            pytest.raises(SparseMoEExportError, match="opt-in was removed"),
+        ):
+            build_from_gguf(text, mmproj=sidecar_path, allow_dense_moe=explicit)
+        return
+
+    with override_flags(experimental_opset29=True):
         package = build_from_gguf(
             text,
             mmproj=sidecar_path,
             execution_provider="onnx-standard",
             allow_dense_moe=explicit,
         )
-    assert set(checked) == {
-        ("Qwen4MTPSeedModel", expected),
-        ("Qwen4ExpForConditionalGeneration", expected),
-        ("Qwen4MTPModel", expected),
-    }
     assert set(package) == {"decoder", "vision_encoder", "embedding"}
-    _assert_packed_ple_decodes_selected_rows(package["decoder"])
     assert package.mtp_head is not None
     assert package.config.image_token_id == 30
     assert any(v.name == "mtp_seed" for v in package["decoder"].graph.outputs)

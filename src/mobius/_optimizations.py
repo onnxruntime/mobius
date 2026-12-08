@@ -62,6 +62,7 @@ from onnxscript.rewriter import rewrite
 from mobius._constants import LAZY_SOURCE_FILES_META_KEY
 from mobius._execution_providers import EpCapabilities, ep_registry
 from mobius._flags import flags
+from mobius._moe_policy import native_moe_available, unsupported_moe
 from mobius._passes import (
     FoldConcatInitializersPass,
     FoldTransposedInitializerPass,
@@ -807,6 +808,33 @@ def optimize_model(
     moe_fallback = flags.experimental_opset29 and (
         caps.name == "onnx-standard" or not caps.supports_fused_moe
     )
+    for root in (model.graph, *(function.graph for function in model.functions.values())):
+        for node in root.all_nodes():
+            if (node.domain, node.op_type) == ("pkg.nxrt", "BlockQuantizedMoE"):
+                raise unsupported_moe("pkg.nxrt::BlockQuantizedMoE is not an export route.")
+            if node.domain != "com.microsoft" or node.op_type not in {"MoE", "QMoE"}:
+                continue
+            if node.op_type == "MoE" and moe_fallback:
+                continue
+            data = node.inputs[0] if node.inputs else None
+            node_dtype = data.dtype if data is not None and data.dtype is not None else dtype
+            if not native_moe_available(caps, node_dtype, packed=node.op_type == "QMoE"):
+                raise unsupported_moe(
+                    f"{caps.name!r} cannot execute native {node.op_type} at {node_dtype}; "
+                    "GroupedMatMul-29 accepts floating expert banks only."
+                )
+            if node.op_type == "QMoE":
+                if node.attributes.get_string("quant_type", "int") == "fp4" and (
+                    caps.name != "cuda"
+                    or node_dtype not in {ir.DataType.FLOAT16, ir.DataType.BFLOAT16}
+                ):
+                    raise unsupported_moe("Native FP4 QMoE requires CUDA FP16 or BF16.")
+                if (
+                    caps.name == "cuda"
+                    and len(node.inputs) > 14
+                    and node.inputs[14] is not None
+                ):
+                    raise unsupported_moe("CUDA QMoE does not honor explicit routing weights.")
     register_function_bodies(model, moe_fallback=moe_fallback)
 
     # Build InlinePass criteria: expand custom ops this EP doesn't support.

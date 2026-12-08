@@ -19,8 +19,10 @@ import pytest
 
 from mobius._constants import OPSET_VERSION
 from mobius.integrations.gguf import SparseMoEExportError
-from mobius.rewrite_rules import fuse_block_quantized_moe
 from mobius.rewrite_rules._block_quantized_moe_fusion import _NATIVE_BLOCK_FORMATS
+from mobius.rewrite_rules._block_quantized_moe_fusion import (
+    _fuse_block_quantized_moe_fixture as fuse_block_quantized_moe,
+)
 
 # Tiny GLM-5.2-MoE-shaped geometry.
 H = 32  # hidden size
@@ -653,25 +655,18 @@ def test_alien_routing_weights_expert_fails_closed() -> None:
 def test_default_rejects_all_expert_dense_fallback() -> None:
     model, _ = _build_dense_graph(corrupt_expert_gate_fmt=(1, "iq1_m"))
     nodes_before = list(model.graph)
-    with pytest.raises(SparseMoEExportError, match="fails closed by default"):
+    with pytest.raises(SparseMoEExportError, match="dense-all-expert"):
         fuse_block_quantized_moe(model)
     assert list(model.graph) == nodes_before
 
 
-def test_allow_dense_moe_keeps_dense_fallback(caplog) -> None:
-    """Explicit dense exports retain the original graph.
-
-    Sparse-fusion failure must not change the original dense computation.
-    """
+def test_allow_dense_moe_cannot_bypass_rejection() -> None:
     model, _ = _build_dense_graph(corrupt_expert_gate_fmt=(1, "iq1_m"))
     graph = model.graph
     nodes_before = list(graph)
-    fused = fuse_block_quantized_moe(model, allow_dense_moe=True)
-    assert fused == 0
-    assert _count(graph, "BlockQuantizedMoE") == 0
-    assert _count(graph, "Equal") == E  # dense fallback preserved, not fused
+    with pytest.raises(SparseMoEExportError, match="opt-in was removed"):
+        fuse_block_quantized_moe(model, allow_dense_moe=True)
     assert list(graph) == nodes_before
-    assert "every expert runs for every token" in caplog.text
 
 
 def test_no_moe_is_a_noop() -> None:

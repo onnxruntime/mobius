@@ -693,11 +693,15 @@ def _bind_packed_model(
     original_decay_paths=frozenset(),
 ) -> None:
     """Bind one graph to original typed/packed GGUF tensors and exact layouts."""
-    from mobius.integrations.gguf._builder import _normalize_gguf_weights
+    from mobius.integrations.gguf._builder import (
+        _normalize_gguf_weights,
+        _reject_packed_routed_experts,
+    )
     from mobius.integrations.gguf._tensor_mapping import map_gguf_to_hf_names
     from mobius.integrations.gguf._tensor_processors import process_tensors
 
     mapper = name_mapper or map_gguf_to_hf_names
+    _reject_packed_routed_experts(source, name_mapper=mapper)
     if not source.is_little_endian:
         raise ValueError(
             "Lossless GGUF external data requires little-endian input. "
