@@ -1,4 +1,4 @@
-# Copilot Instructions for mobius
+# Agent instructions for mobius
 
 ## Build, test, and lint
 
