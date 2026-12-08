@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import types
 
-import onnx_ir as ir
 import pytest
 import torch
 
-from mobius._builder import _cast_module_dtype
+from mobius import SparseMoEExportError
+from mobius._build_context import build_context
 from mobius._configs import KimiK3Config
-from mobius._optimizations import SymbolicShapeInferencePass
+from mobius._execution_providers import ep_registry
+from mobius._flags import override_flags
 from mobius.models.kimi_k3 import KimiK3CausalLMModel
 from mobius.tasks import KimiK3CausalLMTask
 
@@ -154,40 +155,14 @@ def test_model_has_attention_residual_latent_moe_and_untied_head() -> None:
     assert model.lm_head.weight is not model.model.embed_tokens.weight
 
 
-def test_half_precision_routing_weights_match_expert_output_dtype() -> None:
+def test_latent_routed_experts_reject_even_with_opset29() -> None:
     config = _config()
-    config.dtype = ir.DataType.FLOAT16
-    module = KimiK3CausalLMModel(config)
-    _cast_module_dtype(module, config.dtype)
-    model = KimiK3CausalLMTask().build(module, config)["model"]
-    SymbolicShapeInferencePass()(model)
-    graph = model.graph
-    routed_muls = [
-        node
-        for node in graph
-        if node.op_type == "Mul"
-        and any(
-            value is not None
-            and value.producer() is not None
-            and value.producer().op_type == "CastLike"
-            and value.producer().inputs[0].producer() is not None
-            and value.producer().inputs[0].producer().op_type == "ReduceSum"
-            for value in node.inputs
-        )
-    ]
-
-    assert routed_muls
-    assert all(
-        {value.dtype for value in node.inputs if value is not None} == {ir.DataType.FLOAT16}
-        for node in routed_muls
-    )
-    mixed_muls = [
-        (node.name, [value.dtype for value in node.inputs if value is not None])
-        for node in graph
-        if node.op_type == "Mul"
-        and len({value.dtype for value in node.inputs if value is not None}) > 1
-    ]
-    assert not mixed_muls
+    with (
+        override_flags(experimental_opset29=True),
+        build_context(ep_registry.require("onnx-standard")),
+        pytest.raises(SparseMoEExportError, match="latent SiTU experts"),
+    ):
+        KimiK3CausalLMTask().build(KimiK3CausalLMModel(config), config)
 
 
 def test_preprocess_strips_multimodal_prefix_and_aligns_experts() -> None:
@@ -210,8 +185,11 @@ def test_task_rejects_static_cache() -> None:
         KimiK3CausalLMTask(static_cache=True)
 
 
-def test_graph_exposes_k3_state_and_architecture_contracts() -> None:
+@pytest.mark.parametrize("layer_index", [0, 1], ids=["kda", "mla"])
+def test_graph_exposes_k3_state_and_architecture_contracts(layer_index: int) -> None:
     config = _config()
+    config.num_hidden_layers = 1
+    config.layer_types = [config.layer_types[layer_index]]
     package = KimiK3CausalLMTask().build(KimiK3CausalLMModel(config), config)
     graph = package["model"].graph
     initializer_names = set(graph.initializers)
@@ -219,22 +197,17 @@ def test_graph_exposes_k3_state_and_architecture_contracts() -> None:
     op_types = {node.op_type for node in graph}
 
     assert "model.layers.0.self_attn.g_proj.weight" in initializer_names
-    assert "model.layers.1.self_attn.q_a_proj.weight" in initializer_names
-    assert "model.layers.1.self_attn.k_b_proj.weight" in initializer_names
-    assert "model.layers.1.self_attn.v_b_proj.weight" in initializer_names
-    assert "model.layers.1.self_attn.g_proj.weight" in initializer_names
-    assert "model.layers.1.block_sparse_moe.moe.gate.weight" in initializer_names
-    assert (
-        "model.layers.1.block_sparse_moe.moe.experts.0.gate_proj.weight" in initializer_names
-    )
-    assert "model.layers.1.block_sparse_moe.routed_norm.weight" in initializer_names
-    assert "model.layers.1.attn_res_score.weight" in initializer_names
+    if layer_index == 1:
+        assert "model.layers.0.self_attn.q_a_proj.weight" in initializer_names
+        assert "model.layers.0.self_attn.k_b_proj.weight" in initializer_names
+        assert "model.layers.0.self_attn.v_b_proj.weight" in initializer_names
+        assert "present.0.key" in output_names
+    else:
+        assert "present.0.recurrent_state" in output_names
     assert "model.layers.0.ffn_res_score.weight" in initializer_names
     assert "model.output_res_score.weight" in initializer_names
     assert "Tanh" in op_types
     assert not any("rotary_emb" in name for name in initializer_names)
-    assert "present.0.recurrent_state" in output_names
-    assert "present.1.key" in output_names
     assert "expanded-semantic-cache" in package["model"].metadata_props["mobius.cache_abi"]
 
 

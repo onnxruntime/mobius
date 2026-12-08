@@ -816,6 +816,10 @@ def optimize_model(
                 continue
             if node.op_type == "MoE" and moe_fallback:
                 continue
+            if node.overload or node.op_identifier() in model.functions:
+                raise unsupported_moe(
+                    f"A local {node.op_type} function cannot substitute for the native kernel."
+                )
             data = node.inputs[0] if node.inputs else None
             node_dtype = data.dtype if data is not None and data.dtype is not None else dtype
             if not native_moe_available(caps, node_dtype, packed=node.op_type == "QMoE"):
@@ -824,6 +828,16 @@ def optimize_model(
                     "GroupedMatMul-29 accepts floating expert banks only."
                 )
             if node.op_type == "QMoE":
+                if any(
+                    node.attributes.get_int(name, 4) not in {4, 8}
+                    for name in (
+                        "expert_weight_bits",
+                        "fc1_expert_weight_bits",
+                        "fc2_expert_weight_bits",
+                        "fc3_expert_weight_bits",
+                    )
+                ):
+                    raise unsupported_moe("Native QMoE has no qualified packed bit-width ABI.")
                 if node.attributes.get_string("quant_type", "int") == "fp4" and (
                     caps.name != "cuda"
                     or node_dtype not in {ir.DataType.FLOAT16, ir.DataType.BFLOAT16}

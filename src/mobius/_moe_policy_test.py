@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import onnx_ir as ir
 import pytest
+import torch
 
 from mobius._build_context import build_context
 from mobius._configs import QuantizationConfig
@@ -17,6 +18,7 @@ from mobius._optimizations import optimize_model
 from mobius._testing import create_test_builder, create_test_input, make_config
 from mobius.components import MoELayer
 from mobius.functions import register_function_bodies
+from mobius.integrations._weight_loading import apply_weights
 from mobius.integrations.gguf._builder import _reject_packed_routed_experts, build_from_gguf
 
 
@@ -42,7 +44,7 @@ def test_native_qmoe_takes_packed_input_and_cannot_register_full_bank_decode():
     builder, op, graph = create_test_builder()
     hidden = create_test_input(builder, "hidden", [1, 2, 64])
     with build_context(ep_registry.require("cpu")):
-        builder._adapt_outputs([MoELayer(config)(op, hidden)], "")
+        graph.outputs.append(MoELayer(config)(op, hidden))
     native = next(node for node in graph if node.op_type == "QMoE")
     assert native.domain == "com.microsoft"
     assert native.inputs[2].dtype == native.inputs[5].dtype == ir.DataType.UINT8
@@ -60,6 +62,9 @@ def test_native_qmoe_takes_packed_input_and_cannot_register_full_bank_decode():
     with pytest.raises(SparseMoEExportError, match="cannot execute native QMoE"):
         optimize_model(model, ep="onnx-standard")
     assert native.inputs[2].dtype == native.inputs[5].dtype == ir.DataType.UINT8
+    native.attributes["expert_weight_bits"] = ir.AttrInt64("expert_weight_bits", 3)
+    with pytest.raises(SparseMoEExportError, match="no qualified packed bit-width ABI"):
+        optimize_model(model, ep="cpu")
 
 
 def test_gptoss_decode_option_rejected_before_weight_io():
@@ -72,6 +77,16 @@ def test_gptoss_decode_option_rejected_before_weight_io():
             keep_quantized=False,
             execution_provider="cuda",
         )
+
+
+def test_direct_weight_binding_rejects_casting_packed_experts_to_float():
+    name = "model.layers.0.mlp.experts.gate_up_proj"
+    bank = ir.Value(name=name, shape=ir.Shape([2, 2, 2]), type=ir.TensorType(ir.DataType.FLOAT))
+    graph = ir.Graph([], [bank], nodes=[], initializers=[bank], opset_imports={"": 29})
+    model = ir.Model(graph, ir_version=11)
+    with pytest.raises(SparseMoEExportError, match="requires packed decoding"):
+        apply_weights(model, {name: torch.zeros((2, 2, 2), dtype=torch.uint8)})
+    assert bank.const_value is None
 
 
 def test_gguf_blocks_mtp_expert_storage_using_headers_only():

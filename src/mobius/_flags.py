@@ -87,7 +87,7 @@ class _Flags:
        * - ``experimental_opset29``
          - ``MOBIUS_EXPERIMENTAL_OPSET29``
          - ``False``
-         - Build opset-29 standard MoE/QMoE function fallbacks on non-native EPs.
+         - Build standard opset-29 selected-expert MoE on non-native EPs.
            Native-capable EPs retain opset 24. No runtime support is implied.
        * - ``tencent_q1_0_use_native_2bit``
          - ``MOBIUS_TENCENT_Q1_0_USE_NATIVE_2BIT``
@@ -142,14 +142,13 @@ class _Flags:
     experimental_opset29: bool = dataclasses.field(
         default_factory=lambda: _env_bool("MOBIUS_EXPERIMENTAL_OPSET29", False)
     )
-    """Build experimental opset-29 MoE/QMoE function fallbacks, default off.
+    """Build experimental opset-29 selected-expert floating MoE, default off.
 
     Set ``MOBIUS_EXPERIMENTAL_OPSET29=1`` before importing mobius, or use
     ``override_flags(experimental_opset29=True)`` around the normal build API.
     EPs without fused MoE support construct new graphs and ordinary functions
-    at opset 29, then register and inline standard MoE/QMoE reference functions.
-    Native-capable EPs keep opset 24 and their native calls without fallback ABI
-    restrictions. Flag-off builds and unrelated generic MoE dispatch are unchanged.
+    at opset 29 and can inline the standard float MoE function.
+    Native-capable EPs keep opset 24. Packed QMoE has no standard lowering.
 
     Existing opset-24 models must be rebuilt, not upgraded or relabeled.
     This flag does not imply ORT/EP kernel support. Opset 29 may require

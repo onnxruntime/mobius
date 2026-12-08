@@ -126,13 +126,13 @@ def _expert_quantization(
     if quantization is None or not quantization.quantize_moe:
         return None
     if not flags.gemma4_custom_geglu:
-        raise NotImplementedError(
+        raise unsupported_moe(
             "Quantized Gemma4 GEGLU experts require explicit custom-runtime opt-in: "
             "MOBIUS_GEMMA4_CUSTOM_GEGLU=1 (or override_flags(gemma4_custom_geglu=True)). "
             "Unmodified released ORT support is unverified."
         )
     if config.dtype not in {ir.DataType.FLOAT16, ir.DataType.BFLOAT16}:
-        raise NotImplementedError("Quantized Gemma4 MoE requires FLOAT16 or BFLOAT16.")
+        raise unsupported_moe("Quantized Gemma4 MoE requires FLOAT16 or BFLOAT16.")
     layout = resolve_qmoe_quantization(quantization, _expert_source_paths(layer_idx))
     if (
         config.disable_qmoe
@@ -143,7 +143,7 @@ def _expert_quantization(
             for projection in (layout.fc1, layout.fc2)
         )
     ):
-        raise NotImplementedError(
+        raise unsupported_moe(
             "Quantized Gemma4 MoE experts require Olive integer-affine INT4, "
             "tanh-GELU, and native QMoE enabled."
         )

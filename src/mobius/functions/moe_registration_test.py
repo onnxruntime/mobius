@@ -339,9 +339,7 @@ def test_24_target_rejection_is_atomic_without_schema_requirement(make_model):
     inputs, attributes = tuple(node.inputs), dict(node.attributes)
     with pytest.raises(ValueError, match="rebuild under experimental opset29"):
         register_function_bodies(model, moe_fallback=True)
-    assert tuple(node.inputs) == inputs[: len(node.inputs)]
-    assert all(value is None for value in inputs[len(node.inputs) :])
-    assert dict(node.attributes) == attributes
+    assert tuple(node.inputs) == inputs and dict(node.attributes) == attributes
     assert node.overload == "" and not model.functions
     assert model.graph.opset_imports[""] == 24
 

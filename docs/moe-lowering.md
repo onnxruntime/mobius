@@ -22,8 +22,8 @@ that function specialization, not to direct model-specific grouped dispatch.
 Native-capable EPs keep opset 24 and native calls. A routed layer without an
 exact selected-expert lowering fails with `SparseMoEExportError`; there is no
 all-expert fallback. [Packed QMoE](qmoe-lowering.md) cannot lower to opset 29.
-This includes floating routed configurations of DeepSeek V4, GroveMoE,
-JetMoE, Kimi K3 and Kimi Linear, LongCat Flash, NemotronH, and SmallThinker:
+Floating routed configurations of DeepSeek V4, GroveMoE, JetMoE, Kimi K3
+and Kimi Linear, LongCat Flash, NemotronH, and SmallThinker are rejected:
 their specialized expert or attention paths have no qualified floating
 lowering. Qwen4 Exp also rejects its former opset-24 Scan path on providers
 without qualified native MoE. GPT-OSS requires native packed MXFP4.

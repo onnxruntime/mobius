@@ -2304,8 +2304,10 @@ def test_fp8_qdq_preserves_storage_and_roundtrips_multishard(tmp_path):
     assert all(
         model.graph.initializers[name].dtype == ir.DataType.BFLOAT16 for name in scale_names
     )
-    assert "model.layers.0.mlp.experts.gate_up_proj" not in model.graph.initializers
-    assert "model.layers.0.mlp.experts.down_proj" not in model.graph.initializers
+    for projection in ("gate_up_proj", "down_proj"):
+        bank = model.graph.initializers[f"model.layers.0.mlp.experts.{projection}"]
+        assert bank.dtype == ir.DataType.FLOAT
+        assert bank.const_value is not None
     assert not any(
         name.startswith("model.layers.")
         and ".ple.ple_embedding.ngram_embedding.shard_" in name

@@ -1,64 +1,10 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Fuse a dense-fallback native-block MoE subgraph into ``pkg.nxrt::BlockQuantizedMoE``.
+"""Retired native-block MoE rewrite, retained for private ABI tests.
 
-GGUF-imported MoE checkpoints (GLM-5.2 UD-IQ1_S/M, DeepSeek, ...) are exported
-as a *dense fallback*: every routed expert is materialised as its own
-``gate_proj`` / ``up_proj`` / ``down_proj`` ``pkg.nxrt::BlockQuantizedMatMul``
-MLP and the router picks the active experts with an
-``Equal``/``CastLike``/``Mul``/``ReduceSum`` mask applied *after* every expert
-has already been computed. Native decode therefore reads all ``E`` experts'
-weights per token even though only ``k`` are selected.
-
-The ``pkg.nxrt::BlockQuantizedMoE`` kernel does sparse top-k decode (reads only
-the selected experts' native blocks). This module rewrites the dense-fallback
-subgraph, one MoE layer at a time, into a single ``BlockQuantizedMoE`` node that
-**reuses the existing native blocks byte-for-byte** -- it is a pure expert-major
-stack/concat layout transform, never a dequantize-then-requantize. No scales or
-zero-points exist: IQ/native blocks are self-contained (codebook + embedded
-scale), so only the packed ``uint8`` weight bytes move.
-
-Why this fusion is separate from :func:`fuse_dense_moe_to_qmoe`:
-
-* Experts are ``BlockQuantizedMatMul`` (native blocks) not ``MatMulNBits``
-  (int4 affine); there are no scale/zero-point inputs to carry.
-* GLM-5.2 UD-IQ1 quantises the ``gate``/``up`` projections and the ``down``
-  projection to *different* native formats (e.g. ``iq1_s`` gate/up, ``iq4_xs``
-  down). ``BlockQuantizedMoE`` expresses this with ``block_layout_version=2``
-  and per-projection ``fc1_format`` / ``fc2_format`` / ``fc3_format`` attributes
-  (a uniform-format layer stays on ``block_layout_version=1``).
-* Routing is reconstructed **gate-agnostically** from the already-computed
-  ``selected_experts`` / ``routing_weights`` tensors, so a sigmoid+bias+scaling
-  GLM gate fuses identically to a plain softmax top-k gate. The routing decision
-  is re-materialised as a ``[tokens, experts]`` scatter and fed to the kernel as
-  both ``router_logits`` (a one-hot selection mask) and ``router_weights`` (the
-  final per-expert weights) with ``normalize_routing_weights=0`` -- the kernel
-  re-selects exactly the same experts and gathers exactly the same weights.
-
-Any surrounding **shared expert** is left untouched: only the routed per-expert
-storm and its router/mask are fused, and the final ``Add(routed_sum, shared)``
-is rewired to consume the ``BlockQuantizedMoE`` output.
-
-The rewrite is **property-gated**: a layer that is not a native
-dense-expert storm is skipped, and a *routed native-block* storm whose experts
-cannot be expressed as one expert-major bank (mixed native formats, per-expert
-bias, an incomplete/untraceable expert group, ...) raises
-:class:`~mobius.integrations.gguf.SparseMoEExportError` by default.
-Pass ``allow_dense_moe=True`` (or set ``MOBIUS_ALLOW_DENSE_MOE_EXPERTS=1``)
-to retain the inefficient all-expert graph with a warning and no throughput claim.
-Standard opset-29 grouped dispatch does not run every expert and is not subject
-to this native-block fallback gate.
-
-Example::
-
-    import onnx_ir as ir
-    from mobius.rewrite_rules import fuse_block_quantized_moe
-
-    model = ir.load("decoder/model.onnx")
-    fused = fuse_block_quantized_moe(model)
-    print(f"fused {fused} native-block MoE layers")
-    ir.save(model, "decoder-bqmoe/model.onnx")
+The public entry point rejects export: ``pkg.nxrt::BlockQuantizedMoE`` is
+not an approved sparse route and the dense fallback opt-in was removed.
 """
 
 from __future__ import annotations

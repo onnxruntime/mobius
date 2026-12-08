@@ -175,6 +175,13 @@ def _assign_weight(
     * **Deferred transform** — runs on access or serialization without caching,
       preserves the source shape, and precedes the target dtype conversion.
     """
+    onnx_dtype = initializer.dtype
+    assert onnx_dtype is not None
+    target_dtype = tensor_adapters.to_torch_dtype(onnx_dtype)
+    full_precision_dtypes = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    if target_dtype in full_precision_dtypes and tensor.dtype not in full_precision_dtypes:
+        _reject_packed_float_expert(name)
+
     # Raise on shape mismatch (initializers always have concrete int dims).
     init_shape = initializer.shape
     if init_shape is not None:
@@ -185,10 +192,7 @@ def _assign_weight(
                 f"Weight shape mismatch for '{name}': model expects {expected}, got {actual}"
             )
 
-    onnx_dtype = initializer.dtype
-    assert onnx_dtype is not None
     assert initializer.shape is not None
-    target_dtype = tensor_adapters.to_torch_dtype(onnx_dtype)
 
     ir_tensor: ir.TensorProtocol
     if transform is not None or tensor.dtype != target_dtype:

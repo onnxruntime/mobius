@@ -654,7 +654,10 @@ class TestBuildGraphVisionLanguage:
 
     def test_gemma4_moe_graph(self):
         """Build Gemma4 text-only model with enable_moe_block=True (MoE path)."""
+        from mobius._build_context import build_context
         from mobius._configs import Gemma4Config
+        from mobius._execution_providers import ep_registry
+        from mobius._flags import override_flags
 
         config = Gemma4Config(
             num_hidden_layers=2,
@@ -686,7 +689,11 @@ class TestBuildGraphVisionLanguage:
         module = model_cls(config)
         task_name = _default_task_for_model("gemma4_text")
         task = get_task(task_name)
-        pkg = task.build(module, config)
+        with (
+            override_flags(experimental_opset29=True),
+            build_context(ep_registry.require("onnx-standard")),
+        ):
+            pkg = task.build(module, config)
 
         assert "model" in pkg
         model = pkg["model"]

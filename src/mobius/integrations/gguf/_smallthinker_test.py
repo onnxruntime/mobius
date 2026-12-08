@@ -11,6 +11,7 @@ import onnxruntime as ort
 import pytest
 from onnxscript import GraphBuilder
 
+from mobius import SparseMoEExportError
 from mobius._constants import OPSET_VERSION
 from mobius._testing import make_config
 from mobius.integrations.gguf._arch_registry import get_arch_spec
@@ -277,7 +278,7 @@ def test_smallthinker_gate_matches_both_proven_scoring_modes(
     np.testing.assert_allclose(actual_weights, expected_weights * 1.25, rtol=1e-6)
 
 
-def test_smallthinker_moe_routes_from_unnormalized_input(tmp_path) -> None:
+def test_smallthinker_reglu_experts_reject_export() -> None:
     config = make_config(
         hidden_size=2,
         intermediate_size=1,
@@ -291,18 +292,6 @@ def test_smallthinker_moe_routes_from_unnormalized_input(tmp_path) -> None:
         mlp_bias=False,
     )
     moe = SmallThinkerMoELayer(config)
-    values = {
-        "gate.weight": np.eye(2, dtype=np.float32),
-        "experts.0.gate_proj.weight": np.array([[1.0, 0.0]], dtype=np.float32),
-        "experts.0.up_proj.weight": np.array([[1.0, 0.0]], dtype=np.float32),
-        "experts.0.down_proj.weight": np.array([[1.0], [0.0]], dtype=np.float32),
-        "experts.1.gate_proj.weight": np.array([[1.0, 0.0]], dtype=np.float32),
-        "experts.1.up_proj.weight": np.array([[1.0, 0.0]], dtype=np.float32),
-        "experts.1.down_proj.weight": np.array([[0.0], [2.0]], dtype=np.float32),
-    }
-    for name, parameter in moe.named_parameters():
-        parameter.const_value = ir.tensor(values[name])
-
     expert_input = ir.Value(
         name="expert_input",
         shape=ir.Shape([2, 1, 2]),
@@ -313,17 +302,7 @@ def test_smallthinker_moe_routes_from_unnormalized_input(tmp_path) -> None:
         shape=ir.Shape([2, 1, 2]),
         type=ir.TensorType(ir.DataType.FLOAT),
     )
-    actual = _run_module(
-        [expert_input, router_input],
-        lambda op: moe(op, expert_input, router_input),
-        {
-            "expert_input": np.ones((2, 1, 2), dtype=np.float32),
-            "router_input": np.array(
-                [[[10.0, 0.0]], [[0.0, 10.0]]],
-                dtype=np.float32,
-            ),
-        },
-        tmp_path,
-    )[0]
-
-    np.testing.assert_allclose(actual, [[[1.0, 0.0]], [[0.0, 2.0]]], atol=1e-6)
+    graph = ir.Graph([expert_input, router_input], [], nodes=[], opset_imports={"": 29})
+    with pytest.raises(SparseMoEExportError, match="SmallThinker ReGLU experts"):
+        moe(GraphBuilder(graph).op, expert_input, router_input)
+    assert len(graph) == 0

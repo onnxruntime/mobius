@@ -1908,17 +1908,17 @@ class TestGemma4NativeMoe:
             for node in restored_nodes
         )
 
-    def test_default_cuda_is_portable_and_quantized_experts_require_opt_in(self):
+    def test_default_cuda_requires_an_explicit_sparse_route(self):
+        from mobius import SparseMoEExportError
         from mobius._builder import build_from_module
         from mobius._flags import override_flags
 
         with override_flags(gemma4_custom_geglu=False):
             config = _tiny_gemma4_text_moe_config(dtype=ir.DataType.BFLOAT16)
-            package = build_from_module(
-                Gemma4CausalLMModel(config), config, execution_provider="cuda"
-            )
-            assert not any(node.op_type in {"MoE", "QMoE"} for node in package["model"].graph)
-            assert any(node.op_type == "Softmax" for node in package["model"].graph)
+            with pytest.raises(SparseMoEExportError, match="experimental_opset29"):
+                build_from_module(
+                    Gemma4CausalLMModel(config), config, execution_provider="cuda"
+                )
             with pytest.raises(NotImplementedError, match="MOBIUS_GEMMA4_CUSTOM_GEGLU"):
                 Gemma4CausalLMModel(
                     dataclasses.replace(config, quantization=self._quantization())
@@ -2231,6 +2231,20 @@ class TestGemma4VisionStandardization:
             assert result["vision_encoder.std_scale"] is scale
 
 
+@pytest.fixture
+def grouped_moe_context():
+    from mobius._build_context import build_context
+    from mobius._execution_providers import get_ep
+    from mobius._flags import override_flags
+
+    with (
+        override_flags(experimental_opset29=True),
+        build_context(get_ep("onnx-standard")),
+    ):
+        yield
+
+
+@pytest.mark.usefixtures("grouped_moe_context")
 class TestGemma4MoeFallbackActivation:
     """The unfused MoE fallback must apply the EXACT ``hidden_act`` (ACT2FN).
 
@@ -2278,6 +2292,7 @@ class TestGemma4MoeFallbackActivation:
 
         from mobius._testing import create_test_builder, create_test_input
         from mobius._testing.ort_inference import OnnxModelSession
+        from mobius.functions._lowering_test_utils import expand_grouped_matmul
         from mobius.models.gemma4 import Gemma4DecoderLayer
 
         class FallbackOnly(Gemma4DecoderLayer):
@@ -2294,7 +2309,7 @@ class TestGemma4MoeFallbackActivation:
                 static_kv_seqlen=None,
             ):
                 self.router(op, hidden_states)
-                return self._dispatch_moe_fallback(op, hidden_states, attention_bias)
+                return self._dispatch_grouped_moe(op, hidden_states, attention_bias)
 
         config = _tiny_gemma4_text_moe_config(
             dtype=ir.DataType.FLOAT,
@@ -2313,6 +2328,7 @@ class TestGemma4MoeFallbackActivation:
             np.full(2, expert_scale, dtype=np.float32)
         )
         builder, op, graph = create_test_builder()
+        graph.opset_imports[""] = 29
         x = create_test_input(builder, "normed_flat", [1, 64])
         probs = create_test_input(builder, "router_probs", [1, 2])
         output = module(op, x, probs)
@@ -2321,7 +2337,9 @@ class TestGemma4MoeFallbackActivation:
         output.dtype = ir.DataType.FLOAT
         graph.outputs.append(output)
         graph = ir.convenience.extract(graph, [x, probs], [output])
-        session = OnnxModelSession(ir.Model(graph, ir_version=10), device="cpu")
+        session = OnnxModelSession(
+            expand_grouped_matmul(ir.Model(graph, ir_version=10)), device="cpu"
+        )
         try:
             actual = session.run(
                 {
@@ -2340,6 +2358,7 @@ class TestGemma4MoeFallbackActivation:
             assert not np.isfinite(actual).any()
 
 
+@pytest.mark.usefixtures("grouped_moe_context")
 class TestGemma4OutputLayerIndices:
     """``output_layer_indices`` taps the post-final-norm hidden as ``hidden_states.{idx}``.
 
