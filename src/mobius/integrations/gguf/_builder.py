@@ -350,6 +350,34 @@ def _assert_sparse_moe_capability(module, config, *, source: str, allow_dense: b
     )
 
 
+def _assert_grouped_moe_capability(module, *, source: str, allow_dense: bool) -> None:
+    """Reject remaining all-expert modules, not selected-expert grouped dispatch."""
+    from onnxscript import nn
+
+    from mobius.components import GroupedMoELayer
+
+    dense_paths = [
+        name
+        for name, child in module.named_modules()
+        if not isinstance(child, GroupedMoELayer)
+        and isinstance(getattr(child, "experts", None), nn.ModuleList)
+    ]
+    if not dense_paths:
+        return
+    detail = (
+        f"GGUF {source!r} retains all-expert MoE execution at {dense_paths} after "
+        "opset-29 grouped replacement. These modules evaluate every expert for "
+        "every token; they are not GroupedMatMul selected-expert dispatch."
+    )
+    if allow_dense:
+        logger.warning("allow_dense_moe: %s No throughput claim is made.", detail)
+        return
+    raise SparseMoEExportError(
+        f"{detail} Add an exact grouped lowering, or explicitly opt in to the "
+        "inefficient fallback with allow_dense_moe=True for correctness study."
+    )
+
+
 def _fuse_native_block_moe(pkg, *, allow_dense: bool) -> int:
     """Collapse routed native-block expert storms into sparse ``BlockQuantizedMoE``.
 
@@ -6855,13 +6883,10 @@ def build_from_gguf(
     # build_from_gguf as the single public entry point (text-only or multimodal).
     from mobius._flags import flags
 
+    if allow_dense_moe is None:
+        allow_dense_moe = flags.allow_dense_moe_experts
     lossless_packed = flags.experimental_opset29 and keep_quantized
     if mmproj is not None:
-        if lossless_packed:
-            raise ValueError(
-                "Lossless opset29 GGUF companion-projector packaging is not implemented. "
-                "Text-only lossless export is available; no requantized fallback is allowed."
-            )
         if reuse_gguf_weights:
             raise ValueError(
                 "reuse_gguf_weights=True does not yet support multimodal/mmproj packages."
@@ -6871,15 +6896,28 @@ def build_from_gguf(
         from mobius.integrations.gguf._mmproj import build_vlm_from_gguf
 
         parsed_source = {"_text_gguf_model": _gguf_model} if _gguf_model is not None else {}
-        pkg = build_vlm_from_gguf(
-            gguf_path,
-            mmproj,
-            dtype=dtype,
-            execution_provider=execution_provider,
-            image_token_id=image_token_id,
-            keep_quantized=keep_quantized,
-            **parsed_source,
-        )
+        if lossless_packed:
+            from mobius.integrations.gguf._qwen4_moe import build_qwen4_vlm
+
+            pkg = build_qwen4_vlm(
+                gguf_path,
+                mmproj,
+                dtype=dtype,
+                execution_provider=execution_provider,
+                image_token_id=image_token_id,
+                allow_dense_moe=allow_dense_moe,
+                text_source=_gguf_model,
+            )
+        else:
+            pkg = build_vlm_from_gguf(
+                gguf_path,
+                mmproj,
+                dtype=dtype,
+                execution_provider=execution_provider,
+                image_token_id=image_token_id,
+                keep_quantized=keep_quantized,
+                **parsed_source,
+            )
         from mobius.integrations.gguf._arch_registry import get_arch_spec
         from mobius.integrations.gguf._component_export import (
             attach_tokenizer_export_report,
@@ -6980,11 +7018,6 @@ def build_from_gguf(
             "static_cache=True cannot be combined with an explicit task "
             "override; the static cache is wired through CausalLMTask."
         )
-
-    from mobius._flags import flags as _mobius_flags
-
-    if allow_dense_moe is None:
-        allow_dense_moe = _mobius_flags.allow_dense_moe_experts
 
     # 1. Parse GGUF file (auto-download from HF Hub when given "owner/repo[:filename]").
     #    A ``-000i-of-000N.gguf`` split set is assembled directly from its shards
@@ -7466,13 +7499,20 @@ def build_from_gguf(
     config._gguf_nextn_predict_layers = mtp_predict_layers
     config._gguf_mtp_block_indices = mtp_block_indices
     emit_mtp_head = has_mtp_head(config)
+    if gguf_arch == "qwen4exp" and mtp_block_indices:
+        from mobius.models.qwen4_mtp import Qwen4MTPSeedModel
+        from mobius.tasks._qwen4_mtp import Qwen4MTPSeedTask
+
+        module_class = Qwen4MTPSeedModel
+        resolved_task = Qwen4MTPSeedTask()
+        emit_mtp_head = True
     if has_mtp_head(config) and static_cache:
         raise ValueError(
             "static_cache=True cannot represent the GGUF MTP head's independent "
             "dynamic concat-grow KV cache; refusing to silently omit the sidecar"
         )
 
-    if emit_mtp_head:
+    if emit_mtp_head and gguf_arch != "qwen4exp":
         config.output_final_hidden_state = True
         seed_index = int(config.num_hidden_layers) - 1
         existing = list(config.output_layer_indices or [])
@@ -7555,6 +7595,7 @@ def build_from_gguf(
             execution_provider=execution_provider,
             on_preflight=combine_mtp_report,
             lossless_packed=lossless_packed,
+            allow_dense_moe=allow_dense_moe,
         )
         if not mtp_preflight_received:
             warning = quantization_report.warning_message()
@@ -7562,6 +7603,9 @@ def build_from_gguf(
                 logger.warning("%s", warning)
     if lossless_packed:
         _replace_grouped_moe_layers(module)
+        _assert_grouped_moe_capability(
+            module, source=str(gguf_path), allow_dense=allow_dense_moe
+        )
     effective_norms = False
     original_decay_paths: frozenset[str] = frozenset()
     if lossless_packed:
@@ -7587,6 +7631,11 @@ def build_from_gguf(
     if lossless_packed:
         from mobius.integrations.gguf._packed import bind_packed_weights
 
+        name_mapper = None
+        if gguf_arch == "qwen4exp":
+            from mobius.integrations.gguf._qwen4_moe import qwen4_backbone_mapper
+
+            name_mapper = qwen4_backbone_mapper(config)
         bind_packed_weights(
             pkg,
             gguf_model,
@@ -7594,6 +7643,7 @@ def build_from_gguf(
             config,
             effective_norms=effective_norms,
             original_decay_paths=original_decay_paths,
+            name_mapper=name_mapper,
         )
         state_dict = {}
     elif preserve_quantization:
@@ -8127,6 +8177,11 @@ def _normalize_gguf_weights(
     """
     import torch
 
+    if gguf_arch == "qwen4exp":
+        from mobius.integrations.gguf._qwen4_moe import normalize_qwen4_weights
+
+        state_dict = normalize_qwen4_weights(state_dict, config)
+
     offset_norms = gguf_arch in _OFFSET_NORM_GGUF_ARCHS and not effective_norms
 
     result: dict[str, torch.Tensor] = {}
@@ -8270,7 +8325,19 @@ def _normalize_gguf_weights(
         # tensors the llama.cpp converter transforms.
         if (
             offset_norms
-            and key.endswith("norm.weight")
+            and (
+                key.endswith("norm.weight")
+                or (
+                    gguf_arch == "qwen4exp"
+                    and key.endswith(
+                        (
+                            ".ple.norm_key.weight",
+                            ".ple.norm_query.weight",
+                            ".ple.norm_conv.weight",
+                        )
+                    )
+                )
+            )
             and not key.endswith(".linear_attn.norm.weight")
         ):
             result[key] = value - 1.0

@@ -360,7 +360,7 @@ def test_qwen_glm_routes_have_exact_standalone_roles_and_pairing() -> None:
         "qwen2a": ({"qwen2"}, (MMProjModelRole.AUDIO_ENCODER,)),
         "qwen3a": ({"qwen3vl", "qwen3vlmoe"}, (MMProjModelRole.AUDIO_ENCODER,)),
         "qwen3vl_merger": (
-            {"qwen3vl", "qwen3vlmoe", "qwen35", "qwen35moe"},
+            {"qwen3vl", "qwen3vlmoe", "qwen35", "qwen35moe", "qwen4exp"},
             (MMProjModelRole.VISION_ENCODER,),
         ),
         "qwen3tts_spkenc": (
