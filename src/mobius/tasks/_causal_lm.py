@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import math
+from copy import deepcopy
+from typing import Literal
 
 import onnx_ir as ir
 from onnxscript import GraphBuilder, nn
@@ -172,6 +174,35 @@ class CausalLMTask(ModelTask):
         module: nn.Module,
         config: ArchitectureConfig,
     ) -> ModelPackage:
+        return ModelPackage({"model": self._build_graph(module, config)}, config=config)
+
+    def _build_split(self, module: nn.Module, config: ArchitectureConfig) -> ModelPackage:
+        """Build prompt-only and single-token graphs with matching dynamic KV slots."""
+        if self._static_cache or self._paged_cache or self._prune_prefill_prefix:
+            raise ValueError("split_prefill_decode requires the ordinary dynamic KV task.")
+        # ONNXScript parameters bind to their first graph. Copy parameter
+        # objects (including ties), but don't copy their backing tensors.
+        tensors = (parameter.const_value for parameter in module.parameters())
+        decode_module = deepcopy(
+            module, {id(tensor): tensor for tensor in tensors if tensor is not None}
+        )
+        package = ModelPackage(
+            {
+                "model_prefill": self._build_graph(module, config, phase="prefill"),
+                "model_decode": self._build_graph(decode_module, config, phase="decode"),
+            },
+            config=config,
+        )
+        package.split_decoder = "model"
+        return package
+
+    def _build_graph(
+        self,
+        module: nn.Module,
+        config: ArchitectureConfig,
+        *,
+        phase: Literal["prefill", "decode"] | None = None,
+    ) -> ir.Model:
         static = self._static_cache
         if (
             config.export_paged_attention
@@ -198,7 +229,8 @@ class CausalLMTask(ModelTask):
 
         # --- Graph input dims ---
         batch = ir.SymbolicDim("batch")
-        seq_len = ir.SymbolicDim("sequence_len")
+        prompt_len = ir.SymbolicDim("sequence_len")
+        seq_len = 1 if phase == "decode" else "sequence_len"
 
         # --- Build graph first, then create inputs via builder ---
         graph, builder = _make_graph()
@@ -211,7 +243,7 @@ class CausalLMTask(ModelTask):
             )
         else:
             input_ids = builder.input(
-                "input_ids", dtype=ir.DataType.INT64, shape=[batch, seq_len]
+                "input_ids", dtype=ir.DataType.INT64, shape=["batch", seq_len]
             )
 
         # --- Paged-cache mode: caller-owned LATENT PagedAttention cache. ---
@@ -219,14 +251,18 @@ class CausalLMTask(ModelTask):
             if config.model_type in DENSE_PAGED_MODEL_TYPES:
                 return self._build_dense_paged(
                     module, config, graph, builder, op, input_ids, batch
-                )
-            return self._build_paged(module, config, graph, builder, op, input_ids, batch)
+                )["model"]
+            return self._build_paged(module, config, graph, builder, op, input_ids, batch)[
+                "model"
+            ]
 
         # --- Cache setup (static vs dynamic) ---
+        past_key_values: list[StaticCacheState] | list[tuple[ir.Value, ir.Value]] | None
         if static:
+            assert max_seq_len is not None
             attention_mask = None
             position_ids = builder.input(
-                "position_ids", dtype=ir.DataType.INT64, shape=[batch, seq_len]
+                "position_ids", dtype=ir.DataType.INT64, shape=["batch", seq_len]
             )
             # Models may expose per-cache-layer specs (e.g. Gemma4: only
             # non-KV-shared layers own a cache, and sliding vs full layers use
@@ -248,10 +284,10 @@ class CausalLMTask(ModelTask):
             attention_mask = builder.input(
                 "attention_mask",
                 dtype=ir.DataType.INT64,
-                shape=[batch, "past_seq_len + seq_len"],
+                shape=["batch", seq_len if phase == "prefill" else "past_seq_len + seq_len"],
             )
             position_ids = builder.input(
-                "position_ids", dtype=ir.DataType.INT64, shape=[batch, seq_len]
+                "position_ids", dtype=ir.DataType.INT64, shape=["batch", seq_len]
             )
 
             # MLA attention: K/V heads equal q heads (no GQA reduction in
@@ -277,17 +313,21 @@ class CausalLMTask(ModelTask):
             specs_fn = getattr(module, "kv_cache_specs", None)
             cache_specs = specs_fn() if callable(specs_fn) else None
 
-            past_key_values = _make_kv_cache_inputs(
-                builder,
-                num_cache_layers,
-                num_kv_cache_heads,
-                config.head_dim,
-                config.dtype,
-                batch,
-                past_seq_len,
-                key_head_dim=kv_key_head_dim,
-                value_head_dim=kv_value_head_dim,
-                cache_specs=cache_specs,
+            past_key_values = (
+                None
+                if phase == "prefill"
+                else _make_kv_cache_inputs(
+                    builder,
+                    num_cache_layers,
+                    num_kv_cache_heads,
+                    config.head_dim,
+                    config.dtype,
+                    batch,
+                    past_seq_len,
+                    key_head_dim=kv_key_head_dim,
+                    value_head_dim=kv_value_head_dim,
+                    cache_specs=cache_specs,
+                )
             )
 
         with prefill_prefix_pruning(self._prune_prefill_prefix):
@@ -307,6 +347,18 @@ class CausalLMTask(ModelTask):
         else:
             logits, present_key_values = result
 
+        if phase == "prefill":
+            assert attention_mask is not None
+            # Gather one [vocab] row per batch from the last unmasked physical column.
+            width = op.Gather(op.Shape(input_ids), 1)
+            columns = op.Range(0, width, 1)
+            last = op.ReduceMax(op.Where(op.Greater(attention_mask, 0), columns, -1), [1])
+            # GatherND accepts negative indices; use an out-of-range index for empty rows.
+            last = op.Where(op.Less(last, 0), width, last)
+            logits = op.GatherND(logits, op.Unsqueeze(last, [2]), batch_dims=1)
+        if phase is not None:
+            logits.shape = ir.Shape([batch, 1, config.vocab_size])
+            logits.dtype = config.dtype
         builder.add_output(logits, "logits")
 
         # --- Output registration (static vs dynamic) ---
@@ -327,7 +379,13 @@ class CausalLMTask(ModelTask):
                 num_kv_heads=num_kv_cache_heads,
                 key_head_dim=kv_key_head_dim,
                 value_head_dim=kv_value_head_dim,
-                total_seq_len="past_sequence_len + sequence_len",
+                total_seq_len=(
+                    prompt_len
+                    if phase == "prefill"
+                    else "past_sequence_len + 1"
+                    if phase == "decode"
+                    else "past_sequence_len + sequence_len"
+                ),
                 dtype=config.dtype,
                 cache_specs=cache_specs,
             )
@@ -340,8 +398,8 @@ class CausalLMTask(ModelTask):
             builder.add_output(final_hidden_state, "mtp_seed")
 
         model = _make_model(graph)
-        _validate_pruned_logits(model, logits, seq_len, self._prune_prefill_prefix, module)
-        return ModelPackage({"model": model}, config=config)
+        _validate_pruned_logits(model, logits, prompt_len, self._prune_prefill_prefix, module)
+        return model
 
     def _build_paged(
         self,
