@@ -245,16 +245,12 @@ class Qwen4ExpOffsetRMSNorm(nn.Module):
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value) -> ir.Value:
         hidden_f32 = op.Cast(hidden_states, to=ir.DataType.FLOAT)
-        variance = op.ReduceMean(op.Mul(hidden_f32, hidden_f32), [-1], keepdims=True)
-        normalized = op.Mul(
-            hidden_f32,
-            op.Reciprocal(op.Sqrt(op.Add(variance, self._eps))),
-        )
         scale = op.Add(
             op.Cast(self.weight, to=ir.DataType.FLOAT),
             op.Constant(value_float=1.0),
         )
-        return op.CastLike(op.Mul(normalized, scale), hidden_states)
+        normalized = op.RMSNormalization(hidden_f32, scale, epsilon=self._eps)
+        return op.CastLike(normalized, hidden_states)
 
 
 class Qwen4ExpGroupedRMSNorm(nn.Module):
@@ -264,10 +260,10 @@ class Qwen4ExpGroupedRMSNorm(nn.Module):
         super().__init__()
         if hidden_size % group_size:
             raise ValueError("Qwen4-Exp grouped RMSNorm size must divide hidden_size")
-        self.weight = nn.Parameter([hidden_size])
         self._groups = hidden_size // group_size
         self._group_size = group_size
         self._eps = eps
+        self.weight = nn.Parameter([hidden_size])
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value) -> ir.Value:
         original_shape = op.Shape(hidden_states)
@@ -275,20 +271,14 @@ class Qwen4ExpGroupedRMSNorm(nn.Module):
             op.Cast(hidden_states, to=ir.DataType.FLOAT),
             [-1, self._groups, self._group_size],
         )
-        variance = op.ReduceMean(op.Mul(grouped, grouped), [-1], keepdims=True)
-        normalized = op.Mul(
-            grouped,
-            op.Reciprocal(op.Sqrt(op.Add(variance, self._eps))),
+        scale = op.Add(
+            op.Cast(self.weight, to=ir.DataType.FLOAT),
+            op.Constant(value_float=1.0),
         )
-        grouped_weight = op.Reshape(
-            op.Add(
-                op.Cast(self.weight, to=ir.DataType.FLOAT),
-                op.Constant(value_float=1.0),
-            ),
-            [self._groups, self._group_size],
-        )
+        grouped_weight = op.Reshape(scale, [self._groups, self._group_size])
+        normalized = op.RMSNormalization(grouped, grouped_weight, epsilon=self._eps)
         return op.CastLike(
-            op.Reshape(op.Mul(normalized, grouped_weight), original_shape),
+            op.Reshape(normalized, original_shape),
             hidden_states,
         )
 
@@ -1140,11 +1130,7 @@ class Qwen4ExpExperts(nn.Module):
         )
         # Preserve Flash-Next's FP32 SiLU opmath and model-dtype product.
         gate_f32 = op.Cast(gate, to=ir.DataType.FLOAT)
-        silu_f32 = op.Div(
-            gate_f32,
-            op.Add(op.Constant(value_float=1.0), op.Exp(op.Neg(gate_f32))),
-        )
-        activated = op.Mul(op.Cast(silu_f32, to=self._dtype), up)
+        activated = op.Mul(op.Cast(op.Swish(gate_f32), to=self._dtype), up)
         down = op.GroupedMatMul(
             op.Reshape(activated, [-1, self._intermediate_size]),
             self.down_proj,
@@ -1195,7 +1181,7 @@ class Qwen4ExpExperts(nn.Module):
             _outputs=2,
         )
         # Match Torch SiLU's FP32 opmath, rounding before the model-dtype up product.
-        # A separate low-precision Sigmoid loses tails before gate multiplication.
+        # ORT 1.31 CPU does not reproduce SiLU's negative tails with Swish here.
         gate_f32 = aop.Cast(gate, to=ir.DataType.FLOAT)
         silu_f32 = aop.Div(
             gate_f32,
@@ -1348,7 +1334,7 @@ class Qwen4ExpTextModel(nn.Module):
         self.rotary_emb = initialize_rope(config)
         self.hyper_connection_mixer = Qwen4ExpGatedResidual(config, use_combine=False)
 
-    def forward(
+    def _decode(
         self,
         op: OpBuilder,
         input_ids: ir.Value | None,
@@ -1429,10 +1415,14 @@ class Qwen4ExpTextModel(nn.Module):
             )
             presents.append(present)
         return (
-            self.hyper_connection_mixer(op, hidden_states),
+            hidden_states,
             presents,
             all_position_ids,
         )
+
+    def forward(self, op: OpBuilder, *args, **kwargs):
+        hidden_states, presents, positions = self._decode(op, *args, **kwargs)
+        return self.hyper_connection_mixer(op, hidden_states), presents, positions
 
 
 class Qwen4ExpCausalLMModel(nn.Module):
@@ -1855,7 +1845,7 @@ class Qwen4ExpVLDecoderModel(Qwen4ExpCausalLMModel):
             ple_input_ids = input_ids
         mrope_position_ids = op.Slice(position_ids, [1], [4], [0])
         past_mrope_position_ids = op.Slice(past_position_ids, [1], [4], [0])
-        hidden_states, presents, present_position_ids = self.model(
+        outputs = self.model(
             op,
             input_ids,
             attention_mask,
@@ -1870,6 +1860,7 @@ class Qwen4ExpVLDecoderModel(Qwen4ExpCausalLMModel):
             qsa_position_ids=mrope_position_ids,
             past_qsa_position_ids=past_mrope_position_ids,
         )
+        hidden_states, presents, present_position_ids = outputs[:3]
         present_text_position_ids = op.Concat(
             op.Slice(past_position_ids, [0], [1], [0]),
             op.Slice(position_ids, [0], [1], [0]),
@@ -1880,7 +1871,7 @@ class Qwen4ExpVLDecoderModel(Qwen4ExpCausalLMModel):
             present_position_ids,
             axis=0,
         )
-        return self.lm_head(op, hidden_states), presents, present_position_ids
+        return self.lm_head(op, hidden_states), presents, present_position_ids, *outputs[3:]
 
 
 class Qwen4ExpVisionEncoderModel(Qwen3VLVisionEncoderModel):

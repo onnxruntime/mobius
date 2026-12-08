@@ -42,6 +42,8 @@ _QWEN4_MODEL_TYPES = frozenset(
     {
         "qwen4_exp",
         "qwen4_exp_text",
+        "qwen4_moe",
+        "qwen4_moe_text",
         "Qwen4ExpForConditionalGeneration",
     }
 )
@@ -129,7 +131,7 @@ def _apply_gptoss_mxfp4_source_policy(
 
 def _is_qwen4_exp_composite(config) -> bool:
     """Return whether *config* describes the multimodal Qwen4-Exp wrapper."""
-    return getattr(config, "model_type", None) == "qwen4_exp" or (
+    return getattr(config, "model_type", None) in {"qwen4_exp", "qwen4_moe"} or (
         "Qwen4ExpForConditionalGeneration" in set(getattr(config, "architectures", None) or [])
     )
 

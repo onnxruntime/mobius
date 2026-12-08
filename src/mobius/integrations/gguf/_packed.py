@@ -87,6 +87,7 @@ def use_original_gguf_norms(module, architecture: str) -> bool:
         _OFFSET_NORM_GGUF_ARCHS,
         _replace_child_module,
     )
+    from mobius.models.qwen4_exp import Qwen4ExpGroupedRMSNorm, Qwen4ExpOffsetRMSNorm
 
     if architecture not in _OFFSET_NORM_GGUF_ARCHS:
         return False
@@ -100,12 +101,39 @@ def use_original_gguf_norms(module, architecture: str) -> bool:
             )
             return op.CastLike(result, hidden_states)
 
+    class EffectiveQwen4Norm(Qwen4ExpOffsetRMSNorm):
+        def forward(self, op, hidden_states):
+            hidden = op.Cast(hidden_states, to=ir.DataType.FLOAT)
+            weight = op.Cast(self.weight, to=ir.DataType.FLOAT)
+            result = op.RMSNormalization(hidden, weight, epsilon=self._eps)
+            return op.CastLike(result, hidden_states)
+
+    class EffectiveQwen4GroupedNorm(Qwen4ExpGroupedRMSNorm):
+        def forward(self, op, hidden_states):
+            groups = [self._groups, self._group_size]
+            grouped = op.Reshape(op.Cast(hidden_states, to=ir.DataType.FLOAT), [-1, *groups])
+            weight = op.Reshape(op.Cast(self.weight, to=ir.DataType.FLOAT), groups)
+            result = op.RMSNormalization(grouped, weight, epsilon=self._eps)
+            return op.CastLike(op.Reshape(result, op.Shape(hidden_states)), hidden_states)
+
     for name, child in list(module.named_modules()):
         if type(child) is OffsetRMSNorm:
             _replace_child_module(
                 module,
                 name,
                 EffectiveRMSNorm(int(child.weight.shape[0]), child.variance_epsilon),
+            )
+        elif type(child) is Qwen4ExpOffsetRMSNorm:
+            _replace_child_module(
+                module, name, EffectiveQwen4Norm(int(child.weight.shape[0]), child._eps)
+            )
+        elif type(child) is Qwen4ExpGroupedRMSNorm:
+            _replace_child_module(
+                module,
+                name,
+                EffectiveQwen4GroupedNorm(
+                    int(child.weight.shape[0]), child._group_size, child._eps
+                ),
             )
     return True
 
@@ -429,7 +457,7 @@ def _select_packed_rows(model: ir.Model) -> None:
         ]
         model.graph.insert_before(node, nodes)
         node.outputs[0].replace_all_uses_with(replacement, replace_graph_outputs=True)
-        model.graph.remove(node)
+        model.graph.remove(node, safe=True)
 
 
 class _LayoutGraph(TorchDispatchMode):

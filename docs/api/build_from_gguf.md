@@ -26,8 +26,10 @@ Quantized target storage is requested by default. Use
 
 Enable `MOBIUS_EXPERIMENTAL_OPSET29=1`, retain `keep_quantized=True`, and select
 `execution_provider="onnx-standard"`. Save **beside the original GGUF file(s)**:
-Construction does not require installed opset-29 schemas. Checking and reference
-execution require ONNX with `DequantizePacked-29` and `GroupedMatMul-29` schemas.
+Most architectures do not require installed opset-29 schemas for construction;
+Qwen4's native grouped experts do. Checking and reference execution also require
+ONNX with `DequantizePacked-29`, `GroupedMatMul-29` and, for recurrent models,
+the independent-value-head `LinearAttention-29` schema.
 
 ```bash
 MOBIUS_EXPERIMENTAL_OPSET29=1 mobius build-gguf weights/model.gguf \
@@ -62,7 +64,8 @@ vision = build_mmproj_from_gguf(
 vision.save("weights")
 ```
 
-Other lossless projectors and paired `mmproj=` insertion are unsupported.
+Paired Qwen4 `mmproj=` insertion is supported as described below; other lossless
+projectors and paired architectures remain unsupported.
 MTP retains its architecture-specific sharing contract, one physical prediction
 block and independent dynamic cache; speculative acceptance policy is not included.
 
@@ -76,6 +79,29 @@ The flag does **not** add runtime kernels. See the
 Former lossy affine/requantization routes now raise actionable errors when the
 flag is off. Exact legacy routes remain available. Explicit `--dequantize` is a
 separate float-storage choice, not source-byte preservation.
+
+## Qwen4-35B-A3B
+
+The [pinned Unsloth repository](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3ef64303abd0e81681d257437fc35d1ab0d49519)
+uses `qwen4exp` storage. Keep one **complete original split set**, including its engram shard:
+
+```python
+import os
+os.environ["MOBIUS_EXPERIMENTAL_OPSET29"] = "1"
+from mobius import build_from_gguf
+package = build_from_gguf(
+    "weights/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+    execution_provider="onnx-standard",
+)
+package.save("weights")
+```
+
+Original bytes and the attached `package.mtp_head` are preserved. Images are
+supported; video, standalone MTP and replacement engram imports are not.
+PLE uses the model's `qwen4exp.ple.eos_token_id` to reset its token history;
+the tokenizer can use a different generation stop token.
+See [Qwen4 contracts and official safetensors usage](build.md#qwen4-35b-a3b)
+for state/precision limitations. Full-checkpoint runtime inference is not qualified.
 
 ## Signature
 
