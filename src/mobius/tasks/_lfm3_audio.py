@@ -61,7 +61,10 @@ class Lfm3AudioTask(ModelTask):
         encoded, output_lengths = module.audio_encoder(builder.op, features, lengths)
         builder.add_output(encoded, "audio_features")
         builder.add_output(output_lengths, "audio_feature_lengths")
-        models = {"audio_encoder": _make_model(graph)}
+        encoder = _make_model(graph)
+        assert config.encoder_config is not None
+        _register_linear_attention_functions(encoder, config.encoder_config)
+        models = {"audio_encoder": encoder}
 
         graph, builder = _make_graph(name="embedding")
         ids = builder.input("input_ids", dtype=ir.DataType.INT64, shape=[batch, sequence])
@@ -98,6 +101,11 @@ class Lfm3AudioTask(ModelTask):
         builder.add_output(hidden, "hidden_states")
         _register_hybrid_cache_outputs(builder, present, config.layer_types or [])
         decoder = _make_model(graph)
+        if module.preserve_standard_attention:
+            for node in decoder.graph:
+                if node.op_type == "Attention":
+                    # CPU GQA's valid-prefix length cannot represent left padding.
+                    node.metadata_props["mobius.attention.preserve_standard"] = "true"
         _register_linear_attention_functions(decoder, config)
         models["decoder"] = decoder
 

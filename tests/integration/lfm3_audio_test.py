@@ -30,6 +30,26 @@ MODEL_ID = "LiquidAI/LFM3-Audio-2B"
 REVISION = "2d6c1f99c129b3ef07a8d168bc0ff08e2bdb93f1"
 
 
+def test_audio_golden_capacity_gate(monkeypatch):
+    from types import SimpleNamespace
+
+    from tests._lfm3_audio_golden import _device
+
+    device = SimpleNamespace(name="test GPU", total_memory=4 * 1024**3)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: device)
+    monkeypatch.setenv("MOBIUS_TEST_DEVICE", "cuda")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.delenv("MOBIUS_LFM3_AUDIO_UPDATE_GOLDEN", raising=False)
+    with pytest.raises(pytest.skip.Exception, match=r"4\.00 GiB"):
+        _device()
+    monkeypatch.setenv("MOBIUS_LFM3_AUDIO_UPDATE_GOLDEN", "1")
+    with pytest.raises(RuntimeError, match=r"4\.00 GiB"):
+        _device()
+    device.total_memory = 20 * 1024**3
+    assert _device() == "cuda"
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("frames,lengths", [(25, [25, 17]), (32, [32, 9]), (1, [1, 1])])
 def test_downsampler_matches_pinned_upstream(frames, lengths):
@@ -210,7 +230,7 @@ def test_audio_pipeline_and_cached_decode_match_upstream(tmp_path):
     reference = _tiny_audio_reference()
     config = Lfm3AudioConfig.from_transformers(reference.config)
     module = Lfm3AudioForConditionalGeneration(config)
-    package = build_from_module(module, config, task="lfm3-audio")
+    package = build_from_module(module, config, task="lfm3-audio", execution_provider="cpu")
     package.apply_weights(module.preprocess_weights(reference.state_dict()))
     package.save(tmp_path / "audio")
     package = ModelPackage.load(tmp_path / "audio")
@@ -333,6 +353,22 @@ def test_audio_pipeline_and_cached_decode_match_upstream(tmp_path):
                 )
         cached = pipeline.step(next_ids)
         np.testing.assert_allclose(cached["logits"], next_expected, rtol=1e-4, atol=1e-5)
+
+        padded_ids = np.concatenate(
+            (np.array([[0, 0], [11, 12]], dtype=np.int64), ids), axis=1
+        )
+        padded_mask = np.ones_like(padded_ids)
+        padded_mask[0, :2] = 0
+        padded = pipeline.prefill(
+            padded_ids,
+            attention_mask=padded_mask,
+            input_features=features,
+            feature_lengths=lengths,
+            audio_out_codes=out_codes,
+        )
+        np.testing.assert_allclose(
+            padded["logits"][0, 2:], expected_logits[0], rtol=1e-4, atol=1e-5
+        )
     finally:
         for session in sessions.values():
             session.close()

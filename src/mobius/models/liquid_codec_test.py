@@ -12,6 +12,7 @@ import torch
 from onnxscript import GraphBuilder
 
 from mobius._constants import OPSET_VERSION
+from mobius._optimizations import optimize_model
 from mobius._testing.ort_inference import OnnxModelSession
 from mobius.models.liquid_codec import (
     LiquidCodecConfig,
@@ -19,6 +20,15 @@ from mobius.models.liquid_codec import (
     LiquidCodecISTFT,
     build_liquid_codec_decoder,
 )
+
+
+@pytest.mark.parametrize("ep", ["cuda", "onnx-standard"])
+def test_decoder_inlines_codec_convolutions(ep):
+    model = build_liquid_codec_decoder()
+    optimize_model(model, ep=ep, model_role="decoder")
+    nodes = list(model.graph.all_nodes())
+    assert not any(node.op_type == "CausalConvWithState" for node in nodes)
+    assert sum(node.op_type == "Conv" for node in nodes) == 5
 
 
 def test_decoder_builds_independent_codes_to_waveform_graph():

@@ -61,10 +61,14 @@ def test_encoder_builds_dynamic_batch_and_frames():
     assert any(node.op_type == "CausalConvWithState" for node in graph)
 
 
-def test_audio_builds_four_component_package():
+@pytest.mark.parametrize("ep", ["cpu", "onnx-standard"])
+def test_audio_builds_four_component_package(ep):
     config = lfm3_audio_config()
     package = build_from_module(
-        Lfm3AudioForConditionalGeneration(config), config, task="lfm3-audio"
+        Lfm3AudioForConditionalGeneration(config),
+        config,
+        task="lfm3-audio",
+        execution_provider=ep,
     )
     assert set(package) == {"audio_encoder", "embedding", "decoder", "depth_decoder"}
     assert [value.name for value in package["decoder"].graph.outputs][:2] == [
@@ -76,3 +80,10 @@ def test_audio_builds_four_component_package():
     ]
     assert len(depth_attention) == 1
     assert depth_attention[0].attributes.get_int("is_causal") == 0
+    decoder_ops = {node.op_type for node in package["decoder"].graph}
+    assert "Attention" in decoder_ops
+    assert "GroupQueryAttention" not in decoder_ops
+    if ep == "onnx-standard":
+        encoder_nodes = list(package["audio_encoder"].graph.all_nodes())
+        assert all(not node.domain for node in encoder_nodes)
+        assert not any(node.op_type == "CausalConvWithState" for node in encoder_nodes)

@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 import numpy as np
+import pytest
 import soundfile as sf
 import torch
 from transformers import AutoConfig, AutoProcessor
@@ -126,12 +127,17 @@ def _device():
             f"torch={torch.__version__}"
         )
         if memory_gib < 20:
-            raise RuntimeError(
+            message = (
                 f"Full float32 LFM3 Audio reference/ORT validation needs approximately "
                 f"20 GiB VRAM, but {properties.name} exposes only {memory_gib:.2f} GiB. "
-                "Use an existing larger GPU partition or an explicitly approved reduced "
-                "real-weight fixture; this test never substitutes CPU or reduced precision."
+                "Use a larger GPU partition; this test never substitutes CPU or reduced precision."
             )
+            if (
+                os.environ.get("GITHUB_ACTIONS") == "true"
+                and os.environ.get("MOBIUS_LFM3_AUDIO_UPDATE_GOLDEN") != "1"
+            ):
+                pytest.skip(message)
+            raise RuntimeError(message)
     return device
 
 

@@ -23,6 +23,7 @@ from mobius._configs import Lfm3Config
 from mobius._constants import OPSET_VERSION
 from mobius.components import Linear
 from mobius.models.lfm3 import _Lfm3Backbone, _sliding_mask
+from mobius.tasks._cache_utils import _register_linear_attention_functions
 
 
 @dataclasses.dataclass
@@ -302,4 +303,6 @@ def build_liquid_codec_decoder(
         shape=[ir.SymbolicDim("batch"), 12, ir.SymbolicDim("codec_frames")],
     )
     builder.add_output(module(builder.op, codes), "waveform")
-    return ir.Model(graph, ir_version=10)
+    model = ir.Model(graph, ir_version=10)
+    _register_linear_attention_functions(model, module.config.lfm_config())
+    return model

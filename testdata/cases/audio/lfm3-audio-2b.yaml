@@ -17,3 +17,5 @@ notes: >-
   Offline real-waveform ASR, full prefill/depth logits, complete greedy MaskGIT
   speech-code replay and ONNX LiquidCodec 24kHz waveform parity. Specialized
   reference pins the checkpoint processor and records random codebook orders.
+  Full GPU validation requires at least 20 GiB VRAM; routine CI skips this case
+  on smaller GPU partitions.
