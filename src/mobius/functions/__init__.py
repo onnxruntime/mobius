@@ -176,6 +176,7 @@ def _register_moe_bodies(model: ir.Model, *, qmoe_fallback: bool) -> None:
     specializations: dict[
         ir.OperatorIdentifier, tuple[MoEFunctionConfig | QMoEFunctionConfig, str]
     ] = {}
+    config: MoEFunctionConfig | QMoEFunctionConfig
     calls: list[tuple[ir.Node, str]] = []
     # Validate every target before any function construction.
     roots = [model.graph, *(fn.graph for fn in model.functions.values())]

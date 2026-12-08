@@ -274,8 +274,13 @@ def _run(model, feeds, path):
     return session.run(None, feeds)[0]
 
 
-@_requires_native_cpu_qmoe
-@pytest.mark.parametrize("ep", ["cpu", pytest.param("onnx-standard", marks=_requires_opset29)])
+@pytest.mark.parametrize(
+    "ep",
+    [
+        pytest.param("cpu", marks=_requires_native_cpu_qmoe),
+        pytest.param("onnx-standard", marks=_requires_opset29),
+    ],
+)
 def test_multilayer_build_then_bind_packed_checkpoint(tmp_path, ep):
     """Build consecutive routed layers before binding their original packed weights."""
     config = make_config(
