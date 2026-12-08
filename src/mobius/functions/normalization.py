@@ -51,7 +51,11 @@ def post_gated_rms_norm(
     """Round normalized activations before native-dtype scaling and FP32 gating."""
 
     def body(op, hidden_states, weight, gate):
-        weighted = op.RMSNormalization(hidden_states, weight, epsilon=epsilon, stash_type=1)
+        hidden_f32 = op.Cast(hidden_states, to=ir.DataType.FLOAT)
+        unit_scale = op.Constant(value_float=1.0)
+        normalized_f32 = op.RMSNormalization(hidden_f32, unit_scale, epsilon=epsilon)
+        # Preserve the rounding boundary before multiplying by the learned weight.
+        weighted = op.Mul(op.CastLike(normalized_f32, hidden_states), weight)
         gate_f32 = op.Cast(gate, to=ir.DataType.FLOAT)
         activated = op.Sigmoid(gate_f32) if activation == "sigmoid" else op.Swish(gate_f32)
         return op.CastLike(
