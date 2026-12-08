@@ -278,8 +278,36 @@ class Qwen3VLVisionAttention(nn.Module):
             cu_seqlens: (num_sub_seqs + 1,) cumulative lengths
             hidden_states: original input, used only for shape
         """
-        # Build block-diagonal attention bias from cu_seqlens
-        # Each token only attends to tokens in the same sub-sequence
+        # Every block shares cu_seqlens, so the O(N^2) bias is built once per graph.
+        attn_bias = cu_seqlens.meta.get("mobius.block_diagonal_bias")
+        if attn_bias is None:
+            attn_bias = self._block_diagonal_bias(op, query, cu_seqlens, hidden_states)
+            cu_seqlens.meta["mobius.block_diagonal_bias"] = attn_bias
+
+        # Add batch dim: (1, total_seq, hidden_size)
+        query_batched = op.Unsqueeze(query, [0])
+        key_batched = op.Unsqueeze(key, [0])
+        value_batched = op.Unsqueeze(value, [0])
+
+        attn_output = op.Attention(
+            query_batched,
+            key_batched,
+            value_batched,
+            attn_bias,
+            kv_num_heads=self.num_heads,
+            q_num_heads=self.num_heads,
+            scale=self.scale,
+            _outputs=1,
+        )
+
+        # Remove batch dim: (total_seq, hidden_size)
+        attn_output = op.Squeeze(attn_output, [0])
+
+        return attn_output
+
+    @staticmethod
+    def _block_diagonal_bias(op, query, cu_seqlens, hidden_states):
+        """(1, 1, total_seq, total_seq) bias: 0 within a sub-sequence, -10000 across."""
         total_seq = op.Shape(hidden_states, start=0, end=1)
         total_seq_scalar = op.Squeeze(total_seq)
         positions = op.Range(
@@ -307,28 +335,7 @@ class Qwen3VLVisionAttention(nn.Module):
             op.CastLike(-10000.0, query),
         )
         # Reshape for Attention: (1, 1, total_seq, total_seq)
-        attn_bias = op.Unsqueeze(attn_bias, [0, 1])
-
-        # Add batch dim: (1, total_seq, hidden_size)
-        query_batched = op.Unsqueeze(query, [0])
-        key_batched = op.Unsqueeze(key, [0])
-        value_batched = op.Unsqueeze(value, [0])
-
-        attn_output = op.Attention(
-            query_batched,
-            key_batched,
-            value_batched,
-            attn_bias,
-            kv_num_heads=self.num_heads,
-            q_num_heads=self.num_heads,
-            scale=self.scale,
-            _outputs=1,
-        )
-
-        # Remove batch dim: (total_seq, hidden_size)
-        attn_output = op.Squeeze(attn_output, [0])
-
-        return attn_output
+        return op.Unsqueeze(attn_bias, [0, 1])
 
 
 class Qwen3VLVisionBlock(nn.Module):
