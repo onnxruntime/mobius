@@ -102,12 +102,19 @@ def use_original_gguf_norms(module, architecture: str) -> bool:
             return op.CastLike(result, hidden_states)
 
     class EffectiveQwen4Norm(Qwen4ExpOffsetRMSNorm):
-        def _scale(self, op):
-            return op.Cast(self.weight, to=ir.DataType.FLOAT)
+        def forward(self, op, hidden_states):
+            hidden = op.Cast(hidden_states, to=ir.DataType.FLOAT)
+            weight = op.Cast(self.weight, to=ir.DataType.FLOAT)
+            result = op.RMSNormalization(hidden, weight, epsilon=self._eps)
+            return op.CastLike(result, hidden_states)
 
     class EffectiveQwen4GroupedNorm(Qwen4ExpGroupedRMSNorm):
-        def _scale(self, op):
-            return op.Cast(self.weight, to=ir.DataType.FLOAT)
+        def forward(self, op, hidden_states):
+            groups = [self._groups, self._group_size]
+            grouped = op.Reshape(op.Cast(hidden_states, to=ir.DataType.FLOAT), [-1, *groups])
+            weight = op.Reshape(op.Cast(self.weight, to=ir.DataType.FLOAT), groups)
+            result = op.RMSNormalization(grouped, weight, epsilon=self._eps)
+            return op.CastLike(op.Reshape(result, op.Shape(hidden_states)), hidden_states)
 
     for name, child in list(module.named_modules()):
         if type(child) is OffsetRMSNorm:

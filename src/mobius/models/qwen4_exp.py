@@ -245,26 +245,25 @@ class Qwen4ExpOffsetRMSNorm(nn.Module):
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value) -> ir.Value:
         hidden_f32 = op.Cast(hidden_states, to=ir.DataType.FLOAT)
-        normalized = op.RMSNormalization(hidden_f32, self._scale(op), epsilon=self._eps)
-        return op.CastLike(normalized, hidden_states)
-
-    def _scale(self, op: OpBuilder) -> ir.Value:
-        return op.Add(
+        scale = op.Add(
             op.Cast(self.weight, to=ir.DataType.FLOAT),
             op.Constant(value_float=1.0),
         )
+        normalized = op.RMSNormalization(hidden_f32, scale, epsilon=self._eps)
+        return op.CastLike(normalized, hidden_states)
 
 
-class Qwen4ExpGroupedRMSNorm(Qwen4ExpOffsetRMSNorm):
+class Qwen4ExpGroupedRMSNorm(nn.Module):
     """Offset RMSNorm that normalizes each residual stream independently."""
 
     def __init__(self, hidden_size: int, group_size: int, eps: float):
-        super().__init__(hidden_size, eps)
+        super().__init__()
         if hidden_size % group_size:
             raise ValueError("Qwen4-Exp grouped RMSNorm size must divide hidden_size")
         self._groups = hidden_size // group_size
         self._group_size = group_size
         self._eps = eps
+        self.weight = nn.Parameter([hidden_size])
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value) -> ir.Value:
         original_shape = op.Shape(hidden_states)
@@ -272,10 +271,11 @@ class Qwen4ExpGroupedRMSNorm(Qwen4ExpOffsetRMSNorm):
             op.Cast(hidden_states, to=ir.DataType.FLOAT),
             [-1, self._groups, self._group_size],
         )
-        grouped_weight = op.Reshape(
-            self._scale(op),
-            [self._groups, self._group_size],
+        scale = op.Add(
+            op.Cast(self.weight, to=ir.DataType.FLOAT),
+            op.Constant(value_float=1.0),
         )
+        grouped_weight = op.Reshape(scale, [self._groups, self._group_size])
         normalized = op.RMSNormalization(grouped, grouped_weight, epsilon=self._eps)
         return op.CastLike(
             op.Reshape(normalized, original_shape),
@@ -1888,9 +1888,9 @@ class Qwen4ExpVisionEncoderModel(Qwen3VLVisionEncoderModel):
             and self.visual.patch_embed.weight.dtype == ir.DataType.BFLOAT16
         ):
             raise ValueError(
-                "Qwen4 BF16 vision export with execution_provider='onnx-standard' "
+                "Qwen4-Exp BF16 vision export with execution_provider='onnx-standard' "
                 "is disabled because official-weight vision parity failed; "
-                "use dtype='f32' or dtype='f16', or export text only."
+                "use dtype='f32' or dtype='f16', or select text_only=True."
             )
         # The HF image processor emits float32 packed patches. Cast once to
         # the checkpoint dtype before the Conv3d patch projection.

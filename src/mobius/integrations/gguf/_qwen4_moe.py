@@ -40,11 +40,12 @@ def validate_qwen4_moe_tensors(model, *, source: str) -> None:
             f"{source}: Qwen4 QSA requires matching key_length and value_length. "
             "Use the matching original configuration and tensor set."
         )
-    if metadata.get("tokenizer.ggml.eos_token_id") != config.eos_token_id:
-        raise ValueError(
-            f"{source}: tokenizer EOS and qwen4exp.ple.eos_token_id disagree. "
-            "PLE hashing requires the checkpoint's original EOS token."
-        )
+    # PLE resets on the model's end-of-text token, not necessarily the
+    # tokenizer's generation stop token (e.g. Qwen4 chat uses <|im_end|>).
+    for field in ("qwen4exp.ple.eos_token_id", "tokenizer.ggml.eos_token_id"):
+        token_id = metadata.get(field)
+        if type(token_id) is not int or not 0 <= token_id < config.vocab_size:
+            raise ValueError(f"{source}: {field} must be an integer within the vocabulary.")
     if metadata["qwen4exp.ple.layers"] != [1]:
         raise ValueError(
             f"{source}: Qwen4's combined GGUF engram table requires ple.layers=[1]. "

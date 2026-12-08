@@ -9,6 +9,7 @@ from pathlib import Path
 import gguf
 import numpy as np
 import onnx
+import onnx_ir as ir
 import pytest
 from onnx_ir.passes.common import InlinePass
 
@@ -74,7 +75,7 @@ def _modern_metadata(*, mtp: bool = True) -> dict:
             ).tolist(),
             "qwen4exp.ple.head_offsets": np.cumsum([0, *sizes[:-1]]).tolist(),
             "qwen4exp.ple.head_vocab_sizes": sizes,
-            "tokenizer.ggml.eos_token_id": 1,
+            "tokenizer.ggml.eos_token_id": 2,
             "tokenizer.ggml.tokens": [
                 *[f"token_{i}" for i in range(28)],
                 "<|vision_start|>",
@@ -219,6 +220,7 @@ def test_public_qwen4_gguf_original_bytes_and_mtp_roundtrip(tmp_path, fused, mix
     mtp_model = package.mtp_head["model"]
     assert package.config.num_hidden_layers == 3
     assert package.config.split_ngram_parts == 1
+    assert package.config.eos_token_id == 1  # PLE reset ID, not tokenizer stop ID 2.
     assert any(v.name == "mtp_seed" for v in package["model"].graph.outputs)
     if mixed:
         _assert_packed_ple_decodes_selected_rows(package["model"])
@@ -227,20 +229,26 @@ def test_public_qwen4_gguf_original_bytes_and_mtp_roundtrip(tmp_path, fused, mix
         assert all(v.const_value is not None for v in model.graph.initializers.values())
         inlined = model.clone()
         InlinePass()(inlined)
-        assert any(n.op_type == "GroupedMatMul" for n in inlined.graph.all_nodes())
+        grouped = [node for node in inlined.graph if node.op_type == "GroupedMatMul"]
+        routed = [node for node in grouped if node.inputs[2].producer().op_type == "TopK"]
+        assert routed
+        for node in routed:
+            (split,) = node.outputs[0].consumers()
+            (swish,) = split.outputs[0].consumers()
+            if swish.op_type == "Cast":
+                assert swish.attributes["to"].value == ir.DataType.FLOAT
+                (swish,) = swish.outputs[0].consumers()
+            assert not swish.domain and swish.op_type == "Swish"
     effective_mtp_scale = mtp_model.graph.initializers["gguf.source.blk.3.nextn.enorm.weight"]
-    assert any(
-        node.op_type == "RMSNormalization"
-        and (
-            node.inputs[1] is effective_mtp_scale
-            or (
-                (cast := node.inputs[1].producer()) is not None
-                and cast.op_type == "Cast"
-                and cast.inputs[0] is effective_mtp_scale
+    norm_scales = []
+    for node in mtp_model.graph:
+        if node.op_type == "RMSNormalization":
+            scale = node.inputs[1]
+            cast = scale.producer()
+            norm_scales.append(
+                cast.inputs[0] if cast is not None and cast.op_type == "Cast" else scale
             )
-        )
-        for node in mtp_model.graph
-    )
+    assert effective_mtp_scale in norm_scales
     directory = tmp_path
     package.save(directory)
     loaded = ModelPackage.load(directory)
@@ -269,7 +277,8 @@ def test_qwen4_hash_mismatch_is_not_silently_substituted(tmp_path):
 @pytest.mark.parametrize(
     "key,value,message",
     [
-        ("tokenizer.ggml.eos_token_id", 2, "tokenizer EOS"),
+        ("tokenizer.ggml.eos_token_id", 32, "tokenizer.ggml.eos_token_id.*vocabulary"),
+        ("qwen4exp.ple.eos_token_id", -1, "ple.eos_token_id.*vocabulary"),
         ("qwen4exp.attention.value_length", 16, "matching key_length"),
         ("qwen4exp.attention.recurrent_layers", [False] * 4, "contradicts"),
     ],

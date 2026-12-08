@@ -98,6 +98,8 @@ package.save("weights")
 
 Original bytes and the attached `package.mtp_head` are preserved. Images are
 supported; video, standalone MTP and replacement engram imports are not.
+PLE uses the model's `qwen4exp.ple.eos_token_id` to reset its token history;
+the tokenizer can use a different generation stop token.
 See [Qwen4 contracts and official safetensors usage](build.md#qwen4-35b-a3b)
 for state/precision limitations. Full-checkpoint runtime inference is not qualified.
 
