@@ -165,7 +165,7 @@ def test_qwen38_standard_check_rejects_nested_custom_op(tmp_path: Path):
     scan = next(node for node in model.graph if node.op_type == "Scan")
     body = scan.attributes["body"].value
     next(node for node in body if node.op_type == "MatMul").domain = "com.microsoft"
-    with pytest.raises(AssertionError, match=r"com\.microsoft"):
+    with pytest.raises(ValueError, match=r"Scan/body/.*com\.microsoft"):
         _assert_standard(model)
 
 
