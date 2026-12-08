@@ -29,6 +29,7 @@ from mobius.integrations.gguf._builder import (
 )
 from mobius.models.lfm2 import GroupedLfm2MoEFeedForward, Lfm2MoEFeedForward
 from mobius.models.moe import Qwen2MoELayer, UngatedSharedMoELayer
+from mobius.models.qwen3_next import Qwen3NextMoEBlock
 from mobius.tasks._base import _make_graph, _make_model
 
 
@@ -72,8 +73,9 @@ def test_does_not_blanket_replace_specialized_subclasses() -> None:
         _assert_grouped_moe_capability(root, source="synthetic.gguf", allow_dense=False)
 
 
-def test_ungrouped_all_expert_execution_requires_explicit_opt_in(caplog) -> None:
-    root = _Root(MoELayer(_config()))
+@pytest.mark.parametrize("layer_type", [MoELayer, Qwen3NextMoEBlock])
+def test_ungrouped_all_expert_execution_requires_explicit_opt_in(caplog, layer_type) -> None:
+    root = _Root(layer_type(_config()))
     with pytest.raises(SparseMoEExportError, match="allow_dense_moe=True"):
         _assert_grouped_moe_capability(root, source="synthetic.gguf", allow_dense=False)
     _assert_grouped_moe_capability(root, source="synthetic.gguf", allow_dense=True)

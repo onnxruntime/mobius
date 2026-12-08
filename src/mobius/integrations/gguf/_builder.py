@@ -353,14 +353,13 @@ def _assert_grouped_moe_capability(module, *, source: str, allow_dense: bool) ->
     """Reject remaining all-expert modules, not selected-expert grouped dispatch."""
     from onnxscript import nn
 
-    from mobius.components import GroupedMoELayer, MoELayer
+    from mobius.components import GroupedMoELayer
 
     dense_paths = [
         name
         for name, child in module.named_modules()
-        if isinstance(child, MoELayer)
-        and not isinstance(child, GroupedMoELayer)
-        and isinstance(child.experts, nn.ModuleList)
+        if not isinstance(child, GroupedMoELayer)
+        and isinstance(getattr(child, "experts", None), nn.ModuleList)
     ]
     if not dense_paths:
         return
@@ -7591,6 +7590,7 @@ def build_from_gguf(
             execution_provider=execution_provider,
             on_preflight=combine_mtp_report,
             lossless_packed=lossless_packed,
+            allow_dense_moe=allow_dense_moe,
         )
         if not mtp_preflight_received:
             warning = quantization_report.warning_message()

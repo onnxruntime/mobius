@@ -82,6 +82,9 @@ _NATIVE_BLOCK_QUANT_RE = re.compile(
     r"(IQ1_[SM]|IQ2_(XXS|XS|S)|IQ3_(XXS|S)|IQ4_(NL|XS)|MXFP4|TQ1_0|TQ2_0)",
     re.IGNORECASE,
 )
+_SPARSE_MOE_BLOCKER = "sparse-MoE fusion blocker: "
+_SPARSE_MOE_ADVISORY = "sparse-MoE fusion advisory: "
+_OPSET29_MOE_ADVISORY = "opset-29 MoE dispatch assessment for "
 
 # ggml block layouts Mobius passes through unquantized (norms, biases, ids).
 _FLOAT_PASSTHROUGH_TYPES = frozenset({"F32", "F16", "BF16", "F64"})
@@ -311,7 +314,7 @@ def _assess_sparse_moe(
 
     if is_nemotron_h_moe:
         blocker = (
-            f"sparse-MoE fusion blocker: {source} uses ReLU2 routed experts, but ORT "
+            f"{_SPARSE_MOE_BLOCKER}{source} uses ReLU2 routed experts, but ORT "
             "1.29 com.microsoft::MoE/QMoE exposes ReLU rather than ReLU2. QMoE also "
             "does not support GGUF IQ2_XXS storage, and Mobius has no proven IQ2_XXS "
             "packer/kernel path. QMoE's separate router_probs/router_weights can "
@@ -335,7 +338,7 @@ def _assess_sparse_moe(
             [],
             [
                 (
-                    f"opset-29 MoE dispatch assessment for {source}: the standard packed "
+                    f"{_OPSET29_MOE_ADVISORY}{source}: the standard packed "
                     "route checks actual expert modules after grouped replacement. "
                     "GroupedMatMul computes only selected experts and needs no dense "
                     "opt-in; remaining all-expert modules are rejected by default. "
@@ -346,7 +349,7 @@ def _assess_sparse_moe(
         )
 
     advisory = (
-        f"sparse-MoE fusion advisory: {source} is a MoE architecture "
+        f"{_SPARSE_MOE_ADVISORY}{source} is a MoE architecture "
         f"('{model_type}') whose routed experts use '{quantization}' native "
         "blocks. Sparse BlockQuantizedMoE fusion depends on the final expert "
         "layouts. An unfused fallback performs dense-all-expert compute "
@@ -678,14 +681,16 @@ def preflight_gguf(
     reference. The whole operation is metadata-only.
 
     When *cache_path* is given the report is read from / written to that JSON
-    file, making repeated preflights idempotent and resumable without re-hitting
-    the network.
+    file without re-hitting the network. The sparse-MoE assessment is refreshed
+    using the current opset and dense fallback flags.
     """
     if cache_path is not None:
         cache_path = Path(cache_path)
         if cache_path.exists():
             logger.info("Loading cached GGUF preflight from %s", cache_path)
-            return _report_from_dict(json.loads(cache_path.read_text()))
+            report = _report_from_dict(json.loads(cache_path.read_text()))
+            _refresh_cached_sparse_moe(report)
+            return report
 
     report = _dispatch_preflight(
         source,
@@ -700,6 +705,23 @@ def preflight_gguf(
         cache_path.write_text(report.to_json())
         logger.info("Wrote GGUF preflight cache to %s", cache_path)
     return report
+
+
+def _refresh_cached_sparse_moe(report: GgufPreflightReport) -> None:
+    source = report.source.replace(":", "/", 1) if report.location == "hf" else report.source
+    supported, blockers, warnings = _assess_sparse_moe(
+        architecture=report.architecture,
+        model_type=report.resolved_model_type,
+        num_experts=report.num_experts,
+        quantization=report.quantization,
+        source=source,
+    )
+    # Older reports also stored these diagnostics inline. Preserve all other
+    # independent checks (e.g. unsupported quant types) and file metadata.
+    prefixes = (_SPARSE_MOE_BLOCKER, _SPARSE_MOE_ADVISORY, _OPSET29_MOE_ADVISORY)
+    report.sparse_moe_fusion_supported = supported
+    report.blockers = blockers + [b for b in report.blockers if not b.startswith(prefixes)]
+    report.warnings = warnings + [w for w in report.warnings if not w.startswith(prefixes)]
 
 
 def _dispatch_preflight(

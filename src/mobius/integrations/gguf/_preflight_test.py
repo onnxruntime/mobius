@@ -329,6 +329,39 @@ def test_report_json_roundtrip_is_resumable(tmp_path):
     assert data["total_bytes"] == first.total_bytes
 
 
+@pytest.mark.parametrize(
+    ("initial", "current"),
+    [
+        ((False, True), (False, False)),
+        ((False, False), (False, True)),
+        ((False, False), (True, False)),
+        ((True, False), (False, False)),
+    ],
+)
+def test_cached_report_uses_current_moe_policy(tmp_path, monkeypatch, initial, current):
+    from mobius._flags import override_flags
+    from mobius.integrations.gguf import _preflight
+
+    source, *_ = _write_glm_moe_iq1_sharded_gguf(tmp_path, num_experts=8)
+    cache = tmp_path / "pf.json"
+
+    def overrides(policy):
+        opset29, dense = policy
+        return override_flags(experimental_opset29=opset29, allow_dense_moe_experts=dense)
+
+    with overrides(initial):
+        preflight_gguf(source, cache_path=cache)
+    with overrides(current):
+        expected = preflight_local_gguf(source)
+
+    def fail_if_reopened(*args, **kwargs):
+        pytest.fail("Cached preflight must not reopen its source")
+
+    monkeypatch.setattr(_preflight, "open_gguf_model", fail_if_reopened)
+    with overrides(current):
+        assert preflight_gguf(source, cache_path=cache).as_dict() == expected.as_dict()
+
+
 # --------------------------------------------------------------------------- #
 # Sparse-MoE fusion assessment (the honesty blocker, metadata-level)
 # --------------------------------------------------------------------------- #

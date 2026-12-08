@@ -1140,11 +1140,7 @@ class Qwen4ExpExperts(nn.Module):
         )
         # Preserve Flash-Next's FP32 SiLU opmath and model-dtype product.
         gate_f32 = op.Cast(gate, to=ir.DataType.FLOAT)
-        silu_f32 = op.Div(
-            gate_f32,
-            op.Add(op.Constant(value_float=1.0), op.Exp(op.Neg(gate_f32))),
-        )
-        activated = op.Mul(op.Cast(silu_f32, to=self._dtype), up)
+        activated = op.Mul(op.Cast(op.Swish(gate_f32), to=self._dtype), up)
         down = op.GroupedMatMul(
             op.Reshape(activated, [-1, self._intermediate_size]),
             self.down_proj,

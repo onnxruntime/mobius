@@ -383,7 +383,7 @@ def test_optimization_cannot_fold_original_external_weights(
 
 @pytest.mark.parametrize(
     "architecture",
-    ["qwen2moe", pytest.param("qwen3moe", marks=requires_grouped_schema)],
+    ["qwen2moe", "qwen3moe"],
 )
 @requires_grouped_schema
 def test_packed_expert_layout_and_standard_moe(
@@ -394,14 +394,17 @@ def test_packed_expert_layout_and_standard_moe(
     with override_flags(experimental_opset29=True, allow_dense_moe_experts=False):
         package = build_from_gguf(source, execution_provider="onnx-standard")
     package.save(str(tmp_path))
-    if architecture == "qwen3moe":
-        assert any(n.op_type == "GroupedMatMul" for n in package["model"].graph.all_nodes())
-    for node in package["model"].graph.all_nodes():
-        if node.op_type == "GroupedMatMul":
-            bank = node.inputs[1]
-            assert bank is not None
-            producer = bank.producer()
-            assert producer is not None and producer.op_type == "DequantizePacked", producer
+    nodes = list(package["model"].graph.all_nodes())
+    grouped = [node for node in nodes if not node.domain and node.op_type == "GroupedMatMul"]
+    assert len(grouped) == 3
+    assert any(not node.domain and node.op_type == "TopK" for node in nodes)
+    assert not any(node.op_type in {"MoE", "QMoE", "Scan"} for node in nodes)
+    for node in grouped:
+        bank = node.inputs[1]
+        assert bank is not None
+        producer = bank.producer()
+        assert producer is not None and not producer.domain
+        assert producer.op_type == "DequantizePacked"
     assert any(
         v.name.endswith("ffn_up_exps.weight") and isinstance(v.const_value, ir.ExternalTensor)
         for v in package["model"].graph.initializers.values()
