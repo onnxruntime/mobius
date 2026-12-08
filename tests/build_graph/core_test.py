@@ -505,6 +505,15 @@ class TestBuildGraphLoRA:
         assert len(speech_b) > 0, "Should have speech lora_B"
 
 
+#: Gemma-3 needs its local-RoPE base and per-layer attention types, as
+#: ``_test_configs``' own gemma3_text entry supplies.
+_GEMMA3_TEXT_OVERRIDES = {
+    "attn_qk_norm": True,
+    "rope_local_base_freq": 10_000.0,
+    "layer_types": ["full_attention", "sliding_attention"],
+}
+
+
 class TestBuildGraphQuantized:
     """Verify quantized model graphs use MatMulNBits."""
 
@@ -715,6 +724,38 @@ class TestBuildGraphQuantized:
         # Symmetric quantization carries no zero points for the routed experts.
         moe_initializers = [n for n in initializers if n.startswith("model.layers.0.mlp.")]
         assert not any("zero_point" in name for name in moe_initializers)
+
+    def test_gemma3_text_int4_quantizes_projections(self):
+        """int4 Gemma-3 builds every projection as MatMulNBits.
+
+        ``Gemma3DecoderLayer`` constructed ``Attention`` and ``MLP`` without a
+        ``linear_class``, so both fell back to dense ``Linear``. A quantized
+        checkpoint could not load: ``Linear`` expects an unpacked weight while
+        the checkpoint carries a packed one. Every projection must come from
+        the quantization-aware factory.
+        """
+        from mobius._configs import QuantizationConfig
+
+        qc = QuantizationConfig(bits=4, group_size=32, quant_method="gptq", sym=False)
+        module = registry.get("gemma3_text")(
+            _base_config(**_GEMMA3_TEXT_OVERRIDES, quantization=qc)
+        )
+        layer = module.model.layers[0]
+        for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            assert type(getattr(layer.self_attn, proj)).__name__ == "QuantizedLinear"
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            assert type(getattr(layer.mlp, proj)).__name__ == "QuantizedLinear"
+
+    def test_gemma3_text_float_keeps_dense_linear(self):
+        """A float Gemma-3 config leaves the projections dense.
+
+        ``linear_class_for_config`` returns ``None`` for an unquantized
+        checkpoint, which both components must read as "use ``Linear``".
+        """
+        module = registry.get("gemma3_text")(_base_config(**_GEMMA3_TEXT_OVERRIDES))
+        layer = module.model.layers[0]
+        assert type(layer.self_attn.q_proj).__name__ == "Linear"
+        assert type(layer.mlp.gate_proj).__name__ == "Linear"
 
 
 class TestBuildGraphDtype:
