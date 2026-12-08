@@ -1710,7 +1710,11 @@ class TestBuildGraphVisionLanguage:
         module = model_cls(config)
         task_name = _default_task_for_model("deepseek_vl_v2")
         task = get_task(task_name)
-        pkg = task.build(module, config)
+        with (
+            override_flags(experimental_opset29=True),
+            build_context(ep_registry.require("onnx-standard")),
+        ):
+            pkg = task.build(module, config)
 
         assert set(pkg.keys()) == {"decoder", "vision_encoder", "embedding"}
 
@@ -1973,7 +1977,7 @@ class TestBuildVLGraph:
 
     @pytest.fixture(autouse=True)
     def sparse_dispatch(self, model_type):
-        if model_type == "qwen3_5_moe_vl":
+        if model_type in {"deepseek_vl_v2", "qwen3_5_moe_vl"}:
             with (
                 override_flags(experimental_opset29=True),
                 build_context(ep_registry.require("onnx-standard")),

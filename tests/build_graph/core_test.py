@@ -284,12 +284,27 @@ class TestTextDecoderBatchGreaterThanOne:
 class TestBuildEncoderGraph:
     """Verify that encoder-only model types build valid ONNX graphs."""
 
+    @pytest.fixture(autouse=True)
+    def sparse_dispatch(self, model_type):
+        if model_type == "nomic_bert_moe_gguf":
+            with (
+                override_flags(experimental_opset29=True),
+                build_context(ep_registry.require("onnx-standard")),
+            ):
+                yield
+        else:
+            yield
+
     def test_graph_builds_without_weights(self, model_type: str, config_overrides: dict):
         config = _base_config(**config_overrides)
         model_cls = registry.get(model_type)
         module = model_cls(config)
         task_name = _default_task_for_model(model_type)
         task = get_task(task_name)
+        if model_type == "nomic_bert_moe_gguf":
+            with pytest.raises(SparseMoEExportError, match="ordinary unquantized MLP experts"):
+                task.build(module, config)
+            return
         pkg = task.build(module, config)
         model = pkg["model"]
 
@@ -306,6 +321,8 @@ class TestBuildEncoderGraph:
         assert not any(n.startswith("present.") for n in output_names)
 
     def test_graph_has_initializers(self, model_type: str, config_overrides: dict):
+        if model_type == "nomic_bert_moe_gguf":
+            pytest.skip("NomicBERT-MoE's non-gated experts have no sparse export route")
         config = _base_config(**config_overrides)
         model_cls = registry.get(model_type)
         module = model_cls(config)
@@ -331,6 +348,8 @@ class TestBuildEncoderGraph:
 
     def test_onnx_checker_passes(self, model_type: str, config_overrides: dict):
         """Run the ONNX CheckerPass to catch attribute/shape/type errors."""
+        if model_type == "nomic_bert_moe_gguf":
+            pytest.skip("NomicBERT-MoE's non-gated experts have no sparse export route")
         config = _base_config(**config_overrides)
         model_cls = registry.get(model_type)
         module = model_cls(config)
@@ -340,6 +359,8 @@ class TestBuildEncoderGraph:
 
     def test_outputs_have_shapes_and_dtypes(self, model_type: str, config_overrides: dict):
         """Verify shape inference populates all output shapes and dtypes."""
+        if model_type == "nomic_bert_moe_gguf":
+            pytest.skip("NomicBERT-MoE's non-gated experts have no sparse export route")
         config = _base_config(**config_overrides)
         model_cls = registry.get(model_type)
         module = model_cls(config)

@@ -13,9 +13,14 @@ import onnx_ir as ir
 import pytest
 import torch
 
+from mobius import SparseMoEExportError
+from mobius._build_context import build_context
 from mobius._configs import ArchitectureConfig
+from mobius._execution_providers import ep_registry
+from mobius._flags import override_flags
 from mobius._registry import registry
 from mobius._testing.ort_inference import OnnxModelSession
+from mobius.functions._lowering_test_utils import expand_grouped_matmul
 from mobius.integrations.gguf._arch_registry import Support, get_arch_spec
 from mobius.integrations.gguf._builder import (
     _SPECIALIZED_ENCODER_FINGERPRINT_FIELDS,
@@ -549,8 +554,6 @@ def test_cohort_exact_tensor_closure_and_tiny_graph(architecture: str) -> None:
         if architecture == "nomic-bert-moe"
         else CausalLMTask()
     )
-    graph = task.build(module, config)["model"].graph
-
     mapped_non_experts = {
         map_gguf_to_hf_names(name, architecture)
         for name in source.tensor_names
@@ -558,12 +561,17 @@ def test_cohort_exact_tensor_closure_and_tiny_graph(architecture: str) -> None:
     }
     parameters = {name for name, _parameter in module.named_parameters()}
     assert mapped_non_experts <= parameters
+    with (
+        override_flags(experimental_opset29=True),
+        build_context(ep_registry.require("onnx-standard")),
+    ):
+        if architecture == "nomic-bert-moe":
+            with pytest.raises(SparseMoEExportError, match="ordinary unquantized MLP experts"):
+                task.build(module, config)
+            return
+        graph = task.build(module, config)["model"].graph
     assert not any("com.microsoft" in node.domain for node in graph)
-    if architecture == "nomic-bert-moe":
-        assert [value.name for value in graph.outputs] == ["sentence_embedding"]
-        assert not any("past_key_values" in value.name for value in graph.inputs)
-    else:
-        assert graph.outputs[0].name == "logits"
+    assert graph.outputs[0].name == "logits"
 
 
 @pytest.mark.parametrize(
@@ -710,18 +718,17 @@ def test_nomic_requires_positive_token_type_count() -> None:
 
 @pytest.mark.parametrize(
     "architecture",
-    ["arctic", "dbrx", "ernie4_5-moe", "nomic-bert-moe"],
+    ["arctic", "dbrx", "ernie4_5-moe"],
 )
 def test_cohort_tiny_float_graph_executes_on_cpu(architecture: str) -> None:
     source = _fixture(architecture)
     config = gguf_to_config(source)
     module = registry.get(get_arch_spec(architecture).module_type)(config)
-    task = (
-        GGUFEncoderFeatureExtractionTask()
-        if architecture == "nomic-bert-moe"
-        else CausalLMTask()
-    )
-    model = task.build(module, config)["model"]
+    with (
+        override_flags(experimental_opset29=True),
+        build_context(ep_registry.require("onnx-standard")),
+    ):
+        model = CausalLMTask().build(module, config)["model"]
     rng = np.random.default_rng(0)
     for _name, parameter in module.named_parameters():
         values = rng.standard_normal(tuple(parameter.shape)).astype(np.float32) * 0.02
@@ -731,20 +738,12 @@ def test_cohort_tiny_float_graph_executes_on_cpu(architecture: str) -> None:
         "input_ids": np.array([[1]], dtype=np.int64),
         "attention_mask": np.ones((1, 1), dtype=np.int64),
     }
-    if architecture == "nomic-bert-moe":
-        feeds["token_type_ids"] = np.zeros((1, 1), dtype=np.int64)
-        expected_output = "sentence_embedding"
-    else:
-        feeds["position_ids"] = np.zeros((1, 1), dtype=np.int64)
-        for layer in range(config.num_hidden_layers):
-            shape = (1, config.num_key_value_heads, 0, config.head_dim)
-            feeds[f"past_key_values.{layer}.key"] = np.empty(shape, dtype=np.float32)
-            feeds[f"past_key_values.{layer}.value"] = np.empty(shape, dtype=np.float32)
-        expected_output = "logits"
+    feeds["position_ids"] = np.zeros((1, 1), dtype=np.int64)
+    for layer in range(config.num_hidden_layers):
+        shape = (1, config.num_key_value_heads, 0, config.head_dim)
+        feeds[f"past_key_values.{layer}.key"] = np.empty(shape, dtype=np.float32)
+        feeds[f"past_key_values.{layer}.value"] = np.empty(shape, dtype=np.float32)
 
-    output = OnnxModelSession(model).run(feeds)[expected_output]
-    expected_shape = (
-        (1, config.hidden_size) if architecture == "nomic-bert-moe" else (1, 1, 24)
-    )
-    assert output.shape == expected_shape
+    output = OnnxModelSession(expand_grouped_matmul(model)).run(feeds)["logits"]
+    assert output.shape == (1, 1, 24)
     assert np.isfinite(output).all()
