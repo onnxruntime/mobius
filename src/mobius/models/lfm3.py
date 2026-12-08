@@ -10,7 +10,7 @@ import dataclasses
 import onnx_ir as ir
 from onnxscript import OpBuilder, nn
 
-from mobius._build_context import get_build_opset_version
+from mobius._build_context import get_build_opset_version, has_standard_op_schema
 from mobius._configs import ArchitectureConfig, Lfm3Config
 from mobius.components import (
     Attention,
@@ -91,7 +91,7 @@ class Lfm3MLP(nn.Module):
 
     def forward(self, op: OpBuilder, x: ir.Value) -> ir.Value:
         gate, up = self.w1(op, x), self.w3(op, x)
-        if get_build_opset_version() >= 28:
+        if has_standard_op_schema("SwiGLU", get_build_opset_version()):
             return self.w2(op, op.SwiGLU(gate, up))
         return self.w2(op, op.Mul(self.activation(op, gate), up))
 

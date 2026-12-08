@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 
+import onnx
 import onnx_ir as ir
 import pytest
 from onnx_ir.passes import PreconditionError
@@ -1011,6 +1012,9 @@ def test_cache_function_registration_uses_model_root_not_ambient_context(version
     # Outside a context the build opset is 24, including when model root is 29.
     assert get_build_opset_version() == 24
     _register_linear_attention_functions(model, config)
+    if layer_type == "conv" and onnx.defs.has("CausalConvWithState", version):
+        assert not model.functions
+        return
     assert model.functions
     assert all(fn.opset_imports[""] == version for fn in model.functions.values())
     assert all(

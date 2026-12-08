@@ -244,6 +244,30 @@ def test_lfm3_portable_cuda_cache_graph(ep, dtype):
 
 
 @pytest.mark.opset29
+def test_lfm3_opset29_builds_with_released_schema_fallbacks():
+    import onnx
+
+    if onnx.defs.has("CausalConvWithState", 29):
+        pytest.skip("Requires ONNX without the standard convolution schema")
+    config = tiny_lfm3_config()
+    with override_flags(experimental_opset29=True):
+        model = build_from_module(
+            Lfm3CausalLMModel(config),
+            config,
+            task="hybrid-text-generation",
+            execution_provider="onnx-standard",
+        )["model"]
+
+    graph = model.graph
+    assert graph.opset_imports[""] == 29
+    assert any(node.op_type == "Conv" for node in graph.all_nodes())
+    assert not any(node.op_type == "CausalConvWithState" for node in graph.all_nodes())
+    assert all(not node.domain for node in graph.all_nodes())
+    if not onnx.defs.has("SwiGLU", 29):
+        assert not any(node.op_type == "SwiGLU" for node in graph.all_nodes())
+
+
+@pytest.mark.opset29
 @pytest.mark.parametrize("conv_bias", [False, True])
 def test_lfm3_opset29_fused_ops_preserve_cached_outputs(tmp_path, conv_bias):
     import onnx

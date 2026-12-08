@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from onnxscript import OpBuilder, nn
 
-from mobius._build_context import get_build_opset_version
+from mobius._build_context import get_build_opset_version, has_standard_op_schema
 from mobius.components._common import INT64_MAX, Linear
 
 if TYPE_CHECKING:
@@ -32,7 +32,7 @@ class _DepthwiseShortConv1d(nn.Module):
         conv_state: ir.Value,
     ) -> tuple[ir.Value, ir.Value]:
         bias = self.bias
-        if get_build_opset_version() >= 29:
+        if has_standard_op_schema("CausalConvWithState", get_build_opset_version()):
             return op.CausalConvWithState(
                 hidden_states, self.weight, bias, conv_state, _outputs=2
             )

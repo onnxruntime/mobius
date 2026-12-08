@@ -27,6 +27,7 @@ import contextvars
 from collections.abc import Iterator
 from contextlib import contextmanager
 
+import onnx
 import onnx_ir as ir
 
 from mobius._constants import OPSET_VERSION
@@ -39,6 +40,7 @@ __all__ = [
     "get_build_dtype",
     "get_build_opset_version",
     "get_matmul_nbits_accuracy_level",
+    "has_standard_op_schema",
     "is_prefill_prefix_pruning_enabled",
     "prefill_prefix_pruning",
     "validate_matmul_nbits_accuracy_level",
@@ -117,6 +119,11 @@ def get_build_opset_version() -> int:
     prevents nested flag overrides during a build from mixing those versions.
     """
     return _current_opset.get()
+
+
+def has_standard_op_schema(op_type: str, opset_version: int) -> bool:
+    """Check whether the installed ONNX exposes an operator at the target opset."""
+    return onnx.defs.has(op_type, opset_version)
 
 
 def validate_matmul_nbits_accuracy_level(level: int | None) -> None:
