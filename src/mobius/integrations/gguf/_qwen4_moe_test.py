@@ -15,7 +15,10 @@ from onnx_ir.passes.common import InlinePass
 
 from mobius import ModelPackage, build_from_gguf
 from mobius._flags import override_flags
-from mobius.integrations.gguf._qwen4_exp import _expected_shapes
+from mobius.integrations.gguf._qwen4_exp import (
+    _expected_shapes,
+    validate_qwen4exp_tensor_contract,
+)
 from mobius.integrations.gguf._qwen4_exp_test import _metadata
 from mobius.integrations.gguf._reader import GGUFModel
 from mobius.models.qwen4_exp import _build_layer_multipliers, _find_nth_prime_after
@@ -134,9 +137,12 @@ def _write_qwen4(
     mixed: bool = False,
     mtp: bool = True,
     split: bool = False,
+    shape_overrides: dict[str, tuple[int, ...]] | None = None,
 ) -> Path:
     metadata = _modern_metadata(mtp=mtp)
     shapes = _modern_shapes(metadata, fused=fused)
+    if shape_overrides is not None:
+        shapes.update(shape_overrides)
     writer = gguf.GGUFWriter(
         str(path), "qwen4exp", split_max_tensors=len(shapes) - 1 if split else 0
     )
@@ -290,6 +296,21 @@ def test_qwen4_inconsistent_source_semantics_are_rejected(tmp_path, key, value, 
     source.metadata[key] = value
     with pytest.raises(ValueError, match=message):
         validate_qwen4_moe_tensors(source, source="changed-metadata")
+
+
+def test_qwen4_tensor_contract_rejects_truncated_packed_expert_bank(tmp_path):
+    valid = _write_qwen4(tmp_path / "complete.gguf", mixed=True, mtp=False)
+    validate_qwen4exp_tensor_contract(GGUFModel(valid), source=str(valid))
+
+    # Valid IQ1_S blocks, but the checkpoint declares two experts, not one.
+    truncated = _write_qwen4(
+        tmp_path / "truncated.gguf",
+        mixed=True,
+        mtp=False,
+        shape_overrides={"blk.0.ffn_gate_exps.weight": (1, 256, 256)},
+    )
+    with pytest.raises(ValueError, match=r"shapes\(actual, expected\).*blk\.0\.ffn_gate_exps"):
+        validate_qwen4exp_tensor_contract(GGUFModel(truncated), source=str(truncated))
 
 
 @pytest.mark.opset29
