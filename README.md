@@ -47,6 +47,8 @@ LFM3 currently supports **float32 compute only**. Float16 and bfloat16 exports
 fail explicitly because full-checkpoint numerical parity is not verified.
 LFM3 accepts unpacked sequences and growing KV/convolution caches; packed
 documents with restarting position IDs are not supported.
+The experimental opset 29 export uses standard `CausalConvWithState` and
+`SwiGLU` without changing the cache contract or the default opset 24 export.
 
 Supports **290+ Transformers model types** and **10 Diffusers component types**
 across **40+ task types** and **100+ reusable components**.

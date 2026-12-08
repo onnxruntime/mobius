@@ -730,11 +730,10 @@ class ArchitectureConfig(BaseModelConfig):
     # (reusing ``DeepSeekV3TextModel`` unchanged) on runtimes that cannot yet
     # execute ``pkg.nxrt::IndexShare``.
     use_dsa: bool = True
-    # Opt-in export of ``com.microsoft::PagedAttention`` (LATENT / absorbed-MLA
-    # mode) for property-compatible dense MLA. Default off. When off, exports are
-    # byte-identical to the current dense-MLA graph. Eligibility is decided from
-    # semantic geometry (see ``mobius.components._paged_mla``), never model names;
-    # an incompatible geometry raises rather than silently falling back.
+    # Opt-in ``com.microsoft::PagedAttention``: LATENT for compatible dense MLA,
+    # SEPARATE K/V for text-only Qwen2/Qwen2.5/Qwen3 standard GQA. Default off.
+    # These cache ABIs are distinct; unsupported geometry raises rather than
+    # silently falling back to dynamic cache.
     export_paged_attention: bool = False
     # Per-layer indexer schedule ("full" runs the indexer; "shared" reuses the
     # top-k selection from the closest preceding "full" layer). When the
@@ -1789,7 +1788,9 @@ class Qwen4ExpConfig(CausalLMConfig):
             ]
         else:
             self.layer_types = [
-                "qwen_sparse_attention" if layer_type == "full_attention" else layer_type
+                "qwen_sparse_attention"
+                if layer_type in {"full_attention", "indexed_attention"}
+                else layer_type
                 for layer_type in self.layer_types
             ]
         self._validate_architecture()
@@ -2011,7 +2012,9 @@ class Qwen4ExpConfig(CausalLMConfig):
         layer_types = getattr(text, "layer_types", None)
         if layer_types is not None:
             layer_types = [
-                "qwen_sparse_attention" if value == "full_attention" else value
+                "qwen_sparse_attention"
+                if value in {"full_attention", "indexed_attention"}
+                else value
                 for value in layer_types
             ]
         fields.update(

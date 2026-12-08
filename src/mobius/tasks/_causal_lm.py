@@ -5,16 +5,19 @@
 
 from __future__ import annotations
 
+import math
+
 import onnx_ir as ir
 from onnxscript import GraphBuilder, nn
 
-from mobius._build_context import prefill_prefix_pruning
+from mobius._build_context import ep_capabilities, prefill_prefix_pruning
 from mobius._configs import ArchitectureConfig
 from mobius._constants import (
     STATIC_CACHE_KV_SEQUENCE_LENGTH,
     STATIC_CACHE_WRITE_INDICES,
 )
 from mobius._model_package import ModelPackage
+from mobius._optimizations import SymbolicShapeInferencePass
 from mobius.components._attention import StaticCacheState
 from mobius.tasks._base import (
     ModelTask,
@@ -28,6 +31,62 @@ from mobius.tasks._cache_utils import (
     _register_kv_cache_outputs,
     _register_linear_attention_functions,
 )
+
+DENSE_PAGED_MODEL_TYPES = frozenset({"qwen2", "qwen3"})
+
+
+def dense_paged_rejection(config: ArchitectureConfig) -> str | None:
+    """Return why this Qwen config cannot use the dense packed-token task."""
+    if config.model_type not in DENSE_PAGED_MODEL_TYPES:
+        return "dense PagedAttention supports only text-only qwen2/Qwen2.5 and qwen3."
+    if config.dtype != ir.DataType.FLOAT16:
+        return (
+            "dense PagedAttention requires float16; bfloat16 is disabled pending "
+            "full-logit numerical parity validation."
+        )
+    if (
+        config.num_attention_heads <= 0
+        or config.num_key_value_heads <= 0
+        or config.num_attention_heads % config.num_key_value_heads
+        or config.head_dim <= 0
+        or config.head_dim % 16
+    ):
+        return "dense PagedAttention requires positive GQA heads and head_dim divisible by 16."
+    if (
+        not math.isclose(config.partial_rotary_factor or 0, 1.0)
+        or config.rope_type != "default"
+        or (config.qk_rope_head_dim and config.qk_rope_head_dim != config.head_dim)
+    ):
+        return "dense PagedAttention requires full standard RoPE."
+    if config.rope_scaling and (
+        config.rope_scaling.get("rope_type", "default") != "default"
+        or set(config.rope_scaling) - {"rope_type", "rope_theta"}
+    ):
+        return "dense PagedAttention does not support scaled RoPE."
+    if getattr(config, "mrope_section", None):
+        return "dense PagedAttention requires 1D text RoPE, not multimodal RoPE."
+    layer_types = getattr(config, "layer_types", None)
+    if getattr(config, "sliding_window", None) or (
+        layer_types is not None
+        and (
+            len(layer_types) != config.num_hidden_layers
+            or any(layer != "full_attention" for layer in layer_types)
+        )
+    ):
+        return "dense PagedAttention does not support hybrid or sliding-window attention."
+    if getattr(config, "attn_logit_softcapping", None):
+        return "dense PagedAttention does not support attention softcapping."
+    if getattr(config, "output_layer_indices", None) or getattr(
+        config, "output_final_hidden_state", False
+    ):
+        return "dense PagedAttention does not support auxiliary hidden-state outputs."
+    if getattr(config, "num_nextn_predict_layers", 0):
+        return "dense PagedAttention does not support Multi-Token Prediction."
+    if config.model_type == "qwen2" and config.attn_qk_norm:
+        return "Qwen2 dense PagedAttention does not support Q/K normalization."
+    if config.model_type == "qwen3" and (not config.attn_qk_norm or config.attn_qk_norm_full):
+        return "Qwen3 dense PagedAttention requires per-head Q/K RMSNorm."
+    return None
 
 
 class CausalLMTask(ModelTask):
@@ -88,7 +147,9 @@ class CausalLMTask(ModelTask):
             runtime only needs the final token's logits (single-token
             autoregressive generation).  Breaks workflows that require
             per-token logits (logprob scoring, speculative decoding,
-            multi-token generation).
+            multi-token generation).  The kept position is the static index
+            ``-1``, so right-padded batches with more than one row are also
+            unsupported.
     """
 
     def __init__(
@@ -112,6 +173,15 @@ class CausalLMTask(ModelTask):
         config: ArchitectureConfig,
     ) -> ModelPackage:
         static = self._static_cache
+        if (
+            config.export_paged_attention
+            and config.model_type in DENSE_PAGED_MODEL_TYPES
+            and not self._paged_cache
+        ):
+            raise ValueError(
+                "Dense export_paged_attention requires CausalLMTask(paged_cache=True); "
+                "static or dynamic caches cannot implement the packed page contract."
+            )
 
         # --- Static-cache pre-validation ---
         if static:
@@ -135,10 +205,21 @@ class CausalLMTask(ModelTask):
         op = builder.op
 
         # --- Inputs common to both modes ---
-        input_ids = builder.input("input_ids", dtype=ir.DataType.INT64, shape=[batch, seq_len])
+        if self._paged_cache and config.model_type in DENSE_PAGED_MODEL_TYPES:
+            input_ids = builder.input(
+                "input_ids", dtype=ir.DataType.INT64, shape=["num_tokens"]
+            )
+        else:
+            input_ids = builder.input(
+                "input_ids", dtype=ir.DataType.INT64, shape=[batch, seq_len]
+            )
 
         # --- Paged-cache mode: caller-owned LATENT PagedAttention cache. ---
         if self._paged_cache:
+            if config.model_type in DENSE_PAGED_MODEL_TYPES:
+                return self._build_dense_paged(
+                    module, config, graph, builder, op, input_ids, batch
+                )
             return self._build_paged(module, config, graph, builder, op, input_ids, batch)
 
         # --- Cache setup (static vs dynamic) ---
@@ -226,8 +307,6 @@ class CausalLMTask(ModelTask):
         else:
             logits, present_key_values = result
 
-        _validate_pruned_logits(logits, self._prune_prefill_prefix, module)
-
         builder.add_output(logits, "logits")
 
         # --- Output registration (static vs dynamic) ---
@@ -260,7 +339,9 @@ class CausalLMTask(ModelTask):
         if final_hidden_state is not None:
             builder.add_output(final_hidden_state, "mtp_seed")
 
-        return ModelPackage({"model": _make_model(graph)}, config=config)
+        model = _make_model(graph)
+        _validate_pruned_logits(model, logits, seq_len, self._prune_prefill_prefix, module)
+        return ModelPackage({"model": model}, config=config)
 
     def _build_paged(
         self,
@@ -311,6 +392,99 @@ class CausalLMTask(ModelTask):
 
         builder.add_output(logits, "logits")
         _register_paged_cache_outputs(builder, present_key_values)
+        return ModelPackage({"model": _make_model(graph)}, config=config)
+
+    def _build_dense_paged(self, module, config, graph, builder, op, input_ids, batch):
+        """Build a packed-token text decoder; the GenAI scheduler owns the pages."""
+        from mobius.components._paged_attention import (
+            PAGED_BLOCK_SIZE,
+            DensePagedState,
+        )
+
+        reason = dense_paged_rejection(config)
+        if reason:
+            raise ValueError(reason)
+        ep = ep_capabilities().name
+        if (ep, config.dtype) not in {
+            ("cuda", ir.DataType.FLOAT16),
+            ("webgpu", ir.DataType.FLOAT16),
+        }:
+            raise ValueError(
+                f"Dense PagedAttention requires CUDA FP16 or WebGPU FP16, got {ep}/{config.dtype}."
+            )
+        if not config.export_paged_attention:
+            raise ValueError("Dense paged_cache requires export_paged_attention=True.")
+        if self._prune_prefill_prefix:
+            raise ValueError("Packed logits cannot use prefill-prefix pruning.")
+        from mobius.models.base import CausalLMModel
+        from mobius.models.qwen import Qwen3CausalLMModel
+
+        expected = Qwen3CausalLMModel if config.model_type == "qwen3" else CausalLMModel
+        if type(module) is not expected:
+            raise ValueError("Dense paged cache requires the standard Qwen text-only decoder.")
+        block_table = builder.input(
+            "block_table", dtype=ir.DataType.INT32, shape=[batch, "max_blocks_per_seq"]
+        )
+        cumulative = builder.input(
+            "cumulative_sequence_lengths", dtype=ir.DataType.INT32, shape=["batch + 1"]
+        )
+        past_lengths = builder.input(
+            "past_sequence_lengths", dtype=ir.DataType.INT32, shape=[batch]
+        )
+        metadata = builder.input(
+            "attention_metadata",
+            dtype=ir.DataType.INT32,
+            shape=["attention_metadata_length"],
+        )
+        states = []
+        for i in range(config.num_hidden_layers):
+            key = builder.input(
+                f"past_key_values.{i}.key",
+                dtype=config.dtype,
+                shape=[
+                    "num_blocks",
+                    PAGED_BLOCK_SIZE,
+                    config.num_key_value_heads,
+                    config.head_dim,
+                ],
+            )
+            value = builder.input(
+                f"past_key_values.{i}.value",
+                dtype=config.dtype,
+                shape=[
+                    "num_blocks",
+                    PAGED_BLOCK_SIZE,
+                    config.num_key_value_heads,
+                    config.head_dim,
+                ],
+            )
+            states.append(
+                DensePagedState(key, value, cumulative, past_lengths, block_table, metadata)
+            )
+        # The text model's embedding and LM head operate on [B,S,H].
+        packed_as_batch = op.Unsqueeze(input_ids, [0])
+        logits, present = module(
+            op,
+            input_ids=packed_as_batch,
+            attention_mask=None,
+            position_ids=None,
+            past_key_values=states,
+        )
+        logits = op.Cast(op.Squeeze(logits, [0]), to=ir.DataType.FLOAT)
+        builder.add_output(logits, "logits")
+        for i, (key, value) in enumerate(present):
+            for cache in (key, value):
+                cache.shape = ir.Shape(
+                    [
+                        "num_blocks",
+                        PAGED_BLOCK_SIZE,
+                        config.num_key_value_heads,
+                        config.head_dim,
+                    ]
+                )
+                cache.type = ir.TensorType(config.dtype)
+            builder.add_output(key, f"present.{i}.key")
+            builder.add_output(value, f"present.{i}.value")
         return ModelPackage({"model": _make_model(graph)}, config=config)
 
 
@@ -401,8 +575,6 @@ class HybridCausalLMTask(ModelTask):
         else:
             logits, present_key_values = result
 
-        _validate_pruned_logits(logits, self._prune_prefill_prefix, module)
-
         builder.add_output(logits, "logits")
         _register_hybrid_cache_outputs(
             builder,
@@ -430,6 +602,7 @@ class HybridCausalLMTask(ModelTask):
                     # CUDA GQA cannot reuse past context for multi-token chunks
                     # with batch > 1. Preserve the exported cache contract.
                     node.metadata_props["mobius.attention.preserve_standard"] = "true"
+        _validate_pruned_logits(model, logits, seq_len, self._prune_prefill_prefix, module)
         if config.model_type in {"jamba", "nemotron_h"}:
             model.metadata_props["mobius.runtime_support"] = (
                 "Deferred: ORT GenAI 0.15.2 discovers sparse KV and conv/recurrent slots, "
@@ -441,19 +614,36 @@ class HybridCausalLMTask(ModelTask):
 
 
 def _validate_pruned_logits(
+    model: ir.Model,
     logits: ir.Value,
+    sequence_len: ir.SymbolicDim,
     prune_prefill_prefix: bool,
     module: nn.Module,
 ) -> None:
     """Fail when a custom model forward ignores the task's pruning request."""
     if not prune_prefill_prefix:
         return
-    shape = logits.shape
-    if shape is None or len(shape) != 3 or shape[1] != 1:
+    if not _is_last_token_shape(logits.shape, sequence_len):
+        # The builder infers shapes only for ops with an ONNX schema, so custom-domain ops
+        # (e.g. MatMulNBits, QMoE) leave the logits shapeless until the optimizer runs.
+        SymbolicShapeInferencePass()(model)
+    if not _is_last_token_shape(logits.shape, sequence_len):
         raise ValueError(
             f"{type(module).__name__} does not support prune_prefill_prefix. "
-            "The model must select the final hidden state before its LM-head projection."
+            "The model must select the final hidden state before its LM-head projection "
+            f"(logits shape: {logits.shape})."
         )
+
+
+def _is_last_token_shape(shape: ir.Shape | None, sequence_len: ir.SymbolicDim) -> bool:
+    """Whether *shape* is ``[batch, 1, vocab]``.
+
+    A ``sequence_len`` axis anywhere, e.g. ``[sequence_len, 1, vocab]`` after a Gather on the
+    batch axis, means logits are still produced for every token.
+    """
+    return (
+        shape is not None and len(shape) == 3 and shape[1] == 1 and sequence_len not in shape
+    )
 
 
 def _register_intermediate_hidden_states(

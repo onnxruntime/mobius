@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from onnxscript import OpBuilder, nn
 
+from mobius._build_context import get_build_opset_version
 from mobius.components._common import INT64_MAX, Linear
 
 if TYPE_CHECKING:
@@ -16,7 +17,7 @@ if TYPE_CHECKING:
 
 
 class _DepthwiseShortConv1d(nn.Module):
-    """Depthwise Conv1D backed by ``com.microsoft.CausalConvWithState``."""
+    """Depthwise Conv1D with a chronological cache."""
 
     def __init__(self, channels: int, kernel_size: int, *, bias: bool):
         super().__init__()
@@ -31,6 +32,10 @@ class _DepthwiseShortConv1d(nn.Module):
         conv_state: ir.Value,
     ) -> tuple[ir.Value, ir.Value]:
         bias = self.bias
+        if get_build_opset_version() >= 29:
+            return op.CausalConvWithState(
+                hidden_states, self.weight, bias, conv_state, _outputs=2
+            )
         if bias is None:
             bias = op.Expand(
                 op.CastLike(op.Constant(value_float=0.0), self.weight),

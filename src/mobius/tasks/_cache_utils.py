@@ -452,7 +452,7 @@ def _register_linear_attention_functions(
     has_lightning = "lightning_attention" in layer_types
     has_mamba = "mamba" in layer_types
     has_mamba2 = "mamba2" in layer_types or isinstance(config, FalconH1Config)
-    has_short_conv = "conv" in layer_types
+    has_short_conv = "conv" in layer_types and model.graph.opset_imports[""] < 29
 
     if (
         not has_deltanet
@@ -471,14 +471,18 @@ def _register_linear_attention_functions(
     if has_deltanet:
         dims = linear_attention_dims(config)
         conv_func = causal_conv_nd_with_state(
+            opset_version=model.graph.opset_imports[""],
             kernel_size=dims.conv_kernel,
             channels=dims.conv_dim,
             ndim=1,
             activation="silu",
         )
+        linear_opset = model.graph.opset_imports[""]
         attn_func = linear_attention(
+            opset_version=linear_opset,
             q_num_heads=dims.num_k_heads,
-            kv_num_heads=dims.num_v_heads,
+            kv_num_heads=(dims.num_k_heads if linear_opset >= 29 else dims.num_v_heads),
+            v_num_heads=dims.num_v_heads if linear_opset >= 29 else 0,
             update_rule="gated_delta",
             scale=1.0 / (dims.head_k_dim**0.5),
             stash_type=getattr(config, "mamba_ssm_dtype", None) or config.dtype,
@@ -489,6 +493,7 @@ def _register_linear_attention_functions(
     if has_lightning:
         head_dim = config.head_dim
         attn_func_gated = linear_attention(
+            opset_version=model.graph.opset_imports[""],
             q_num_heads=config.num_attention_heads,
             kv_num_heads=config.num_attention_heads,
             update_rule="gated",
@@ -500,12 +505,14 @@ def _register_linear_attention_functions(
     if has_mamba:
         d_inner = config.hidden_size * getattr(config, "mamba_expand", 2)
         conv_func = causal_conv_nd_with_state(
+            opset_version=model.graph.opset_imports[""],
             kernel_size=getattr(config, "mamba_d_conv", 4),
             channels=d_inner,
             ndim=1,
             activation="silu",
         )
         attn_func = linear_attention(
+            opset_version=model.graph.opset_imports[""],
             q_num_heads=d_inner,
             kv_num_heads=d_inner,
             update_rule="gated",
@@ -529,12 +536,14 @@ def _register_linear_attention_functions(
         )
         mamba2_conv_dim = mamba2_d_inner + 2 * mamba2_n_groups * mamba2_d_state
         conv_func = causal_conv_nd_with_state(
+            opset_version=model.graph.opset_imports[""],
             kernel_size=mamba2_d_conv,
             channels=mamba2_conv_dim,
             ndim=1,
             activation="silu",
         )
         attn_func = linear_attention(
+            opset_version=model.graph.opset_imports[""],
             q_num_heads=mamba2_n_heads,
             kv_num_heads=mamba2_n_heads,
             update_rule="gated",
@@ -546,6 +555,7 @@ def _register_linear_attention_functions(
 
     if has_short_conv:
         conv_func = causal_conv_nd_with_state(
+            opset_version=model.graph.opset_imports[""],
             kernel_size=getattr(config, "short_conv_kernel", 3),
             channels=config.hidden_size,
             ndim=1,
@@ -582,12 +592,14 @@ def _register_linear_attention_functions_for_ssm2(
     conv_dim = d_inner + 2 * n_groups * d_state
 
     conv_func = causal_conv_nd_with_state(
+        opset_version=model.graph.opset_imports[""],
         kernel_size=d_conv,
         channels=conv_dim,
         ndim=1,
         activation="silu",
     )
     attn_func = linear_attention(
+        opset_version=model.graph.opset_imports[""],
         q_num_heads=n_heads,
         kv_num_heads=n_heads,
         update_rule="gated",

@@ -10,6 +10,7 @@ import dataclasses
 import onnx_ir as ir
 from onnxscript import OpBuilder, nn
 
+from mobius._build_context import get_build_opset_version
 from mobius._configs import ArchitectureConfig, Lfm3Config
 from mobius.components import (
     Attention,
@@ -53,24 +54,6 @@ class Lfm3Attention(Attention):
         )
         self.gate_proj = Linear(config.hidden_size, config.num_attention_heads, bias=False)
 
-    def _apply_rotary(
-        self, op: OpBuilder, x: ir.Value, position_embeddings: tuple, num_heads: int
-    ) -> ir.Value:
-        del num_heads
-        cos, sin = position_embeddings
-        # Tables have D/2 frequencies. Duplicate across the FULL head halves,
-        # including zero-frequency tails (identity in both corresponding halves).
-        cos = op.Unsqueeze(op.Concat(cos, cos, axis=-1), [2])  # (B, T, 1, D)
-        sin = op.Unsqueeze(op.Concat(sin, sin, axis=-1), [2])
-        cos = op.Cast(op.CastLike(cos, x), to=ir.DataType.FLOAT)
-        sin = op.Cast(op.CastLike(sin, x), to=ir.DataType.FLOAT)
-        heads = op.Reshape(x, [0, 0, -1, self.head_dim])  # (B, T, heads, D)
-        heads_f32 = op.Cast(heads, to=ir.DataType.FLOAT)
-        first, second = op.Split(heads_f32, num_outputs=2, axis=-1, _outputs=2)
-        rotated = op.Concat(op.Neg(second), first, axis=-1)
-        result = op.Add(op.Mul(heads_f32, cos), op.Mul(rotated, sin))
-        return op.Reshape(op.CastLike(result, x), [0, 0, -1])
-
     def forward(
         self,
         op: OpBuilder,
@@ -107,7 +90,10 @@ class Lfm3MLP(nn.Module):
         self.activation = SiLU()
 
     def forward(self, op: OpBuilder, x: ir.Value) -> ir.Value:
-        return self.w2(op, op.Mul(self.activation(op, self.w1(op, x)), self.w3(op, x)))
+        gate, up = self.w1(op, x), self.w3(op, x)
+        if get_build_opset_version() >= 28:
+            return self.w2(op, op.SwiGLU(gate, up))
+        return self.w2(op, op.Mul(self.activation(op, gate), up))
 
 
 class Lfm3DecoderLayer(nn.Module):
@@ -239,8 +225,10 @@ class Lfm3TextModel(_Lfm3Backbone):
             if input_ids is None:
                 raise ValueError("LFM3 requires input_ids or precomputed inputs_embeds.")
             hidden_states = self.embed_tokens(op, input_ids)
+            sequence = input_ids
         else:
             hidden_states = inputs_embeds
+            sequence = inputs_embeds
         if hidden_states.dtype != ir.DataType.FLOAT:
             raise ValueError(_FLOAT32_ONLY)
         embeddings = {
@@ -250,17 +238,15 @@ class Lfm3TextModel(_Lfm3Backbone):
         masks = {}
         if "full_attention" in embeddings:
             masks["full_attention"] = create_padding_mask(
-                op, input_ids=hidden_states, attention_mask=attention_mask
+                op, input_ids=sequence, attention_mask=attention_mask
             )
         if "sliding_attention" in embeddings:
             window = self.config.sliding_window
             assert window is not None
-            masks["sliding_attention"] = _sliding_mask(
-                op, hidden_states, attention_mask, window
-            )
+            masks["sliding_attention"] = _sliding_mask(op, sequence, attention_mask, window)
         total = op.Shape(attention_mask, start=1, end=2)
         current_mask = op.Slice(
-            attention_mask, op.Sub(total, op.Shape(hidden_states, start=1, end=2)), total, [1]
+            attention_mask, op.Sub(total, op.Shape(sequence, start=1, end=2)), total, [1]
         )
         present = []
         intermediates = []

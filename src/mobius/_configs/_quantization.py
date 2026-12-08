@@ -108,6 +108,8 @@ class QuantizationConfig:
     # positional construction, so inserting a field earlier would silently
     # change the meaning of existing callers' arguments.
     weight_format: QuantizedWeightFormat = QuantizedWeightFormat.INTEGER_AFFINE
+    # Olive explicitly opts fused expert tensors into native QMoE packing.
+    quantize_moe: bool = False
 
     def __post_init__(self) -> None:
         """Normalize serialized enum values without inferring storage semantics."""
@@ -224,6 +226,16 @@ class QuantizationConfig:
                 sym=True,
                 weight_format=QuantizedWeightFormat.MXFP4,
             )
+        # AMD Quark nests its layout under ``global_quant_config.weight`` and
+        # names its exclusion list ``exclude``. The generic affine tail below
+        # reads top-level ``bits``/``group_size``/``sym``/``modules_to_not_convert``,
+        # so letting a Quark config fall through would silently substitute the
+        # defaults (group_size=128 instead of 32, sym=True instead of False, no
+        # exclusions) and mis-dequantize every weight without raising.
+        from mobius.integrations.quark import is_quark_quant_config, parse_quark_config
+
+        if is_quark_quant_config(qc):
+            return parse_quark_config(qc)
         raw_exclusions = qc.get("modules_to_not_convert") or ()
         if not isinstance(raw_exclusions, (list, tuple)):
             raise TypeError(
@@ -249,6 +261,7 @@ class QuantizationConfig:
             quantize_embeddings=bool(qc.get("embeds")),
             quantize_lm_head=bool(qc.get("lm_head")),
             quantize_vision=bool(qc.get("quantize_vision")),
+            quantize_moe=bool(qc.get("quantize_moe", qc.get("moe", False))),
             tie_word_embeddings=bool(qc.get("tie_word_embeddings")),
             modules_to_not_convert=exclusions,
             overrides=overrides,

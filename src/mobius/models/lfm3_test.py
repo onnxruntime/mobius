@@ -15,6 +15,7 @@ import pytest
 
 from mobius import build_from_module
 from mobius._configs import Lfm3Config
+from mobius._flags import override_flags
 from mobius._registry import registry
 from mobius._testing import create_test_builder, create_test_input
 from mobius.integrations.ort_genai import write_ort_genai_config
@@ -194,20 +195,18 @@ def test_lfm3_zero_tail_rope_keeps_full_dimension_frequencies():
     assert np.count_nonzero(sliding.sin_cache.const_value.numpy()[3]) == 8
 
 
-def test_lfm3_rotary_layout_splits_full_head_and_uses_fp32():
+def test_lfm3_rotary_layout_uses_native_full_head_operator():
     attention = Lfm3Attention(tiny_lfm3_config(dtype=ir.DataType.FLOAT16))
     builder, op, graph = create_test_builder()
     x = create_test_input(builder, "x", [1, 3, 64], dtype=ir.DataType.FLOAT16)
-    cos = create_test_input(builder, "cos", [1, 3, 8], dtype=ir.DataType.FLOAT16)
-    sin = create_test_input(builder, "sin", [1, 3, 8], dtype=ir.DataType.FLOAT16)
+    cos = create_test_input(builder, "cos", [1, 3, 16], dtype=ir.DataType.FLOAT16)
+    sin = create_test_input(builder, "sin", [1, 3, 16], dtype=ir.DataType.FLOAT16)
     result = attention._apply_rotary(op, x, (cos, sin), 4)
     builder._adapt_outputs([result], "")
-    assert not any(node.op_type == "RotaryEmbedding" for node in graph)
-    split = next(node for node in graph if node.op_type == "Split")
-    assert split.inputs[0].producer().op_type == "Cast"
-    assert split.inputs[0].producer().attributes.get_int("to") == ir.DataType.FLOAT
-    reshape = split.inputs[0].producer().inputs[0].producer()
-    np.testing.assert_array_equal(reshape.inputs[1].const_value.numpy(), [0, 0, -1, 16])
+    rotary = next(node for node in graph if node.op_type == "RotaryEmbedding")
+    assert rotary.attributes.get_int("num_heads") == 4
+    assert rotary.attributes.get_int("rotary_embedding_dim") == 0
+    assert not any(node.op_type in {"Split", "Reshape"} for node in graph)
 
 
 @pytest.mark.parametrize(
@@ -236,12 +235,94 @@ def test_lfm3_portable_cuda_cache_graph(ep, dtype):
     ]
     assert len(attention_nodes) == 2
     assert all(node.op_type == "Attention" for node in attention_nodes)
-    assert not any(node.op_type == "RotaryEmbedding" for node in graph)
+    assert sum(node.op_type == "RotaryEmbedding" for node in graph) == 4
     if ep == "cuda":
         assert not any(node.op_type == "CausalConvWithState" for node in graph)
     if ep == "onnx-standard":
         assert all(not node.domain for node in graph.all_nodes())
     assert "Unpacked" in pkg["model"].metadata_props["mobius.input_contract"]
+
+
+@pytest.mark.opset29
+@pytest.mark.parametrize("conv_bias", [False, True])
+def test_lfm3_opset29_fused_ops_preserve_cached_outputs(tmp_path, conv_bias):
+    import onnx
+    from onnx.reference import ReferenceEvaluator
+
+    from mobius._testing.ort_inference import OnnxModelSession
+
+    if not onnx.defs.has("CausalConvWithState", 29):
+        pytest.skip("ONNX opset 29 schemas are required")
+
+    config = tiny_lfm3_config(short_conv_bias=conv_bias)
+    models = {}
+    for version in (24, 29):
+        with override_flags(experimental_opset29=version == 29):
+            models[version] = build_from_module(
+                Lfm3CausalLMModel(config),
+                config,
+                task="hybrid-text-generation",
+                execution_provider="onnx-standard",
+            )["model"]
+
+    graph = models[29].graph
+    assert graph.opset_imports[""] == 29
+    assert not models[29].functions
+    assert all(not node.domain for node in graph.all_nodes())
+    conv = next(node for node in graph if node.op_type == "CausalConvWithState")
+    assert (conv.inputs[2] is not None) == conv_bias
+    assert sum(node.op_type == "SwiGLU" for node in graph) == 3
+    assert not any(node.op_type in {"Conv", "Swish"} for node in graph)
+
+    rng = np.random.default_rng(42)
+    for name, value in models[24].graph.initializers.items():
+        if value.const_value is None:
+            weights = ir.tensor(rng.normal(0, 0.15, tuple(value.shape)).astype(np.float32))
+            value.const_value = weights
+            graph.initializers[name].const_value = weights
+
+    path = tmp_path / "lfm3-opset29.onnx"
+    ir.save(models[29], path)
+    onnx.checker.check_model(str(path), full_check=True)
+    reference = ReferenceEvaluator(str(path))
+    cache = {
+        value.name: np.zeros(
+            [
+                dim if isinstance(dim, int) else 0 if "past" in str(dim) else 2
+                for dim in value.shape
+            ],
+            dtype=np.float32,
+        )
+        for value in graph.inputs
+        if value.name.startswith("past_key_values.")
+    }
+    tokens = rng.integers(1, config.vocab_size, size=(2, 12), dtype=np.int64)
+    mask = np.ones_like(tokens)
+    mask[0, :2] = 0
+    tokens[0, :2] = 0
+    positions = np.maximum(mask.cumsum(axis=1) - 1, 0)
+    output_names = [value.name for value in graph.outputs]
+    session = OnnxModelSession(models[24], device="cpu")
+    try:
+        for start, end in [(0, 3), (3, 11), (11, 12)]:
+            feeds = {
+                "input_ids": tokens[:, start:end],
+                "attention_mask": mask[:, :end],
+                "position_ids": positions[:, start:end],
+                **cache,
+            }
+            expected = session.run(feeds)
+            actual = dict(zip(output_names, reference.run(output_names, feeds)))
+            for name, value in actual.items():
+                kept = mask[:, start:end].astype(bool) if name == "logits" else Ellipsis
+                np.testing.assert_allclose(
+                    value[kept], expected[name][kept], atol=1e-5, rtol=1e-4
+                )
+            cache = {
+                name: actual[name.replace("past_key_values.", "present.", 1)] for name in cache
+            }
+    finally:
+        session.close()
 
 
 def test_lfm3_graph_derived_genai_metadata(tmp_path):
