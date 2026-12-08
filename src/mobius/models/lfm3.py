@@ -186,19 +186,12 @@ def _sliding_mask(
     return op.Unsqueeze(allowed, [1])  # (B, 1, T, past + T)
 
 
-class Lfm3TextModel(nn.Module):
-    """Lfm3Model: token IDs and growing hybrid cache -> normalized hidden states/cache.
-
-    Position IDs must describe ordinary, unpacked sequences. Document restarts
-    and upstream's segmented-convolution/packed attention are not supported.
-    Sliding layers retain a growing cache, with a bounded attention window;
-    this deliberately preserves global cache-slot indices across chunks.
-    """
+class _Lfm3Backbone(nn.Module):
+    """Layers shared by the cached text model and offline codec."""
 
     def __init__(self, config: Lfm3Config):
         super().__init__()
         self.config = config
-        self.embed_tokens = Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(
             [Lfm3DecoderLayer(config, i) for i in range(config.num_hidden_layers)]
         )
@@ -218,6 +211,20 @@ class Lfm3TextModel(nn.Module):
         self._rope_types = sorted(ropes)
         self.rotary_emb = nn.ModuleList([ropes[kind] for kind in self._rope_types])
         self.embedding_norm = Lfm3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+
+class Lfm3TextModel(_Lfm3Backbone):
+    """Lfm3Model: token IDs and growing hybrid cache -> normalized hidden states/cache.
+
+    Position IDs must describe ordinary, unpacked sequences. Document restarts
+    and upstream's segmented-convolution/packed attention are not supported.
+    Sliding layers retain a growing cache, with a bounded attention window;
+    this deliberately preserves global cache-slot indices across chunks.
+    """
+
+    def __init__(self, config: Lfm3Config):
+        super().__init__(config)
+        self.embed_tokens = Embedding(config.vocab_size, config.hidden_size)
 
     def forward(
         self,

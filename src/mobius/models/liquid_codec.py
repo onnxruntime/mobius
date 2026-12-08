@@ -22,7 +22,7 @@ from onnxscript import GraphBuilder, OpBuilder, nn
 from mobius._configs import Lfm3Config
 from mobius._constants import OPSET_VERSION
 from mobius.components import Linear
-from mobius.models.lfm3 import Lfm3TextModel, _sliding_mask
+from mobius.models.lfm3 import _Lfm3Backbone, _sliding_mask
 
 
 @dataclasses.dataclass
@@ -115,7 +115,7 @@ class LiquidCodecQuantizer(nn.Module):
         return self.project_out(op, latents)  # (B, T, 256)
 
 
-class _LiquidCodecLfm(Lfm3TextModel):
+class _LiquidCodecLfm(_Lfm3Backbone):
     """LFM3 backbone variant that consumes continuous codec embeddings."""
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value) -> ir.Value:

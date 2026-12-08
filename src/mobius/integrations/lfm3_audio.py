@@ -96,7 +96,8 @@ def build_lfm3_audio_package(
 
 
 class AudioComponentSession(Protocol):
-    def run(self, feeds: dict[str, np.ndarray]) -> dict[str, np.ndarray]: ...
+    def run(self, feeds: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        raise NotImplementedError
 
 
 class Lfm3AudioPipeline:
