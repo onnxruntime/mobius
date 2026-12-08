@@ -19,7 +19,7 @@ from mobius.components import (
     create_attention_bias,
     initialize_rope,
 )
-from mobius.models.base import CausalLMModel
+from mobius.models.base import CausalLMModel, linear_class_for_config
 
 if TYPE_CHECKING:
     import onnx_ir as ir
@@ -48,8 +48,12 @@ class Gemma3DecoderLayer(nn.Module):
 
     def __init__(self, config: ArchitectureConfig):
         super().__init__()
-        self.self_attn = Attention(config, rms_norm_class=OffsetRMSNorm)
-        self.mlp = MLP(config)
+        # None for a float checkpoint, so both components fall back to Linear.
+        linear_class = linear_class_for_config(config)
+        self.self_attn = Attention(
+            config, rms_norm_class=OffsetRMSNorm, linear_class=linear_class
+        )
+        self.mlp = MLP(config, linear_class=linear_class)
         self.input_layernorm = OffsetRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = OffsetRMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
