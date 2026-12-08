@@ -38,7 +38,6 @@ from mobius._testing.ort_inference import (
     _ort_value_to_numpy,
 )
 from mobius.functions import register_function_bodies
-from mobius.functions._lowering_test_utils import expand_grouped_matmul
 from mobius.integrations._block_quant import BlockQuantScheme
 from mobius.integrations._weight_loading import (
     apply_weights,
@@ -1071,8 +1070,10 @@ def _grouped_experts(config, shape):
     return model
 
 
+@pytest.mark.opset29
 def test_opset29_standard_moe_uses_exact_grouped_banks():
-    model = _grouped_experts(_config(num_local_experts=8), [2, 3, 16])
+    with override_flags(allow_dense_moe_experts=False):
+        model = _grouped_experts(_config(num_local_experts=8), [2, 3, 16])
     assert any(fn.name == "GroupedSwiGLUExperts" for fn in model.functions.values())
     common.InlinePass()(model)
     nodes = list(model.graph.all_nodes())
@@ -1081,10 +1082,35 @@ def test_opset29_standard_moe_uses_exact_grouped_banks():
     assert all(node.attributes["transB"].value == 1 for node in grouped)
     assert grouped[0].inputs[1].name == "gate_up_proj"
     assert grouped[1].inputs[1].name == "down_proj"
-    assert not any(node.op_type in {"Scan", "NonZero"} for node in nodes)
+    assert grouped[0].inputs[2].producer().op_type == "TopK"
+    assert all(not node.domain for node in nodes)
+    assert sum(node.op_type == "Swish" for node in nodes) == 1
+    assert not any(node.op_type in {"Scan", "NonZero", "Exp", "SwiGLU"} for node in nodes)
 
 
-def test_opset29_grouped_moe_matches_existing_standard_dispatch():
+@pytest.mark.opset29
+@pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16, ir.DataType.BFLOAT16])
+def test_opset29_grouped_swiglu_preserves_float32_activation_opmath(dtype):
+    model = _grouped_experts(_config(dtype=dtype), [2, 3, 16])
+    common.InlinePass()(model)
+    swish = next(node for node in model.graph if node.op_type == "Swish")
+    cast_in = swish.inputs[0].producer()
+    assert cast_in.op_type == "Cast"
+    assert cast_in.attributes["to"].value == ir.DataType.FLOAT
+    (cast_out,) = swish.outputs[0].consumers()
+    assert cast_out.op_type == "CastLike"
+    assert cast_out.inputs[1].dtype == dtype
+    (product,) = cast_out.outputs[0].consumers()
+    assert product.op_type == "Mul"
+
+
+@pytest.mark.opset29
+@pytest.mark.skipif(
+    not onnx.defs.has("GroupedMatMul", 29), reason="Requires GroupedMatMul-29."
+)
+def test_opset29_grouped_moe_matches_existing_standard_dispatch(tmp_path):
+    from onnx.reference import ReferenceEvaluator
+
     config = _config(
         num_local_experts=4,
         num_experts_per_tok=2,
@@ -1111,12 +1137,10 @@ def test_opset29_grouped_moe_matches_existing_standard_dispatch():
         expected = session.run(feeds)["output"]
     finally:
         session.close()
-    common.InlinePass()(grouped)
-    session = OnnxModelSession(expand_grouped_matmul(grouped))
-    try:
-        actual = session.run(feeds)["output"]
-    finally:
-        session.close()
+    path = tmp_path / "grouped.onnx"
+    ir.save(grouped, path)
+    onnx.checker.check_model(str(path), full_check=True)
+    (actual,) = ReferenceEvaluator(str(path)).run(None, feeds)
     np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=1e-7)
 
 

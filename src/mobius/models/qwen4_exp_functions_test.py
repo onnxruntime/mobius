@@ -13,15 +13,13 @@ import numpy as np
 import onnx
 import onnx_ir as ir
 import pytest
+from onnx.reference import ReferenceEvaluator
 from onnx_ir.passes import common
 
 from mobius._builder import build_from_module
 from mobius._flags import override_flags
 from mobius._model_package import ModelPackage
 from mobius._optimizations import optimize_model, validate_standard_onnx
-from mobius._testing.ort_inference import OnnxModelSession
-from mobius.functions._lowering_test_utils import expand_grouped_matmul
-from mobius.functions.linear_attention import linear_attention
 from mobius.models.qwen4_exp import Qwen4ExpCausalLMModel, Qwen4ExpForConditionalGeneration
 from mobius.models.qwen4_exp_test import _config, _initial_states, _vl_config
 
@@ -183,7 +181,7 @@ def test_compact_normal_export_roundtrip_and_inline_topology(tmp_path, multimoda
 
 def test_compact_grouped_decoder_prefill_and_reused_states():
     config = _config(num_experts_per_tok=2, output_gate_type="sigmoid")
-    models = []
+    evaluators = []
     for compact in (False, True):
         with (
             override_flags(experimental_opset29=True),
@@ -197,24 +195,8 @@ def test_compact_grouped_decoder_prefill_and_reused_states():
                 task="qwen4-exp-text-generation",
                 execution_provider="onnx-standard",
             )["model"]
-        common.InlinePass()(model)
-        # Test-only expansion: released ORT does not implement the new standard
-        # recurrence yet. Use Mobius's reference body before the existing
-        # GroupedMatMul test-copy lowering; production retains both standard ops.
-        recurrence = linear_attention(
-            q_num_heads=config.linear_num_key_heads,
-            kv_num_heads=config.linear_num_key_heads,
-            v_num_heads=config.linear_num_value_heads,
-            scale=config.linear_key_head_dim**-0.5,
-            stash_type=ir.DataType.FLOAT,
-            opset_version=29,
-            domain="test.compact",
-        )
-        for node in model.graph:
-            if node.op_type == "LinearAttention":
-                node.domain = recurrence.domain
-        model.graph.opset_imports[recurrence.domain] = 1
-        model.functions[recurrence.identifier()] = recurrence
+        # ReferenceEvaluator dispatches local functions by domain/name, not
+        # overload, so expand only the local calls. Standard nodes stay intact.
         common.InlinePass()(model)
         rng = np.random.default_rng(42)
         for name in sorted(model.graph.initializers):
@@ -223,35 +205,28 @@ def test_compact_grouped_decoder_prefill_and_reused_states():
                 value.const_value = ir.tensor(
                     rng.normal(0, 0.02, tuple(value.shape)).astype(np.float32)
                 )
-        models.append(expand_grouped_matmul(model))
-    sessions = [OnnxModelSession(model) for model in models]
+        evaluators.append(ReferenceEvaluator(ir.serde.serialize_model(model)))
     states = [_initial_states(), _initial_states()]
-    try:
-        for start, tokens in [(0, [2, 3, 4]), (3, [5, 6]), (5, [7])]:
-            outputs = [
-                session.run(
-                    state
-                    | {
-                        "input_ids": np.asarray([tokens], dtype=np.int64),
-                        "position_ids": np.arange(start, start + len(tokens))[None, :],
-                        "attention_mask": np.ones((1, start + len(tokens)), dtype=np.int64),
-                    }
-                )
-                for session, state in zip(sessions, states, strict=True)
-            ]
-            for name in outputs[0]:
-                np.testing.assert_array_equal(outputs[0][name], outputs[1][name])
-            states = [
-                {
-                    input_name: output[
-                        "present_position_ids"
-                        if input_name == "past_position_ids"
-                        else input_name.replace("past_key_values.", "present.")
-                    ]
-                    for input_name in state
-                }
-                for output, state in zip(outputs, states, strict=True)
-            ]
-    finally:
-        for session in sessions:
-            session.close()
+    for start, tokens in [(0, [2, 3, 4]), (3, [5, 6]), (5, [7])]:
+        feeds = {
+            "input_ids": np.asarray([tokens], dtype=np.int64),
+            "position_ids": np.arange(start, start + len(tokens))[None, :],
+            "attention_mask": np.ones((1, start + len(tokens)), dtype=np.int64),
+        }
+        outputs = [
+            dict(zip(evaluator.output_names, evaluator.run(None, state | feeds), strict=True))
+            for evaluator, state in zip(evaluators, states, strict=True)
+        ]
+        for name in outputs[0]:
+            np.testing.assert_array_equal(outputs[0][name], outputs[1][name])
+        states = [
+            {
+                input_name: output[
+                    "present_position_ids"
+                    if input_name == "past_position_ids"
+                    else input_name.replace("past_key_values.", "present.")
+                ]
+                for input_name in state
+            }
+            for output, state in zip(outputs, states, strict=True)
+        ]

@@ -103,7 +103,12 @@ vision rotary-attention bodies used by Qwen4-Exp and Qwen3-VL. Calls use local
 not opaque runtime kernels. Parameters remain caller-owned initializers.
 Every retained body and its reachable function closure must resolve to
 schema-valid standard ONNX operators. Sparse `GroupedMatMul` dispatch remains
-grouped; no all-expert dense expansion is introduced.
+grouped and uses `TopK`-selected indices; no all-expert dense expansion is
+introduced. The experts use FP32 `Swish` and cast back before multiplying by
+the up projection to preserve model-dtype rounding. The bodies also retain
+standard `RMSNormalization`, `RotaryEmbedding`, `Attention`, and on opset 29
+`CausalConvWithState`, adapting the latter's internal history without changing
+Qwen4-Exp's external full-kernel cache.
 
 The portable `default` and `onnx-standard` EPs retain these bodies. Hardware EPs
 inline them before fusion so their existing kernel-selection patterns remain

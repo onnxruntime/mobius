@@ -816,12 +816,6 @@ def optimize_model(
         )
 
     # Stage 2+3: Fusion + InlinePass + Lowering — gated by EP capabilities.
-    caps = ep_registry.get(ep)
-    if caps is None:
-        raise ValueError(
-            f"Unknown execution provider {ep!r}. Supported: {sorted(ep_registry)}"
-        )
-
     if caps.supports_matmul_nbits and caps.requires_power_of_two_matmul_nbits_blocks:
         for node in model.graph.all_nodes():
             if node.domain != "com.microsoft" or node.op_type != "MatMulNBits":

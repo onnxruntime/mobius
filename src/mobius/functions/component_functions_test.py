@@ -23,6 +23,7 @@ from mobius._flags import override_flags
 from mobius._model_package import ModelPackage
 from mobius._optimizations import optimize_model, validate_standard_onnx
 from mobius._testing import create_test_input
+from mobius._testing.ort_inference import OnnxModelSession
 from mobius.components._qwen3_vl_vision import Qwen3VLVisionAttention
 from mobius.functions import register_function_bodies
 from mobius.functions._component_functions import is_component_function
@@ -64,6 +65,22 @@ def test_default_portable_export_retains_registered_bodies(experimental, ep):
     optimize_model(model, ep=ep, dtype=ir.DataType.FLOAT)
     assert any(is_component_function(fn) for fn in model.functions.values())
     validate_standard_onnx(model)
+
+
+def test_portable_opset24_function_runs_on_ort_cpu():
+    model = _norm_model(experimental=False)
+    optimize_model(model, ep="onnx-standard", dtype=ir.DataType.FLOAT)
+    assert any(is_component_function(fn) for fn in model.functions.values())
+    x = np.arange(16, dtype=np.float32).reshape(2, 8)
+    weight = np.linspace(-0.7, 0.8, 8, dtype=np.float32)
+    feeds = {"x": x, "weight": weight}
+    (expected,) = ReferenceEvaluator(ir.serde.serialize_model(model)).run(None, feeds)
+    session = OnnxModelSession(model)
+    try:
+        (actual,) = session.run(feeds).values()
+    finally:
+        session.close()
+    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
 
 
 @pytest.mark.parametrize("ep", ["cpu", "cuda", "dml", "openvino"])
@@ -222,7 +239,23 @@ def test_compact_function_validation_rejects_broken_closure(corruption):
         validate_standard_onnx(model)
 
 
-@pytest.mark.parametrize("kind", ["offset", "grouped", "sigmoid", "silu", "conv"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "offset",
+        "grouped",
+        "sigmoid",
+        "silu",
+        "conv24",
+        pytest.param(
+            "conv29",
+            marks=pytest.mark.skipif(
+                not onnx.defs.has("CausalConvWithState", 29),
+                reason="Requires CausalConvWithState-29.",
+            ),
+        ),
+    ],
+)
 @pytest.mark.parametrize(
     "dtype", [ir.DataType.FLOAT, ir.DataType.FLOAT16, ir.DataType.BFLOAT16]
 )
@@ -230,22 +263,23 @@ def test_compact_component_rounding_and_state_match_inline(kind, dtype):
     rng = np.random.default_rng(42)
     numpy_dtype = ml_dtypes.bfloat16 if dtype == ir.DataType.BFLOAT16 else dtype.numpy()
     feeds = {"x": rng.normal(size=(2, 3, 8)).astype(numpy_dtype)}
-    if kind == "conv":
+    is_conv = kind.startswith("conv")
+    if is_conv:
         feeds["state"] = rng.normal(size=(2, 3, 4)).astype(numpy_dtype)
     elif kind in {"sigmoid", "silu"}:
         feeds["gate"] = rng.normal(size=(2, 3, 8)).astype(numpy_dtype)
 
-    def build(compact):
+    def build(compact, *, experimental=kind != "conv24"):
         module = {
             "offset": lambda: Qwen4ExpOffsetRMSNorm(8, 1e-6),
             "grouped": lambda: Qwen4ExpGroupedRMSNorm(8, 4, 1e-6),
             "sigmoid": lambda: _Qwen4ExpPostGatedRMSNorm(8, 1e-6, "sigmoid"),
             "silu": lambda: _Qwen4ExpPostGatedRMSNorm(8, 1e-6, "silu"),
             "conv": lambda: _Qwen4ExpDepthwiseConv1d(3, 4, "silu"),
-        }[kind]()
+        }["conv" if is_conv else kind]()
         _cast_module_dtype(module, dtype)
         with (
-            override_flags(experimental_opset29=True),
+            override_flags(experimental_opset29=experimental),
             build_context(ep_registry.require("onnx-standard"), dtype),
         ):
             graph, builder = _make_graph()
@@ -273,14 +307,33 @@ def test_compact_component_rounding_and_state_match_inline(kind, dtype):
     compact = build(True)
     inline = build(False)
     assert len(compact.functions) == 1
+    (function,) = compact.functions.values()
+    body_ops = {node.op_type for node in function}
+    if is_conv:
+        assert body_ops & {"CausalConvWithState", "Conv"} == {
+            "CausalConvWithState" if kind == "conv29" else "Conv"
+        }
+    else:
+        assert "RMSNormalization" in body_ops
     actual = ReferenceEvaluator(ir.serde.serialize_model(compact)).run(None, feeds)
     expected = ReferenceEvaluator(ir.serde.serialize_model(inline)).run(None, feeds)
     for lhs, rhs in zip(actual, expected, strict=True):
         np.testing.assert_array_equal(lhs, rhs)
-    if kind == "conv":
+    if is_conv:
         np.testing.assert_array_equal(
             actual[1], np.concatenate([feeds["state"], feeds["x"]], axis=2)[:, :, -4:]
         )
+        if kind == "conv29":
+            # Compare both outputs and reuse the public K-sample cache on a
+            # one-token decode, where it must retain three older samples.
+            fallback = build(False, experimental=False)
+            fused = ReferenceEvaluator(ir.serde.serialize_model(inline))
+            baseline = ReferenceEvaluator(ir.serde.serialize_model(fallback))
+            for chunk in (feeds, {"x": feeds["x"][:, :, :1], "state": actual[1]}):
+                for lhs, rhs in zip(
+                    fused.run(None, chunk), baseline.run(None, chunk), strict=True
+                ):
+                    np.testing.assert_array_equal(lhs, rhs)
     else:
         x = feeds["x"].astype(np.float32)
         weight = inline.graph.initializers["weight"].const_value.numpy()
@@ -346,7 +399,12 @@ def test_compact_vision_attention_preserves_rotary_and_packed_segments(dtype):
             model = _make_model(graph)
             register_function_bodies(model)
             common.RemoveUnusedFunctionsPass()(model)
-            if not compact:
+            if compact:
+                (function,) = model.functions.values()
+                ops = [node.op_type for node in function]
+                assert ops.count("RotaryEmbedding") == 2
+                assert ops.count("Attention") == 1
+            else:
                 common.InlinePass()(model)
         for value in model.graph.initializers.values():
             if value.const_value is None:

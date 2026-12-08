@@ -25,12 +25,10 @@ def offset_rms_norm(
         if group_size:
             original_shape = op.Shape(hidden_states)
             hidden_f32 = op.Reshape(hidden_f32, [-1, groups, group_size])
-        variance = op.ReduceMean(op.Mul(hidden_f32, hidden_f32), [-1], keepdims=True)
-        normalized = op.Mul(hidden_f32, op.Reciprocal(op.Sqrt(op.Add(variance, epsilon))))
         scale = op.Add(op.Cast(weight, to=ir.DataType.FLOAT), op.Constant(value_float=1.0))
         if group_size:
             scale = op.Reshape(scale, [groups, group_size])
-        result = op.Mul(normalized, scale)
+        result = op.RMSNormalization(hidden_f32, scale, epsilon=epsilon)
         if group_size:
             result = op.Reshape(result, original_shape)
         return op.CastLike(result, hidden_states)
@@ -53,11 +51,7 @@ def post_gated_rms_norm(
     """Round normalized activations before native-dtype scaling and FP32 gating."""
 
     def body(op, hidden_states, weight, gate):
-        hidden_f32 = op.Cast(hidden_states, to=ir.DataType.FLOAT)
-        variance = op.ReduceMean(op.Mul(hidden_f32, hidden_f32), [-1], keepdims=True)
-        normalized_f32 = op.Mul(hidden_f32, op.Reciprocal(op.Sqrt(op.Add(variance, epsilon))))
-        normalized = op.CastLike(normalized_f32, hidden_states)
-        weighted = op.Mul(normalized, weight)
+        weighted = op.RMSNormalization(hidden_states, weight, epsilon=epsilon, stash_type=1)
         gate_f32 = op.Cast(gate, to=ir.DataType.FLOAT)
         activated = op.Sigmoid(gate_f32) if activation == "sigmoid" else op.Swish(gate_f32)
         return op.CastLike(

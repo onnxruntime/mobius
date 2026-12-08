@@ -50,10 +50,14 @@ def full_cache_depthwise_conv1d(
     activate = get_activation(activation)
 
     def body(op, input_val, conv_state, weight):
-        # Unlike CausalConvWithState, this ABI keeps K (not K-1) cached samples.
+        # The public cache keeps K samples; the standard op consumes only K-1.
         history = op.Concat(conv_state, input_val, axis=2)
-        conv_input = op.Slice(history, [1], [2**63 - 1], [2])
-        output = op.Conv(conv_input, weight, group=channels, kernel_shape=[kernel_size])
+        if opset_version >= 29:
+            past = op.Slice(conv_state, [1], [2**63 - 1], [2])
+            output, _ = op.CausalConvWithState(input_val, weight, None, past, _outputs=2)
+        else:
+            conv_input = op.Slice(history, [1], [2**63 - 1], [2])
+            output = op.Conv(conv_input, weight, group=channels, kernel_shape=[kernel_size])
         present = op.Slice(history, [-kernel_size], [2**63 - 1], [2])
         return activate(op, output), present
 
@@ -90,11 +94,9 @@ def grouped_swiglu_experts(
         gate, up = op.Split(
             projected, [intermediate_size, intermediate_size], axis=-1, _outputs=2
         )
+        # SwiGLU cannot express the FP32 activation followed by a model-dtype product.
         gate_f32 = op.Cast(gate, to=ir.DataType.FLOAT)
-        silu_f32 = op.Div(
-            gate_f32, op.Add(op.Constant(value_float=1.0), op.Exp(op.Neg(gate_f32)))
-        )
-        activated = op.Mul(op.CastLike(silu_f32, hidden), up)
+        activated = op.Mul(op.CastLike(op.Swish(gate_f32), hidden), up)
         down = op.GroupedMatMul(
             op.Reshape(activated, [-1, intermediate_size]),
             down_proj,
@@ -121,27 +123,17 @@ def grouped_swiglu_experts(
 def packed_vision_rotary_attention(
     *, num_heads: int, head_dim: int, opset_version: int = OPSET_VERSION
 ) -> ir.Function:
+    from mobius.components._rotary_embedding import apply_rotary_pos_emb
+
     def body(op, qkv, cos, sin, cu_seqlens, hidden):
         q, k, v = op.Split(qkv, axis=-1, num_outputs=3, _outputs=3)
-        q = op.Reshape(q, [0, num_heads, head_dim])
-        k = op.Reshape(k, [0, num_heads, head_dim])
-        cos = op.Unsqueeze(op.CastLike(cos, q), [1])
-        sin = op.Unsqueeze(op.CastLike(sin, q), [1])
-        half = head_dim // 2
-        q1, q2 = op.Split(q, [half, half], axis=-1, _outputs=2)
-        k1, k2 = op.Split(k, [half, half], axis=-1, _outputs=2)
-        q_rot = op.Concat(
-            op.Sub(op.Mul(cos, q1), op.Mul(sin, q2)),
-            op.Add(op.Mul(sin, q1), op.Mul(cos, q2)),
-            axis=-1,
+        # RoPE takes batched Q/K and per-token angles, not a position lookup cache.
+        angles = (
+            op.Unsqueeze(op.CastLike(cos, q), [0]),
+            op.Unsqueeze(op.CastLike(sin, q), [0]),
         )
-        k_rot = op.Concat(
-            op.Sub(op.Mul(cos, k1), op.Mul(sin, k2)),
-            op.Add(op.Mul(sin, k1), op.Mul(cos, k2)),
-            axis=-1,
-        )
-        query = op.Reshape(q_rot, [0, -1])
-        key = op.Reshape(k_rot, [0, -1])
+        query = apply_rotary_pos_emb(op, op.Unsqueeze(q, [0]), angles, num_heads)
+        key = apply_rotary_pos_emb(op, op.Unsqueeze(k, [0]), angles, num_heads)
         total_seq = op.Squeeze(op.Shape(hidden, start=0, end=1))
         positions = op.Range(op.Constant(value_int=0), total_seq, op.Constant(value_int=1))
         segments = op.Sub(
@@ -162,8 +154,8 @@ def packed_vision_rotary_attention(
             op.Where(same, op.CastLike(0.0, query), op.CastLike(-10000.0, query)), [0, 1]
         )
         output = op.Attention(
-            op.Unsqueeze(query, [0]),
-            op.Unsqueeze(key, [0]),
+            query,
+            key,
             op.Unsqueeze(v, [0]),
             bias,
             kv_num_heads=num_heads,
