@@ -190,6 +190,31 @@ def _deepseek_v4_compress_ratios(config) -> list[int] | None:
     ]
 
 
+# Model types whose HuggingFace implementation rotates *adjacent* pairs
+# (d0, d1), (d2, d3), ... instead of the default half-split pairs
+# (d0, d_{n/2}), ... .  Their configs carry no ``rope_interleave`` field, so
+# the layout has to be inferred from the model type.  Each entry was checked
+# against the transformers modeling code: ``rotate_half`` slicing
+# ``x[..., 0::2]`` / ``x[..., 1::2]`` with ``repeat_interleave``'d cos/sin
+# (cohere, cohere2, ernie4_5, ernie4_5_moe, glm*, helium) or complex
+# rotation via ``torch.view_as_complex`` (llama4_text).
+_INTERLEAVED_ROPE_MODEL_TYPES: frozenset[str] = frozenset(
+    {
+        "chatglm",
+        "cohere",
+        "cohere2",
+        "ernie4_5",
+        "ernie4_5_moe",
+        "glm",
+        "glm4",
+        "glm4_moe",
+        "glm_ocr_text",
+        "helium",
+        "llama4_text",
+    }
+)
+
+
 # Models that use RoPE but hardcode rope_theta entirely in model __init__,
 # not in config JSON.  These are NOT detectable via config introspection
 # without trust_remote_code.  When a new model fails L2 with missing RoPE:
@@ -943,7 +968,7 @@ class ArchitectureConfig(BaseModelConfig):
             config,
             "rope_interleave",
             (getattr(config, "qk_rope_head_dim", None) or 0) > 0
-            or model_type in ("glm", "glm4", "glm4_moe", "glm_ocr_text", "chatglm"),
+            or model_type in _INTERLEAVED_ROPE_MODEL_TYPES,
         )
         if rope_config is not None:
             rope_config = dataclasses.replace(rope_config, rope_interleave=rope_interleave)
