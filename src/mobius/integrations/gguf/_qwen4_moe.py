@@ -232,10 +232,7 @@ def build_qwen4_mtp(source, config, *, execution_provider, allow_dense_moe):
     """Bind the physical Qwen4 MTP block to the original GGUF byte ranges."""
     from mobius._builder import build_from_module
     from mobius._moe_policy import reject_dense_moe_opt_in
-    from mobius.integrations.gguf._builder import (
-        _normalize_gguf_weights,
-        _reject_packed_routed_experts,
-    )
+    from mobius.integrations.gguf._builder import _normalize_gguf_weights
     from mobius.integrations.gguf._packed import bind_packed_weights, use_original_gguf_norms
     from mobius.integrations.gguf._tensor_mapping import map_gguf_to_hf_names
     from mobius.models.qwen4_mtp import Qwen4MTPModel
@@ -243,9 +240,6 @@ def build_qwen4_mtp(source, config, *, execution_provider, allow_dense_moe):
 
     reject_dense_moe_opt_in(allow_dense_moe)
     prefix = f"blk.{config.num_hidden_layers}."
-    _reject_packed_routed_experts(
-        source, tensor_names=(name for name in source.tensor_names if name.startswith(prefix))
-    )
     mtp_config = dataclasses.replace(
         config,
         num_hidden_layers=1,

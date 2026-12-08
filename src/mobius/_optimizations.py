@@ -819,7 +819,9 @@ def optimize_model(
                 continue
             if node.op_type == "QMoE" and qmoe_fallback:
                 if node.overload and node.op_identifier() not in model.functions:
-                    raise unsupported_moe("Cannot lower a QMoE overload with no function body.")
+                    raise unsupported_moe(
+                        "Cannot lower a QMoE overload with no function body."
+                    )
                 continue
             if node.overload or node.op_identifier() in model.functions:
                 raise unsupported_moe(

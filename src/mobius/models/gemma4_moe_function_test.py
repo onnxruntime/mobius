@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import numpy as np
+import onnx
 import onnx_ir as ir
 import pytest
 import torch
@@ -51,6 +52,8 @@ def test_fallback_ep_requires_model_specific_grouped_dispatch(enabled, dtype, ac
 
 
 def test_normal_build_routes_only_selected_experts_at29():
+    if not onnx.defs.has("GroupedMatMul", 29):
+        pytest.skip("Public standard build validates the GroupedMatMul-29 schema.")
     config = _tiny_gemma4_text_moe_config(dtype=ir.DataType.FLOAT, hidden_act="silu")
     with override_flags(experimental_opset29=True):
         package = build_from_module(
@@ -147,6 +150,8 @@ def _expert_boundary_model(*, enabled, dtype, fc1, fc2, scale, update, top_k=2):
 def _run_experts(model, hidden, logits, tmp_path):
     from onnx.reference import ReferenceEvaluator
 
+    if not onnx.defs.has("GroupedMatMul", 29):
+        pytest.skip("Reference execution requires the GroupedMatMul-29 schema.")
     # Execute the grouped graph at its original imports; ORT cannot load 29 yet.
     path = tmp_path / "experts.onnx"
     ir.save(model, path)

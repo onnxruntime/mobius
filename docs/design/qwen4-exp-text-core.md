@@ -102,7 +102,9 @@ are unchanged. Successful export does not establish numerical qualification.
 With experimental opset 29, routed experts use two standard `GroupedMatMul`
 calls driven by top-k expert IDs and accept only floating expert banks.
 Without opset 29, a qualified native `com.microsoft::MoE` path is required.
-Packed routed source banks are rejected rather than decoded in full.
+Compatible packed routed GGUF banks retain original byte ranges through
+`DequantizePacked-29` feeding grouped dispatch. Unfused execution may
+decode the full bank, but only selected experts are multiplied.
 Grouped dispatch selects from FP32 softmax probabilities and optionally
 renormalizes the selected routes. Native MoE receives logits and owns the
 softmax, so the probabilities are never softmaxed twice. The shared

@@ -18,10 +18,10 @@ class SparseMoEExportError(NotImplementedError):
 def unsupported_moe(detail: str) -> SparseMoEExportError:
     return SparseMoEExportError(
         f"Sparse MoE export unavailable: {detail} "
-        "Use a provider-qualified com.microsoft::MoE/QMoE or, for supported "
-        "floating-point experts, enable experimental_opset29 with "
-        "execution_provider='onnx-standard'. Dense expert execution and full "
-        "packed expert-bank decoding are not supported."
+        "Use a provider-qualified com.microsoft::MoE/QMoE or enable "
+        "experimental_opset29 with execution_provider='onnx-standard' for "
+        "compatible grouped experts. Plain per-expert and all-expert "
+        "projection fallbacks are not supported."
     )
 
 

@@ -271,22 +271,31 @@ def _raise_for_sharded_gguf(
     )
 
 
+def _is_routed_expert_weight(name: str, target: str = "") -> bool:
+    return name.endswith(".weight") and (
+        re.search(r"\.ffn_(gate_up|gate|up|down)_(exps|chexps)\.weight$", name) is not None
+        or ".experts." in target
+        or ".chunk_experts." in target
+    )
+
+
 def _reject_packed_routed_experts(source, *, tensor_names=None, name_mapper=None) -> None:
     """Check storage descriptors before any GGUF expert bank is loaded."""
     for name in source.tensor_names if tensor_names is None else tensor_names:
         if not name.endswith(".weight"):
             continue
-        if not re.search(r"\.ffn_(gate_up|gate|up|down)_(exps|chexps)\.weight$", name):
-            if name_mapper is None:
-                continue
-            target = name_mapper(name, source.architecture) or ""
-            if ".experts." not in target and ".chunk_experts." not in target:
-                continue
+        if not _is_routed_expert_weight(name) and (
+            name_mapper is None
+            or not _is_routed_expert_weight(name, name_mapper(name, source.architecture) or "")
+        ):
+            continue
         storage = source.get_tensor_type(name).name
         if storage not in {"F32", "F16", "BF16", "F64"}:
             raise unsupported_moe(
                 f"GGUF routed expert tensor {name!r} uses {storage}, which has no "
-                "native packed QMoE binding in the GGUF exporter."
+                "native packed QMoE binding. Export original bytes with "
+                "keep_quantized=True, experimental_opset29=True, and "
+                "execution_provider='onnx-standard' for supported grouped layouts."
             )
 
 
@@ -6889,7 +6898,8 @@ def build_from_gguf(
         source=str(gguf_path),
         keep_quantized=keep_quantized,
     )
-    _reject_packed_routed_experts(gguf_model)
+    if not lossless_packed:
+        _reject_packed_routed_experts(gguf_model)
     if lossless_packed:
         reuse_gguf_weights = False
     if reuse_gguf_weights and isinstance(gguf_model, GgufShardSet):
@@ -7454,6 +7464,17 @@ def build_from_gguf(
             from mobius.integrations.gguf._qwen4_moe import qwen4_backbone_mapper
 
             name_mapper = qwen4_backbone_mapper(config)
+        elif mtp_block_indices:
+            from mobius.integrations.gguf._tensor_mapping import map_gguf_to_hf_names
+
+            mtp_prefixes = tuple(f"blk.{index}." for index in mtp_block_indices)
+
+            def backbone_mapper(name: str, architecture: str) -> str | None:
+                if name.startswith(mtp_prefixes):
+                    return None
+                return map_gguf_to_hf_names(name, architecture)
+
+            name_mapper = backbone_mapper
         bind_packed_weights(
             pkg,
             gguf_model,

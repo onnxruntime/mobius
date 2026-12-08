@@ -1,4 +1,21 @@
-# Native float MoE function fallback (experimental opset 29)
+# Routed MoE export and lowering
+
+Routed expert projections must use a fusion-friendly representation: standard
+`GroupedMatMul` with runtime-selected expert IDs, or a provider-qualified
+native `com.microsoft::MoE` or packed `com.microsoft::QMoE`. Do not emit
+plain per-expert `MatMul` projections or compute all experts and mask the
+results. This does not restrict router, shared-expert, or other non-routed matmuls.
+
+Keep packed weights and their exact quantization semantics visible to the
+backend through QDQ or `DequantizePacked` feeding grouped dispatch, or through
+the native packed kernel ABI. A qualifying representation need not fuse to
+be exported. Unfused GGUF graphs can decode the whole bank, but their
+`GroupedMatMul` still evaluates only the selected experts. Schema and reference
+parity establish representation and semantics, not backend kernel fusion or
+memory use. Reject incompatible encodings, layouts, or routes rather than
+falling back to eager decode/repack or plain routed projections.
+
+## Standard grouped dispatch (experimental opset 29)
 
 ```python
 from mobius import build_from_module
@@ -23,6 +40,8 @@ Native-capable EPs keep opset 24 and native calls. A routed layer without an
 exact selected-expert lowering fails with `SparseMoEExportError`; there is no
 all-expert fallback. Compatible [packed INT4 QMoE](qmoe-lowering.md) also
 supports opset-29 selected-expert QDQ on `onnx-standard`.
+Compatible [packed GGUF](api/build_from_gguf.md#original-gguf-external-data-opset-29)
+uses `DequantizePacked-29` over original source bytes.
 Floating routed configurations of DeepSeek V4, GroveMoE, JetMoE, Kimi K3
 and Kimi Linear, LongCat Flash, NemotronH, NomicBERT-MoE, and SmallThinker are rejected:
 their specialized expert or attention paths have no qualified floating
@@ -31,8 +50,9 @@ without qualified native MoE. GPT-OSS requires native packed MXFP4.
 
 This replaces `com.microsoft::MoE` with two standard `GroupedMatMul-29` calls,
 targeting the pinned **CPU reference**, not all execution providers.
-Construction and registration do not require installed opset-29 schemas;
-checking and execution require schemas and a runtime implementing these operators.
+Low-level graph construction and function registration do not require installed
+opset-29 schemas. The public `onnx-standard` export validates against those
+schemas, and execution requires a runtime implementing these operators.
 ORT 1.31.1 cannot execute these graphs directly. There is no production
 opset-24 expansion or performance/memory-use promise. Default dependency
 minimums are unchanged.

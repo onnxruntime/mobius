@@ -140,14 +140,18 @@ def build_from_gguf(
 | `static_cache`, `max_seq_len` | Request a fixed-width KV cache and optionally set its length. |
 | `allow_dense_moe` | Obsolete. `True` raises `SparseMoEExportError`. |
 
-For routed MoE, GGUF export requires floating source expert projections and an
-exact selected-expert route. Use `execution_provider="onnx-standard"` with
-experimental opset 29 for supported floating architectures. Packed GGUF expert
-banks are rejected from their tensor descriptors before decoding, including
-with `keep_quantized=False` and in MTP heads. This does not restrict packed
-non-expert weights or ordinary shared experts.
 | `reuse_gguf_weights` | Reuse compatible source tensor byte ranges in the saved package. |
 | `target_config` | Exact target configuration for a supported speculative draft model. |
+
+Packed routed MoE banks require `keep_quantized=True`, experimental opset 29,
+and `execution_provider="onnx-standard"`. For compatible codecs and layouts,
+including qualifying MTP sidecars, the exporter binds original GGUF byte
+ranges to `DequantizePacked-29` feeding `GroupedMatMul-29` with selected
+expert IDs. Without backend fusion, the decoder may materialize the full
+bank, but the matmul does not compute unselected experts. Incompatible
+routes are rejected rather than eagerly decoded or repacked. Floating
+source banks can also use qualified native MoE. These restrictions do not
+apply to non-routed or shared-expert weights.
 | `output_layer_indices` | Optional hidden-layer outputs to expose. |
 
 ## CLI usage

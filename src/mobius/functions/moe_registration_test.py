@@ -1012,6 +1012,9 @@ def test_cache_function_registration_uses_model_root_not_ambient_context(version
     # Outside a context the build opset is 24, including when model root is 29.
     assert get_build_opset_version() == 24
     _register_linear_attention_functions(model, config)
+    if version == 29 and layer_type == "conv":
+        assert not model.functions  # Short convolution emits standard ops at 29.
+        return
     assert model.functions
     assert all(fn.opset_imports[""] == version for fn in model.functions.values())
     assert all(

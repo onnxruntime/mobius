@@ -81,7 +81,9 @@ def test_gptoss_decode_option_rejected_before_weight_io():
 
 def test_direct_weight_binding_rejects_casting_packed_experts_to_float():
     name = "model.layers.0.mlp.experts.gate_up_proj"
-    bank = ir.Value(name=name, shape=ir.Shape([2, 2, 2]), type=ir.TensorType(ir.DataType.FLOAT))
+    bank = ir.Value(
+        name=name, shape=ir.Shape([2, 2, 2]), type=ir.TensorType(ir.DataType.FLOAT)
+    )
     graph = ir.Graph([], [bank], nodes=[], initializers=[bank], opset_imports={"": 29})
     model = ir.Model(graph, ir_version=11)
     with pytest.raises(SparseMoEExportError, match="requires packed decoding"):

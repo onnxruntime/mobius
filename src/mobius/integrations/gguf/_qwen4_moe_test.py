@@ -219,15 +219,6 @@ def test_public_qwen4_gguf_original_bytes_and_mtp_roundtrip(tmp_path, fused, mix
     original = {
         p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in tmp_path.glob("*.gguf")
     }
-    if mixed:
-        from mobius import SparseMoEExportError
-
-        with (
-            override_flags(experimental_opset29=True),
-            pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"),
-        ):
-            build_from_gguf(source, execution_provider="onnx-standard")
-        return
     with override_flags(experimental_opset29=True):
         package = build_from_gguf(source, execution_provider="onnx-standard")
     assert set(package) == {"model"}

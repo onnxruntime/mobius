@@ -653,14 +653,15 @@ def build_mtp_head_from_gguf(
     if not mtp_blocks:
         return None
     reject_dense_moe_opt_in(allow_dense_moe)
-    _reject_packed_routed_experts(
-        gguf_model,
-        tensor_names=(
-            name
-            for name in gguf_model.tensor_names
-            if any(name.startswith(f"blk.{index}.") for index in mtp_blocks)
-        ),
-    )
+    if not lossless_packed:
+        _reject_packed_routed_experts(
+            gguf_model,
+            tensor_names=(
+                name
+                for name in gguf_model.tensor_names
+                if any(name.startswith(f"blk.{index}.") for index in mtp_blocks)
+            ),
+        )
     if gguf_model.architecture == "qwen4exp" and lossless_packed:
         from mobius.integrations.gguf._qwen4_moe import build_qwen4_mtp
 

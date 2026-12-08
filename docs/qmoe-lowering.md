@@ -27,10 +27,12 @@ Backend fusion is possible but is not required or claimed.
 
 [DequantizePacked-29] instead takes one flat UINT8 payload and a literal
 output `shape` for a fixed GGUF codec. It cannot consume QMoE's separate
-affine codes, scales, and zero points. The existing GGUF importer emits
-`DequantizePacked` for the entire source tensor and has no selected-expert
-binding before that decode. Packed routed GGUF banks therefore still raise
-`SparseMoEExportError`; `keep_quantized=False` does not override the policy.
+affine codes, scales, and zero points. Compatible packed GGUF routed banks
+use a separate lossless path: original byte ranges feed `DequantizePacked-29`
+and then `GroupedMatMul-29`, with only required layout transforms. Standard
+unfused execution may decode or predecode the entire bank; the grouped
+matmul still uses only routed expert IDs. Fusion is neither required nor
+claimed. `keep_quantized=False` is not a fallback for packed routed weights.
 
 For ordinary floating expert weights, see the [opset-29 MoE route](moe-lowering.md).
 

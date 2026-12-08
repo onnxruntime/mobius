@@ -51,7 +51,7 @@ def _metadata() -> dict[str, object]:
 
 
 def _tensor_shapes(
-    *, fused_experts: bool = True, qkv_bias: bool = False
+    *, fused_experts: bool = True, qkv_bias: bool = False, expert_width: int = _EXPERT_WIDTH
 ) -> dict[str, tuple[int, ...]]:
     shapes = {
         "token_embd.weight": (_VOCAB, _H),
@@ -96,28 +96,28 @@ def _tensor_shapes(
                     prefix + "ffn_down_exps.weight": (
                         _EXPERTS,
                         _H,
-                        _EXPERT_WIDTH,
+                        expert_width,
                     ),
-                    prefix + "ffn_gate_shexp.weight": (_EXPERT_WIDTH, _H),
-                    prefix + "ffn_up_shexp.weight": (_EXPERT_WIDTH, _H),
-                    prefix + "ffn_down_shexp.weight": (_H, _EXPERT_WIDTH),
+                    prefix + "ffn_gate_shexp.weight": (expert_width, _H),
+                    prefix + "ffn_up_shexp.weight": (expert_width, _H),
+                    prefix + "ffn_down_shexp.weight": (_H, expert_width),
                 }
             )
             if fused_experts:
                 shapes[prefix + "ffn_gate_up_exps.weight"] = (
                     _EXPERTS,
-                    2 * _EXPERT_WIDTH,
+                    2 * expert_width,
                     _H,
                 )
             else:
                 shapes[prefix + "ffn_gate_exps.weight"] = (
                     _EXPERTS,
-                    _EXPERT_WIDTH,
+                    expert_width,
                     _H,
                 )
                 shapes[prefix + "ffn_up_exps.weight"] = (
                     _EXPERTS,
-                    _EXPERT_WIDTH,
+                    expert_width,
                     _H,
                 )
     mtp = "blk.2.nextn."
@@ -137,11 +137,16 @@ def _write_hy_v3(
     include_mtp: bool = True,
     fused_experts: bool = True,
     qkv_bias: bool = False,
+    packed_down: bool = False,
 ) -> None:
-    from gguf import GGUFWriter
+    from gguf import GGMLQuantizationType, GGUFWriter, quantize
 
     writer = GGUFWriter(str(path), "hy_v3")
-    for key, value in _metadata().items():
+    metadata = _metadata()
+    expert_width = 32 if packed_down else _EXPERT_WIDTH
+    metadata["hy_v3.expert_feed_forward_length"] = expert_width
+    metadata["hy_v3.expert_shared_feed_forward_length"] = expert_width
+    for key, value in metadata.items():
         if isinstance(value, bool):
             writer.add_bool(key, value)
         elif isinstance(value, int):
@@ -149,10 +154,17 @@ def _write_hy_v3(
         else:
             writer.add_float32(key, value)
     rng = np.random.default_rng(0)
-    for name, shape in _tensor_shapes(fused_experts=fused_experts, qkv_bias=qkv_bias).items():
+    for name, shape in _tensor_shapes(
+        fused_experts=fused_experts, qkv_bias=qkv_bias, expert_width=expert_width
+    ).items():
         if not include_mtp and name.startswith("blk.2."):
             continue
-        writer.add_tensor(name, rng.normal(0.0, 0.02, shape).astype(np.float32))
+        values = rng.normal(0.0, 0.02, shape).astype(np.float32)
+        if packed_down and name.endswith("ffn_down_exps.weight"):
+            kind = GGMLQuantizationType.Q4_0
+            writer.add_tensor(name, quantize(values, kind), raw_dtype=kind)
+        else:
+            writer.add_tensor(name, values)
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
@@ -328,6 +340,31 @@ def test_hy_v3_gguf_builds_trunk_and_independent_mtp(
     assert {("target", name) for name in trunk_cache}.isdisjoint(
         {("mtp", name) for name in mtp_cache}
     )
+
+
+@pytest.mark.opset29
+def test_hy_v3_original_packed_mtp_experts(tmp_path: Path) -> None:
+    import onnx
+
+    from mobius._flags import override_flags
+    from mobius.integrations.gguf import build_from_gguf
+
+    if not onnx.defs.has("GroupedMatMul", 29) or not onnx.defs.has("DequantizePacked", 29):
+        pytest.skip("Requires GroupedMatMul-29 and DequantizePacked-29.")
+    path = tmp_path / "tiny-hy-v3.gguf"
+    _write_hy_v3(path, packed_down=True)
+    with override_flags(experimental_opset29=True):
+        package = build_from_gguf(path, execution_provider="onnx-standard")
+    assert package.mtp_head is not None
+    for model, layer in ((package["model"], 1), (package.mtp_head["model"], 2)):
+        (decoder,) = [
+            node
+            for node in model.graph
+            if node.op_type == "DequantizePacked"
+            and node.inputs[0].name == f"gguf.source.blk.{layer}.ffn_down_exps.weight"
+        ]
+        (use,) = decoder.outputs[0].uses()
+        assert use.node.op_type == "GroupedMatMul" and use.idx == 1
 
 
 @pytest.mark.opset29
