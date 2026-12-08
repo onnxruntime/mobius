@@ -19,9 +19,14 @@ from mobius._builder import build_from_module
 from mobius._configs import QuantizationConfig
 from mobius._constants import OPSET_VERSION
 from mobius._flags import override_flags
+from mobius._optimizations import optimize_model
 from mobius._testing import make_config
 from mobius.components import Embedding, MoELayer
 from mobius.functions import register_function_bodies
+from mobius.functions.matmul_nbits import (
+    FUNCTION_BODY_METADATA_KEY,
+    FUNCTION_BODY_METADATA_VALUE,
+)
 from mobius.functions.qmoe import QMoEFunctionConfig, qmoe, validate_call
 
 ort = pytest.importorskip("onnxruntime")
@@ -270,8 +275,9 @@ def _run(model, feeds, path):
 
 
 @_requires_native_cpu_qmoe
-def test_multilayer_build_then_bind_packed_checkpoint(tmp_path):
-    """Build uninitialized consecutive QMoEs, then bind their original names."""
+@pytest.mark.parametrize("ep", ["cpu", pytest.param("onnx-standard", marks=_requires_opset29)])
+def test_multilayer_build_then_bind_packed_checkpoint(tmp_path, ep):
+    """Build consecutive routed layers before binding their original packed weights."""
     config = make_config(
         hidden_size=32,
         intermediate_size=48,
@@ -294,13 +300,19 @@ def test_multilayer_build_then_bind_packed_checkpoint(tmp_path):
 
     module = TinyQuantizedEncoder()
     assert all(parameter.const_value is None for parameter in module.parameters())
-    package = build_from_module(
-        module, config, task="feature-extraction", execution_provider="cpu"
-    )
+    with override_flags(experimental_opset29=ep == "onnx-standard"):
+        package = build_from_module(
+            module, config, task="feature-extraction", execution_provider=ep
+        )
     model = package["model"]
-    assert model.graph.opset_imports[""] == 24
-    assert sum(node.op_type == "QMoE" for node in model.graph) == 2
-    assert not any(node.op_type == "DequantizeLinear" for node in model.graph.all_nodes())
+    if ep == "cpu":
+        assert model.graph.opset_imports[""] == 24
+        assert sum(node.op_type == "QMoE" for node in model.graph) == 2
+        assert not any(node.op_type == "DequantizeLinear" for node in model.graph.all_nodes())
+    else:
+        assert model.graph.opset_imports[""] == 29
+        assert not any(node.op_type == "QMoE" for node in model.graph.all_nodes())
+        assert sum(node.op_type == "DequantizeLinear" for node in model.graph) == 4
     assert not any(fn.name in {"QMoE", "MoE"} for fn in model.functions.values())
 
     rng = np.random.default_rng(814)
@@ -357,7 +369,15 @@ def test_multilayer_build_then_bind_packed_checkpoint(tmp_path):
         hidden = result.reshape(hidden.shape)
     # This attention-free encoder does not consume the task's optional masks.
     feeds = {"input_ids": ids}
-    actual = _run(model, feeds, tmp_path / "multilayer_executable.onnx")
+    path = tmp_path / "multilayer_executable.onnx"
+    if ep == "cpu":
+        actual = _run(model, feeds, path)
+    else:
+        from onnx.reference import ReferenceEvaluator
+
+        ir.save(model, path)
+        onnx.checker.check_model(str(path), full_check=True)
+        actual = ReferenceEvaluator(str(path)).run(None, feeds)[0]
     np.testing.assert_allclose(actual, hidden.astype(np.float32), rtol=2e-5, atol=2e-6)
 
 
@@ -482,11 +502,110 @@ def test_packed_lowering_fails_atomically(tmp_path):
     ir.save(model, before)
     with (
         override_flags(experimental_opset29=True),
-        pytest.raises(SparseMoEExportError, match="floating expert banks only"),
+        pytest.raises(SparseMoEExportError, match="selected-expert QDQ registration"),
     ):
         register_function_bodies(model, moe_fallback=True)
     ir.save(model, after)
     assert before.read_bytes() == after.read_bytes()
+
+
+@_requires_opset29
+@pytest.mark.parametrize("dtype", [ir.DataType.FLOAT, ir.DataType.FLOAT16])
+@pytest.mark.parametrize("router_weights", [False, True])
+def test_selected_qdq_matches_reference_without_fusion(tmp_path, dtype, router_weights):
+    from onnx.reference import ReferenceEvaluator
+
+    model = _model(
+        dtype=dtype,
+        rank=3,
+        k=2 if router_weights else 1,
+        clipped=True,
+        zero_points=router_weights,
+        router_weights=router_weights,
+    )
+    np_dtype = np.float16 if dtype == ir.DataType.FLOAT16 else np.float32
+    feeds = _feeds(rank=3, router_weights=router_weights, dtype=np_dtype)
+    # Repeated tokens select two out of three experts (including logit ties).
+    feeds["router"][::2] = [2, 1, 2]
+    feeds["router"][1::2] = [3, 1, 2]
+    if router_weights:
+        feeds["routing_weights"][0] = [0.5, 0, -0.5]
+    expected = _reference(model, feeds)
+    original = {
+        name: value.const_value.numpy().copy()
+        for name, value in model.graph.initializers.items()
+    }
+    with override_flags(experimental_opset29=True):
+        optimize_model(model, ep="onnx-standard", dtype=dtype)
+    graph = model.graph
+    assert not any(node.domain == "com.microsoft" for node in graph)
+    assert not model.functions
+    for name, array in original.items():
+        np.testing.assert_array_equal(graph.initializers[name].const_value.numpy(), array)
+    unique = next(node for node in graph if node.op_type == "Unique")
+    packed_gathers = [
+        node for node in graph if node.op_type == "Gather" and node.inputs[0].name in original
+    ]
+    assert len(packed_gathers) == len(original)
+    assert all(node.inputs[1] is unique.outputs[0] for node in packed_gathers)
+    dq = [node.outputs[0] for node in graph if node.op_type == "DequantizeLinear"]
+    assert len(dq) == 2
+    for output, rows, width in zip(dq, (96, 32), (32, 48), strict=True):
+        output.type = ir.TensorType(ir.DataType.FLOAT)
+        output.shape = ir.Shape(["selected_experts", rows, width])
+        graph.outputs.append(output)
+    path = tmp_path / "selected_qdq.onnx"
+    ir.save(model, path)
+    onnx.checker.check_model(str(path), full_check=True)
+    evaluator = ReferenceEvaluator(str(path))
+    actual, first, down = evaluator.run(None, feeds)
+    assert first.shape == (2, 96, 32)
+    assert down.shape == (2, 32, 48)
+    assert actual.dtype == np_dtype
+    np.testing.assert_allclose(actual, expected, rtol=5e-4, atol=4e-5)
+    empty = _feeds(rank=3, count=0, router_weights=router_weights, dtype=np_dtype)
+    actual, first, down = evaluator.run(None, empty)
+    assert actual.shape == (2, 0, 32)
+    assert first.shape[0] == down.shape[0] == 0
+
+
+@pytest.mark.parametrize(
+    "attribute,value,match",
+    [
+        ("expert_weight_bits", 8, "only uniform INT4"),
+        ("quant_type", "fp4", "FP4 is not supported"),
+        ("weights_prepacked", 1, "weights_prepacked must be 0"),
+    ],
+)
+def test_selected_qdq_rejects_unqualified_packed_abis(attribute, value, match):
+    model = _model()
+    node = next(iter(model.graph))
+    node.attributes[attribute] = ir.convenience.convert_attributes({attribute: value})[0]
+    with (
+        override_flags(experimental_opset29=True),
+        pytest.raises(SparseMoEExportError, match=match),
+    ):
+        optimize_model(model, ep="onnx-standard")
+    assert not node.overload
+    assert not model.functions
+    assert next(iter(model.graph)) is node
+
+
+def test_selected_qdq_does_not_reuse_legacy_specialization():
+    model = _model()
+    node = next(iter(model.graph))
+    config = validate_call(node)
+    legacy = qmoe(config)
+    legacy.overload = node.overload = "legacy_qmoe"
+    legacy.metadata_props[FUNCTION_BODY_METADATA_KEY] = FUNCTION_BODY_METADATA_VALUE
+    model.functions[legacy.identifier()] = legacy
+    with (
+        override_flags(experimental_opset29=True),
+        pytest.raises(ValueError, match="specialization config mismatch"),
+    ):
+        register_function_bodies(model, moe_fallback=True, qmoe_fallback=True)
+    assert model.functions[legacy.identifier()] is legacy
+    assert node.overload == "legacy_qmoe"
 
 
 def test_native_serialization_no_automatic_opset29(tmp_path):

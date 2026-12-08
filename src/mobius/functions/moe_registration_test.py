@@ -152,7 +152,7 @@ def test_qnn_raw_int4_qmoe_is_rejected_without_decoding():
     caps = ep_registry.require("qnn")
     with build_context(caps):
         model = quantized_model(opset=get_build_opset_version())
-    with pytest.raises(NotImplementedError, match="floating expert banks only"):
+    with pytest.raises(NotImplementedError, match="Selected-expert INT4 QDQ"):
         optimize_model(model, ep="qnn")
     assert next(iter(model.graph)).op_type == "QMoE"
     assert not any(fn.name in {"MoE", "QMoE"} for fn in model.functions.values())
@@ -1032,7 +1032,7 @@ def test_extended_qmoe_slots_are_rejected_even_when_empty():
         attributes=original.attributes,
     )
     model.graph.insert_before(original, extended)
-    with pytest.raises(NotImplementedError, match="no standard packed lowering"):
+    with pytest.raises(NotImplementedError, match="selected-expert QDQ registration"):
         register_function_bodies(model, moe_fallback=True)
     assert not model.functions
     assert original.overload == extended.overload == ""

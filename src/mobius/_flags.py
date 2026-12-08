@@ -148,7 +148,8 @@ class _Flags:
     ``override_flags(experimental_opset29=True)`` around the normal build API.
     EPs without fused MoE support construct new graphs and ordinary functions
     at opset 29 and can inline the standard float MoE function.
-    Native-capable EPs keep opset 24. Packed QMoE has no standard lowering.
+    Native-capable EPs keep opset 24. The ``onnx-standard`` EP can also lower
+    compatible packed INT4 QMoE to selected-expert QDQ.
 
     Existing opset-24 models must be rebuilt, not upgraded or relabeled.
     This flag does not imply ORT/EP kernel support. Opset 29 may require

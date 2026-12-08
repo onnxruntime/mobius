@@ -808,6 +808,7 @@ def optimize_model(
     moe_fallback = flags.experimental_opset29 and (
         caps.name == "onnx-standard" or not caps.supports_fused_moe
     )
+    qmoe_fallback = moe_fallback and caps.name == "onnx-standard"
     for root in (model.graph, *(function.graph for function in model.functions.values())):
         for node in root.all_nodes():
             if (node.domain, node.op_type) == ("pkg.nxrt", "BlockQuantizedMoE"):
@@ -815,6 +816,10 @@ def optimize_model(
             if node.domain != "com.microsoft" or node.op_type not in {"MoE", "QMoE"}:
                 continue
             if node.op_type == "MoE" and moe_fallback:
+                continue
+            if node.op_type == "QMoE" and qmoe_fallback:
+                if node.overload and node.op_identifier() not in model.functions:
+                    raise unsupported_moe("Cannot lower a QMoE overload with no function body.")
                 continue
             if node.overload or node.op_identifier() in model.functions:
                 raise unsupported_moe(
@@ -825,7 +830,7 @@ def optimize_model(
             if not native_moe_available(caps, node_dtype, packed=node.op_type == "QMoE"):
                 raise unsupported_moe(
                     f"{caps.name!r} cannot execute native {node.op_type} at {node_dtype}; "
-                    "GroupedMatMul-29 accepts floating expert banks only."
+                    "Selected-expert INT4 QDQ requires experimental opset 29 on onnx-standard."
                 )
             if node.op_type == "QMoE":
                 if any(
@@ -849,7 +854,7 @@ def optimize_model(
                     and node.inputs[14] is not None
                 ):
                     raise unsupported_moe("CUDA QMoE does not honor explicit routing weights.")
-    register_function_bodies(model, moe_fallback=moe_fallback)
+    register_function_bodies(model, moe_fallback=moe_fallback, qmoe_fallback=qmoe_fallback)
 
     # Build InlinePass criteria: expand custom ops this EP doesn't support.
     def _should_inline(func: ir.Function) -> bool:
@@ -881,8 +886,10 @@ def optimize_model(
         # registered but uninlined (kernels take precedence over local functions).
         if func.domain == "com.microsoft" and func.name == "MatMulNBits":
             return not caps.supports_matmul_nbits
-        if func.domain == "com.microsoft" and func.name in {"MoE", "QMoE"}:
+        if func.domain == "com.microsoft" and func.name == "MoE":
             return moe_fallback
+        if func.domain == "com.microsoft" and func.name == "QMoE":
+            return qmoe_fallback
         return False
 
     trace_entries: list[_TraceEntry] = []

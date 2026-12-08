@@ -55,7 +55,7 @@ def test_native_qmoe_takes_packed_input_and_cannot_register_full_bank_decode():
     model = ir.Model(graph, ir_version=11)
     with (
         override_flags(experimental_opset29=True),
-        pytest.raises(SparseMoEExportError, match="GroupedMatMul-29"),
+        pytest.raises(SparseMoEExportError, match="selected-expert QDQ registration"),
     ):
         register_function_bodies(model, moe_fallback=True)
     assert not model.functions and not native.overload

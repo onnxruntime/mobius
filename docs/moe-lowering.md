@@ -21,7 +21,8 @@ that function specialization, not to direct model-specific grouped dispatch.
 
 Native-capable EPs keep opset 24 and native calls. A routed layer without an
 exact selected-expert lowering fails with `SparseMoEExportError`; there is no
-all-expert fallback. [Packed QMoE](qmoe-lowering.md) cannot lower to opset 29.
+all-expert fallback. Compatible [packed INT4 QMoE](qmoe-lowering.md) also
+supports opset-29 selected-expert QDQ on `onnx-standard`.
 Floating routed configurations of DeepSeek V4, GroveMoE, JetMoE, Kimi K3
 and Kimi Linear, LongCat Flash, NemotronH, NomicBERT-MoE, and SmallThinker are rejected:
 their specialized expert or attention paths have no qualified floating

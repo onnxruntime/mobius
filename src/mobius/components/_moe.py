@@ -13,7 +13,7 @@ from typing import ClassVar
 import onnx_ir as ir
 from onnxscript import OpBuilder, nn
 
-from mobius._build_context import ep_capabilities
+from mobius._build_context import ep_capabilities, get_build_dtype, get_build_opset_version
 from mobius._configs import ArchitectureConfig, QuantizationConfig
 from mobius._moe_policy import require_grouped_moe, supports_native_moe, unsupported_moe
 from mobius._weight_utils import (
@@ -577,10 +577,21 @@ class MoELayer(nn.Module):
     def _qmoe_forward(self, op: OpBuilder, hidden_states: ir.Value, *gate_args):
         quantization = self._qmoe_quantization
         assert quantization is not None
-        if not supports_native_moe(packed=True) or quantization.has_int3:
+        caps = ep_capabilities()
+        selected_qdq = caps.name == "onnx-standard" and get_build_opset_version() == 29
+        if quantization.has_int3 or not (supports_native_moe(packed=True) or selected_qdq):
             raise unsupported_moe(
-                f"No qualified native packed QMoE ABI on {ep_capabilities().name!r}; "
-                "GroupedMatMul-29 accepts floating expert banks only."
+                f"No qualified packed QMoE ABI on {caps.name!r}; "
+                "selected-expert INT4 QDQ requires experimental opset 29 on onnx-standard."
+            )
+        if selected_qdq and (
+            quantization.fc1.bits != 4
+            or quantization.fc2.bits != 4
+            or self._qmoe_activation_type != "swiglu"
+            or get_build_dtype() not in {ir.DataType.FLOAT, ir.DataType.FLOAT16}
+        ):
+            raise unsupported_moe(
+                "Selected-expert QDQ requires affine INT4 SwiGLU experts and FLOAT or FLOAT16."
             )
         router_probs, router_weights, normalize, output_scale = (
             _realize_gate_and_get_qmoe_routing(op, self.gate, hidden_states, *gate_args)
