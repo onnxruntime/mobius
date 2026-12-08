@@ -231,6 +231,19 @@ class _Flags:
     present, is a separate materialization cost, not all-expert execution.
     """
 
+    longrope_always_long: bool = dataclasses.field(
+        default_factory=lambda: _env_bool("MOBIUS_LONGROPE_ALWAYS_LONG", False)
+    )
+    """Use the LongRoPE long factors at every position.
+
+    Default ``False`` follows HuggingFace: short factors while the sequence fits
+    ``original_max_position_embeddings`` and long factors beyond it, so ORT GenAI
+    recomputes the cache when a sequence crosses that length. ``True`` matches
+    llama.cpp with a context above the original length: one table, no switch and
+    no recompute (the package uses the generic ``decoder`` GenAI type), at the
+    cost of outputs that differ from HuggingFace for short sequences.
+    """
+
 
 # Global singleton — import and use this directly.
 flags = _Flags()

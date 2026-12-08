@@ -10,6 +10,7 @@ import onnx_ir as ir
 from onnxscript import OpBuilder, nn
 
 from mobius._configs import ArchitectureConfig
+from mobius._flags import flags
 from mobius.components._common import INT64_MAX
 
 
@@ -283,6 +284,14 @@ class LongRope(BaseRope):
 
         self.original_max_position_embeddings = original_max_pos
         self.has_long_cache = original_max_pos != config.max_position_embeddings
+
+        if self.has_long_cache and flags.longrope_always_long:
+            long_cos, long_sin = _get_cos_sin_cache(
+                config.max_position_embeddings, inv_freq / long_factor, attention_factor
+            )
+            self.has_long_cache = False
+            super().__init__(long_cos, long_sin, dtype=config.dtype)
+            return
 
         short_cos, short_sin = _get_cos_sin_cache(
             original_max_pos, inv_freq / short_factor, attention_factor

@@ -59,6 +59,7 @@ import shutil
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from mobius._flags import flags
 from mobius.upstream_patches import apply_asset_patches
 
 if TYPE_CHECKING:
@@ -319,7 +320,11 @@ def _select_ort_model_type(
             resolved = _resolve_ort_genai_model_type(source_type or "unknown")
             if resolved in _ARCHITECTURE_SPECIFIC_TEXT_TYPES:
                 return _ARCHITECTURE_SPECIFIC_TEXT_TYPES[resolved]
-            if resolved in _LONGROPE_TEXT_TYPES and rope_type == "longrope":
+            if (
+                resolved in _LONGROPE_TEXT_TYPES
+                and rope_type == "longrope"
+                and not flags.longrope_always_long
+            ):
                 return resolved
         return "decoder"
     return _resolve_ort_genai_model_type(hf_model_type or "unknown")

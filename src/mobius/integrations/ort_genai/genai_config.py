@@ -16,6 +16,7 @@ from typing import Any
 
 import onnx_ir as ir
 
+from mobius._flags import flags
 from mobius.components._paged_attention import PAGED_BLOCK_SIZE
 from mobius.tasks._causal_lm import DENSE_PAGED_MODEL_TYPES
 
@@ -384,6 +385,7 @@ class GenaiConfigGenerator:
             uses_longrope=(
                 model_type in _LONGROPE_DECODER_MODEL_TYPES
                 and getattr(config, "rope_type", None) == "longrope"
+                and not flags.longrope_always_long
             ),
             has_specialized_topology=has_specialized_topology,
             dense_paged=dense_paged,
