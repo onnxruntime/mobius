@@ -450,7 +450,7 @@ def _select_packed_rows(model: ir.Model) -> None:
         ]
         model.graph.insert_before(node, nodes)
         node.outputs[0].replace_all_uses_with(replacement, replace_graph_outputs=True)
-        model.graph.remove(node)
+        model.graph.remove(node, safe=True)
 
 
 class _LayoutGraph(TorchDispatchMode):

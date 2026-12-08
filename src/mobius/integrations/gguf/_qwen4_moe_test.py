@@ -10,6 +10,7 @@ import gguf
 import numpy as np
 import onnx
 import pytest
+from onnx_ir.passes.common import InlinePass
 
 from mobius import ModelPackage, build_from_gguf
 from mobius._flags import override_flags
@@ -224,7 +225,22 @@ def test_public_qwen4_gguf_original_bytes_and_mtp_roundtrip(tmp_path, fused, mix
     assert "unmixed-hyper-connection" in mtp_model.metadata_props["mobius.mtp_seed"]
     for model in (package["model"], mtp_model):
         assert all(v.const_value is not None for v in model.graph.initializers.values())
-        assert any(n.op_type == "GroupedMatMul" for n in model.graph.all_nodes())
+        inlined = model.clone()
+        InlinePass()(inlined)
+        assert any(n.op_type == "GroupedMatMul" for n in inlined.graph.all_nodes())
+    effective_mtp_scale = mtp_model.graph.initializers["gguf.source.blk.3.nextn.enorm.weight"]
+    assert any(
+        node.op_type == "RMSNormalization"
+        and (
+            node.inputs[1] is effective_mtp_scale
+            or (
+                (cast := node.inputs[1].producer()) is not None
+                and cast.op_type == "Cast"
+                and cast.inputs[0] is effective_mtp_scale
+            )
+        )
+        for node in mtp_model.graph
+    )
     directory = tmp_path
     package.save(directory)
     loaded = ModelPackage.load(directory)
@@ -358,7 +374,6 @@ def test_public_qwen4_paired_vision_original_bytes(
 @pytest.mark.integration
 def test_fused_gguf_layout_prefill_and_cached_decode_against_upstream(tmp_path):
     import torch
-    from onnx_ir.passes.common import InlinePass
     from transformers import DynamicCache
 
     reference_module = pytest.importorskip(
