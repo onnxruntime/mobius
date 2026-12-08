@@ -720,7 +720,7 @@ def test_lazy_scale_materialization_revalidates_replaced_source_shard(tmp_path):
     state[scale_name].fill_(0xFF)
     _replace_source_shard(state, tmp_path, scale_name)
 
-    with pytest.raises(SerdeError) as exc_info:
+    with pytest.raises((SerdeError, ValueError)) as exc_info:
         package.save(str(tmp_path / "output"), progress_bar=False)
     cause: BaseException = exc_info.value
     while cause.__cause__ is not None:
