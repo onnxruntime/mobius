@@ -965,9 +965,15 @@ class TestWriteProcessorConfig:
         config.spatial_merge_size = 2
         config.model_type = "qwen2"
 
-        with mock.patch(
-            "transformers.AutoProcessor.from_pretrained",
-            side_effect=OSError("model not found"),
+        with (
+            mock.patch(
+                "transformers.AutoProcessor.from_pretrained",
+                side_effect=OSError("model not found"),
+            ),
+            mock.patch(
+                "transformers.AutoImageProcessor.from_pretrained",
+                side_effect=OSError("model not found"),
+            ),
         ):
             path = _write_vision_processor_config(
                 config, str(tmp_path), hf_model_id="nonexistent/model"
@@ -982,6 +988,47 @@ class TestWriteProcessorConfig:
         normalize = proc["transforms"][3]["operation"]["attrs"]
         assert normalize["mean"] == pytest.approx([0.48145466, 0.4578275, 0.40821073])
         assert normalize["std"] == pytest.approx([0.26862954, 0.26130258, 0.27577711])
+
+    def test_image_processor_used_when_full_processor_fails(self, tmp_path):
+        """Qwen3-VL's AutoProcessor needs torchvision; the image processor alone carries the constants."""
+        vision = mock.MagicMock()
+        vision.image_size = 448
+        vision.patch_size = 16
+        vision.spatial_merge_size = 2
+        vision.temporal_patch_size = 2
+        vision.model_type = None
+        config = mock.MagicMock()
+        config.vision = vision
+        config.spatial_merge_size = 2
+        config.temporal_patch_size = 2
+        config.model_type = "qwen3_5"
+        ip = mock.MagicMock()
+        ip.image_mean = [0.5, 0.5, 0.5]
+        ip.image_std = [0.5, 0.5, 0.5]
+        ip.rescale_factor = 1.0 / 255.0
+        ip.resample = 3
+        ip.size = {"shortest_edge": 65536, "longest_edge": 16777216}
+
+        with (
+            mock.patch(
+                "transformers.AutoProcessor.from_pretrained",
+                side_effect=ImportError(
+                    "Qwen3VLVideoProcessor requires the Torchvision library"
+                ),
+            ),
+            mock.patch("transformers.AutoImageProcessor.from_pretrained", return_value=ip),
+        ):
+            path = _write_vision_processor_config(
+                config, str(tmp_path), hf_model_id="Qwen/Qwen3.5-2B"
+            )
+
+        with open(path) as f:
+            transforms = json.load(f)["processor"]["transforms"]
+        attrs = {t["operation"]["type"]: t["operation"]["attrs"] for t in transforms}
+        assert attrs["Normalize"]["mean"] == pytest.approx([0.5, 0.5, 0.5])
+        assert attrs["Normalize"]["std"] == pytest.approx([0.5, 0.5, 0.5])
+        assert attrs["Resize"]["min_pixels"] == 65536
+        assert attrs["Resize"]["max_pixels"] == 16777216
 
 
 class TestFixTokenizerConfig:
