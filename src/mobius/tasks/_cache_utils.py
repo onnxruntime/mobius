@@ -452,7 +452,7 @@ def _register_linear_attention_functions(
     has_lightning = "lightning_attention" in layer_types
     has_mamba = "mamba" in layer_types
     has_mamba2 = "mamba2" in layer_types or isinstance(config, FalconH1Config)
-    has_short_conv = "conv" in layer_types
+    has_short_conv = "conv" in layer_types and model.graph.opset_imports[""] < 29
 
     if (
         not has_deltanet

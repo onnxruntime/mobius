@@ -15,6 +15,7 @@ import pytest
 
 from mobius import build_from_module
 from mobius._configs import Lfm3Config
+from mobius._flags import override_flags
 from mobius._registry import registry
 from mobius._testing import create_test_builder, create_test_input
 from mobius.integrations.ort_genai import write_ort_genai_config
@@ -240,6 +241,88 @@ def test_lfm3_portable_cuda_cache_graph(ep, dtype):
     if ep == "onnx-standard":
         assert all(not node.domain for node in graph.all_nodes())
     assert "Unpacked" in pkg["model"].metadata_props["mobius.input_contract"]
+
+
+@pytest.mark.opset29
+@pytest.mark.parametrize("conv_bias", [False, True])
+def test_lfm3_opset29_fused_ops_preserve_cached_outputs(tmp_path, conv_bias):
+    import onnx
+    from onnx.reference import ReferenceEvaluator
+
+    from mobius._testing.ort_inference import OnnxModelSession
+
+    if not onnx.defs.has("CausalConvWithState", 29):
+        pytest.skip("ONNX opset 29 schemas are required")
+
+    config = tiny_lfm3_config(short_conv_bias=conv_bias)
+    models = {}
+    for version in (24, 29):
+        with override_flags(experimental_opset29=version == 29):
+            models[version] = build_from_module(
+                Lfm3CausalLMModel(config),
+                config,
+                task="hybrid-text-generation",
+                execution_provider="onnx-standard",
+            )["model"]
+
+    graph = models[29].graph
+    assert graph.opset_imports[""] == 29
+    assert not models[29].functions
+    assert all(not node.domain for node in graph.all_nodes())
+    conv = next(node for node in graph if node.op_type == "CausalConvWithState")
+    assert (conv.inputs[2] is not None) == conv_bias
+    assert sum(node.op_type == "SwiGLU" for node in graph) == 3
+    assert not any(node.op_type in {"Conv", "Swish"} for node in graph)
+
+    rng = np.random.default_rng(42)
+    for name, value in models[24].graph.initializers.items():
+        if value.const_value is None:
+            weights = ir.tensor(rng.normal(0, 0.15, tuple(value.shape)).astype(np.float32))
+            value.const_value = weights
+            graph.initializers[name].const_value = weights
+
+    path = tmp_path / "lfm3-opset29.onnx"
+    ir.save(models[29], path)
+    onnx.checker.check_model(str(path), full_check=True)
+    reference = ReferenceEvaluator(str(path))
+    cache = {
+        value.name: np.zeros(
+            [
+                dim if isinstance(dim, int) else 0 if "past" in str(dim) else 2
+                for dim in value.shape
+            ],
+            dtype=np.float32,
+        )
+        for value in graph.inputs
+        if value.name.startswith("past_key_values.")
+    }
+    tokens = rng.integers(1, config.vocab_size, size=(2, 12), dtype=np.int64)
+    mask = np.ones_like(tokens)
+    mask[0, :2] = 0
+    tokens[0, :2] = 0
+    positions = np.maximum(mask.cumsum(axis=1) - 1, 0)
+    output_names = [value.name for value in graph.outputs]
+    session = OnnxModelSession(models[24], device="cpu")
+    try:
+        for start, end in [(0, 3), (3, 11), (11, 12)]:
+            feeds = {
+                "input_ids": tokens[:, start:end],
+                "attention_mask": mask[:, :end],
+                "position_ids": positions[:, start:end],
+                **cache,
+            }
+            expected = session.run(feeds)
+            actual = dict(zip(output_names, reference.run(output_names, feeds)))
+            for name, value in actual.items():
+                kept = mask[:, start:end].astype(bool) if name == "logits" else Ellipsis
+                np.testing.assert_allclose(
+                    value[kept], expected[name][kept], atol=1e-5, rtol=1e-4
+                )
+            cache = {
+                name: actual[name.replace("past_key_values.", "present.", 1)] for name in cache
+            }
+    finally:
+        session.close()
 
 
 def test_lfm3_graph_derived_genai_metadata(tmp_path):
