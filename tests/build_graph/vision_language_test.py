@@ -27,11 +27,14 @@ from build_graph._support import (
     _run_onnx_checker,
     _with_component_quantization,
 )
+from mobius._build_context import build_context
 from mobius._builder import DTYPE_MAP, build_from_module
 from mobius._configs import (
     AudioConfig,
     VisionConfig,
 )
+from mobius._execution_providers import ep_registry
+from mobius._flags import override_flags
 from mobius._pipeline_contract import component_presence, optional_input_contract
 from mobius._registry import registry
 from mobius.integrations.transformers._config_resolver import _default_task_for_model
@@ -654,10 +657,7 @@ class TestBuildGraphVisionLanguage:
 
     def test_gemma4_moe_graph(self):
         """Build Gemma4 text-only model with enable_moe_block=True (MoE path)."""
-        from mobius._build_context import build_context
         from mobius._configs import Gemma4Config
-        from mobius._execution_providers import ep_registry
-        from mobius._flags import override_flags
 
         config = Gemma4Config(
             num_hidden_layers=2,
@@ -1970,6 +1970,17 @@ class TestBuildGraphMultiModal:
 @pytest.mark.parametrize("model_type,config_overrides", _VL_MODEL_PARAMS)
 class TestBuildVLGraph:
     """Verify vision-language models build valid multi-model ONNX packages."""
+
+    @pytest.fixture(autouse=True)
+    def sparse_dispatch(self, model_type):
+        if model_type == "qwen3_5_moe_vl":
+            with (
+                override_flags(experimental_opset29=True),
+                build_context(ep_registry.require("onnx-standard")),
+            ):
+                yield
+        else:
+            yield
 
     def test_package_builds(self, model_type: str, config_overrides: dict):
         """Build a VL model and verify it produces the expected sub-models."""
