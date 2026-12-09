@@ -222,7 +222,7 @@ def _write_kimi_k3_gguf(
 
 
 def _kimi_k3_reference(
-    tensors: dict[str, np.ndarray], input_ids: np.ndarray
+    tensors: dict[str, np.ndarray], input_ids: np.ndarray, *, low_rank_norm_eps: float = 1e-6
 ) -> tuple[np.ndarray, np.ndarray]:
     """Reduced direct implementation of the pinned K3 equations for two layers."""
 
@@ -257,8 +257,8 @@ def _kimi_k3_reference(
         return np.sum(values * probabilities[..., None], axis=2)
 
     def causal_conv(x: np.ndarray, name: str) -> np.ndarray:
-        # GGUF stores K3 depthwise kernels as [1, channels, 1, kernel].
-        weight = tensors[name][0, :, 0, :]
+        # Channel/kernel order is unchanged by K3.1's alternate singleton placement.
+        weight = tensors[name].reshape(-1, 4)
         padded = np.pad(x.transpose(0, 2, 1), ((0, 0), (0, 0), (3, 0)))
         output = np.empty_like(x)
         for token in range(x.shape[1]):
@@ -321,12 +321,12 @@ def _kimi_k3_reference(
         rms(
             linear(normed, "blk.1.attn_q_a.weight"),
             "blk.1.attn_q_a_norm.weight",
-            1e-6,
+            low_rank_norm_eps,
         ),
         "blk.1.attn_q_b.weight",
     ).reshape(1, 2, 2, 48)
     kv = linear(normed, "blk.1.attn_kv_a_mqa.weight")
-    compressed = rms(kv[..., :32], "blk.1.attn_kv_a_norm.weight", 1e-6)
+    compressed = rms(kv[..., :32], "blk.1.attn_kv_a_norm.weight", low_rank_norm_eps)
     extra = np.broadcast_to(kv[..., 32:][:, :, None, :], (1, 2, 2, 16))
     key_nope = np.einsum("btk,hkn->bthn", compressed, tensors["blk.1.attn_k_b.weight"])
     key = np.concatenate((key_nope, extra), axis=-1)

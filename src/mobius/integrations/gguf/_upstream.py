@@ -6,9 +6,9 @@
 The JSON payload in ``_upstream_data/llamacpp_pin.json`` was extracted
 mechanically from llama.cpp at commit
 ``8d9af256337d1a501250f9bbf4c0859a654bddd6``: 147 real ``llm_arch`` entries and
-all 43 ``ggml_type`` slots. One newer artifact-owned architecture,
-``qwen4exp``, is pinned separately to the exact Unsloth GGUF revision that
-introduced it; keeping that extension explicit avoids pretending it existed at
+all 43 ``ggml_type`` slots. Two newer artifact-owned architectures,
+``qwen4exp`` and ``kimi-k31``, have separate immutable source pins.
+Keeping those extensions explicit avoids pretending they existed at
 the older llama.cpp census commit.
 
 This data exists to make coverage *measurable*, not to make claims. Nothing
@@ -54,7 +54,11 @@ EXTERNAL_ARCHITECTURE_PINS = {
         "unsloth/Qwen3.8-Flash-Next-GGUF@d3bc75ee6ccef3efc1e228ec00a6cc2cdb1e2249;"
         "unsloth/Qwen4-35B-A3B-GGUF@3ef64303abd0e81681d257437fc35d1ab0d49519;"
         "llama.cpp@59b716523f1ba73be12a9f0f51eb4c072b7fa523"
-    )
+    ),
+    "kimi-k31": (
+        "KarLexAI/Kimi-K3.1-Pro-GGUF@0f362b9a0f7072f21571972189142a9ad219811b;"
+        "llama.cpp@98c7da3730c48714ded9bb79cc74da276cebf0a0"
+    ),
 }
 
 _DATA_PACKAGE = "mobius.integrations.gguf._upstream_data"
@@ -286,6 +290,31 @@ def upstream_architectures() -> dict[str, UpstreamArchitecture]:
             "hyper_connection.count",
             "hyper_connection.low_rank",
             "ple.layers",
+        ),
+    )
+    architectures["kimi-k31"] = dataclasses.replace(
+        architectures["kimi-k3"],
+        gguf_arch="kimi-k31",
+        tensor_names=(
+            *architectures["kimi-k3"].tensor_names,
+            "blk.{bid}.indexer.attn_q_b.weight",
+            "blk.{bid}.indexer.attn_k.weight",
+            "blk.{bid}.indexer.k_norm.weight",
+            "blk.{bid}.indexer.k_norm.bias",
+            "blk.{bid}.indexer.proj.weight",
+        ),
+        loader_source=EXTERNAL_ARCHITECTURE_PINS["kimi-k31"],
+        tensor_closure_status="pinned K3.1 NoPE DSA and inherited KDA/latent-SiTU closure",
+        required_metadata=(
+            *architectures["kimi-k3"].required_metadata,
+            "attention.indexer.head_count",
+            "attention.indexer.key_length",
+            "attention.indexer.top_k",
+        ),
+        optional_metadata=(
+            *architectures["kimi-k3"].optional_metadata,
+            "attention.layer_norm_epsilon",
+            "attention.indexer.types",
         ),
     )
     return architectures

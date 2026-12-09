@@ -44,6 +44,7 @@ from mobius._configs import (
     HyV3Config,
     JambaConfig,
     KimiK3Config,
+    KimiK31Config,
     KimiLinearConfig,
     Lfm2MoeConfig,
     Mamba2Config,
@@ -339,6 +340,7 @@ _KEY_MAP_TABLES: MappingProxyType[str, dict[str, str]] = MappingProxyType(
         "minimax": _MINIMAX_KEY_MAP,
         "kimi_linear": _KIMI_LINEAR_KEY_MAP,
         "kimi_k3": _KIMI_K3_KEY_MAP,
+        "kimi_k31": _KIMI_K3_KEY_MAP,
         "minicpm": _MINICPM_KEY_MAP,
         "minicpm3": _MINICPM3_KEY_MAP,
         "conventional_shared_moe": _CONVENTIONAL_SHARED_MOE_KEY_MAP,
@@ -527,6 +529,7 @@ def _derive_hybrid_layout(
         "plamo2",
         "kimi-linear",
         "kimi-k3",
+        "kimi-k31",
     }:
         raw_kv_heads = metadata.get(f"{gguf_arch}.attention.head_count_kv")
         if not isinstance(raw_kv_heads, (list, tuple, np.ndarray)):
@@ -552,6 +555,7 @@ def _derive_hybrid_layout(
             "plamo2": "mamba",
             "kimi-linear": "kimi_linear_attention",
             "kimi-k3": "kimi_k3_attention",
+            "kimi-k31": "kimi_k3_attention",
         }[gguf_arch]
         return (
             trunk_layers,
@@ -4615,6 +4619,27 @@ def _kimi_k3_postprocess(
     return KimiK3Config(**fields)
 
 
+def _kimi_k31_postprocess(
+    config: ArchitectureConfig,
+    metadata: dict[str, Any],
+    model: Any,
+) -> KimiK31Config:
+    base = _kimi_k3_postprocess(config, metadata, model)
+    arch = model.architecture
+    fields = _shallow_fields(base)
+    fields.update(
+        model_type="kimi_k31",
+        use_dsa=True,
+        index_n_heads=int(metadata[f"{arch}.attention.indexer.head_count"]),
+        index_head_dim=int(metadata[f"{arch}.attention.indexer.key_length"]),
+        index_topk=int(metadata[f"{arch}.attention.indexer.top_k"]),
+        index_topk_freq=1,
+        index_skip_topk_offset=1,
+        indexer_norm_eps=float(metadata.get(f"{arch}.attention.layer_norm_epsilon", 1e-5)),
+    )
+    return KimiK31Config(**fields)
+
+
 def _bert_encoder_postprocess(
     config: ArchitectureConfig,
     metadata: dict[str, Any],
@@ -5404,6 +5429,7 @@ _CONFIG_POSTPROCESSORS: dict[str, Any] = {
     "glm_dsa": _glm_dsa_postprocess,
     "kimi_linear": _kimi_linear_postprocess,
     "kimi_k3": _kimi_k3_postprocess,
+    "kimi_k31": _kimi_k31_postprocess,
     "minicpm": _minicpm_postprocess,
     "minicpm3": _minicpm3_postprocess,
     "qwen4exp": _qwen4exp_postprocess,

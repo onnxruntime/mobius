@@ -859,6 +859,14 @@ _RECURRENT_SUFFIXES["kimi-k3"] = {
 del _RECURRENT_SUFFIXES["kimi-k3"]["blk.{bid}.ssm_g_a"]
 del _RECURRENT_SUFFIXES["kimi-k3"]["blk.{bid}.ssm_g_b"]
 
+_RECURRENT_SUFFIXES["kimi-k31"] = {
+    **_RECURRENT_SUFFIXES["kimi-k3"],
+    "blk.{bid}.indexer.attn_q_b": _PROJECTION,
+    "blk.{bid}.indexer.attn_k": _PROJECTION,
+    "blk.{bid}.indexer.k_norm": frozenset({".weight", ".bias"}),
+    "blk.{bid}.indexer.proj": _PROJECTION,
+}
+
 _DENSE_DIFFUSION_SUFFIXES = {
     "token_embd": _WEIGHT,
     "output": _PROJECTION,
@@ -1354,6 +1362,14 @@ _KIMI_K3_MAPPING: dict[str, str] = {
 del _KIMI_K3_MAPPING["blk.{bid}.ssm_g_a"]
 del _KIMI_K3_MAPPING["blk.{bid}.ssm_g_b"]
 
+_KIMI_K31_MAPPING: dict[str, str] = {
+    **_KIMI_K3_MAPPING,
+    "blk.{bid}.indexer.attn_q_b": "model.layers.{bid}.self_attn.indexer.wq_b",
+    "blk.{bid}.indexer.attn_k": "model.layers.{bid}.self_attn.indexer.wk",
+    "blk.{bid}.indexer.k_norm": "model.layers.{bid}.self_attn.indexer.k_norm",
+    "blk.{bid}.indexer.proj": "model.layers.{bid}.self_attn.indexer.weights_proj",
+}
+
 _GLM_DSA_MAPPING: dict[str, str] = {
     "token_embd": "model.embed_tokens",
     "output": "lm_head",
@@ -1548,6 +1564,7 @@ _MAPPING_TABLES: MappingProxyType[str, dict[str, str]] = MappingProxyType(
         "mistral4": _MISTRAL4_MAPPING,
         "kimi_linear": _KIMI_LINEAR_MAPPING,
         "kimi_k3": _KIMI_K3_MAPPING,
+        "kimi_k31": _KIMI_K31_MAPPING,
         "glm_dsa": _GLM_DSA_MAPPING,
         "minicpm3": _MINICPM3_MAPPING,
     }

@@ -617,6 +617,25 @@ def _process_kimi_k3(
     return state_dict
 
 
+def _process_kimi_k31(
+    state_dict: dict[str, torch.Tensor],
+    config: Any,
+) -> dict[str, torch.Tensor]:
+    # K3.1's packed-only path consumes the preflight-validated negative decay directly.
+    decay = {name: tensor for name, tensor in state_dict.items() if name.endswith(".A_log")}
+    layout = {name: tensor for name, tensor in state_dict.items() if name not in decay}
+    for name, tensor in layout.items():
+        if (
+            name.endswith((".q_conv1d.weight", ".k_conv1d.weight", ".v_conv1d.weight"))
+            and tensor.dim() == 3
+            and tensor.shape[1] == 1
+        ):
+            layout[name] = tensor.reshape(1, tensor.shape[0], tensor.shape[2])
+    converted = _process_kimi_k3(layout, config)
+    converted.update(decay)
+    return converted
+
+
 def _process_granitehybrid(
     state_dict: dict[str, torch.Tensor],
     config: Any,
@@ -760,6 +779,7 @@ _PROCESSOR_IMPLS: dict[str, Any] = {
     "mistral4": _process_mistral4,
     "kimi_linear": _process_kimi_linear,
     "kimi_k3": _process_kimi_k3,
+    "kimi_k31": _process_kimi_k31,
     "bloom": _process_bloom,
     "xverse": _process_xverse,
 }
@@ -772,6 +792,7 @@ _PROCESSOR_IMPLS: dict[str, Any] = {
 PACKED_SAFE_PROCESSORS = frozenset(
     {
         "kimi_k3",
+        "kimi_k31",
         "kimi_linear",
         "llama",
         "mamba",

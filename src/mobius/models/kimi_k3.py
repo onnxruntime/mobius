@@ -207,10 +207,7 @@ class KimiK3DeltaAttention(nn.Module):
             op.Cast(self.f_b_proj(op, self.f_a_proj(op, x)), to=ir.DataType.FLOAT),
             op.Cast(self.dt_bias, to=ir.DataType.FLOAT),
         )
-        a = op.Reshape(
-            op.Exp(op.Cast(self.A_log, to=ir.DataType.FLOAT)),
-            [1, 1, self._heads, 1],
-        )
+        a = op.Reshape(self._decay_scale(op), [1, 1, self._heads, 1])
         decay = op.Reshape(z, head_shape)
         decay = op.Neg(op.Mul(float(self._lower_bound), op.Sigmoid(op.Mul(a, decay))))
         decay = op.Mul(op.Reshape(decay, [0, 0, self._projection_size]), current_mask_float)
@@ -241,6 +238,9 @@ class KimiK3DeltaAttention(nn.Module):
             present_v,
             present_recurrent,
         )
+
+    def _decay_scale(self, op: OpBuilder) -> ir.Value:
+        return op.Exp(op.Cast(self.A_log, to=ir.DataType.FLOAT))
 
 
 class KimiK3MLAAttention(nn.Module):
@@ -403,7 +403,7 @@ class _KimiK3LatentMoE(nn.Module):
         linear_class = linear_class or Linear
         assert config.routed_expert_hidden_size is not None
         assert config.moe_intermediate_size is not None
-        self.moe = _KimiK3RoutedMoE(config, linear_class)
+        self.moe: nn.Module = _KimiK3RoutedMoE(config, linear_class)
         self.routed_down_proj = linear_class(
             config.hidden_size, config.routed_expert_hidden_size, bias=False
         )
@@ -439,6 +439,7 @@ class KimiK3DecoderLayer(nn.Module):
             if self._is_kda
             else KimiK3MLAAttention(config, linear_class)
         )
+        self.mlp: _SiTUMLP | None
         if layer_idx == 0:
             self.mlp = _SiTUMLP(
                 config.hidden_size,
