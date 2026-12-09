@@ -106,6 +106,9 @@ __all__ = [
     "GroupedGatedSharedMoELayer",
     "GroupedMoELayer",
     "GroupedUngatedSharedMoELayer",
+    "grouped_expert_slots",
+    "grouped_linear",
+    "mix_expert_slots",
     "OffsetRMSNorm",
     "PatchEmbed",
     "PatchEmbedding",
@@ -316,6 +319,9 @@ from mobius.components._moe import (
     SoftmaxTopKGate,
     SparseMixerGate,
     TopKGate,
+    grouped_expert_slots,
+    grouped_linear,
+    mix_expert_slots,
 )
 from mobius.components._multimodal import (
     Cosmos3EdgeMultiModalProjector as Cosmos3EdgeMultiModalProjector,

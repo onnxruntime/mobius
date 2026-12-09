@@ -393,23 +393,30 @@ def test_assess_sparse_moe_allows_int4_moe():
     assert warnings == []
 
 
-@pytest.mark.parametrize("quantization", [None, "IQ2_XXS"])
-def test_assess_sparse_moe_rejects_every_nemotron_h_quantized_route(quantization):
+def test_assess_sparse_moe_rejects_nemotron_h_iq2_xxs():
     ok, blockers, warnings = _assess_sparse_moe(
         architecture="nemotron_h_moe",
         model_type="nemotron_h",
         num_experts=None,
-        quantization=quantization,
+        quantization="IQ2_XXS",
         source="pinned/nemotron-h.gguf",
     )
     assert ok is False
     assert len(blockers) == 1
     assert "exposes ReLU rather than ReLU2" in blockers[0]
-    assert "no proven IQ2_XXS packer/kernel path" in blockers[0]
-    assert "separate router_probs/router_weights can represent" in blockers[0]
-    assert "are not incompatibilities" in blockers[0]
-    assert "no compatible standard grouped lowering" in blockers[0]
+    assert "cannot preserve GGUF IQ2_XXS expert storage" in blockers[0]
     assert warnings == []
+
+
+@pytest.mark.parametrize("quantization", [None, "F32", "F16", "BF16"])
+def test_assess_sparse_moe_allows_floating_nemotron_h(quantization):
+    assert _assess_sparse_moe(
+        architecture="nemotron_h_moe",
+        model_type="nemotron_h",
+        num_experts=None,
+        quantization=quantization,
+        source="nemotron-h.gguf",
+    ) == (True, [], [])
 
 
 def test_assess_sparse_moe_does_not_misclassify_dense_nemotron_h():

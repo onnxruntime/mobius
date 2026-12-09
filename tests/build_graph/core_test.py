@@ -48,9 +48,7 @@ _ENCODER_MODEL_PARAMS = _make_params(ENCODER_CONFIGS)
 _SEQ2SEQ_MODEL_PARAMS = _make_params(SEQ2SEQ_CONFIGS)
 _VISION_MODEL_PARAMS = _make_params(VISION_CONFIGS)
 _DETECTION_MODEL_PARAMS = _make_params(DETECTION_CONFIGS)
-_UNSUPPORTED_ROUTED_FIXTURES = {
-    "deepseek_v4",
-    "gpt_oss",
+_GROUPED_ROUTED_FIXTURES = {
     "grovemoe_gguf",
     "jetmoe",
     "kimi_k3",
@@ -61,8 +59,8 @@ _UNSUPPORTED_ROUTED_FIXTURES = {
 }
 
 
-def _rejects_routed_fixture(model_type, config_overrides):
-    return model_type in _UNSUPPORTED_ROUTED_FIXTURES or (
+def _requires_grouped_fixture(model_type, config_overrides):
+    return model_type in _GROUPED_ROUTED_FIXTURES or (
         model_type == "nemotron_h" and "moe" in config_overrides["layer_types"]
     )
 
@@ -76,7 +74,8 @@ class TestBuildGraph:
         config = _base_config(**config_overrides)
         module = registry.get(model_type)(config)
         if (
-            _rejects_routed_fixture(model_type, config_overrides)
+            _requires_grouped_fixture(model_type, config_overrides)
+            or model_type == "gpt_oss"
             or any(isinstance(child, MoELayer) for _, child in module.named_modules())
             or model_type in {"granitemoehybrid", "qwen3_next_hybrid"}
         ):
@@ -95,12 +94,15 @@ class TestBuildGraph:
         module = model_cls(config)
         task_name = _default_task_for_model(model_type)
         task = get_task(task_name)
-        if _rejects_routed_fixture(model_type, config_overrides):
+        if model_type == "gpt_oss":
             with pytest.raises(SparseMoEExportError, match="Sparse MoE export unavailable"):
                 task.build(module, config)
             return
         pkg = task.build(module, config)
         model = pkg["model"]
+        if _requires_grouped_fixture(model_type, config_overrides):
+            assert model.graph.opset_imports[""] == 29
+            assert any(node.op_type == "GroupedMatMul" for node in model.graph)
 
         # Basic structure checks
         assert model.graph is not None
@@ -173,7 +175,7 @@ class TestBuildGraph:
 
     def test_graph_has_initializers(self, model_type: str, config_overrides: dict):
         """Verify the graph has initializers (parameters) even without weight values."""
-        if _rejects_routed_fixture(model_type, config_overrides):
+        if model_type == "gpt_oss":
             pytest.skip("No graph to inspect; covered by the typed export rejection.")
         config = _base_config(**config_overrides)
         model_cls = registry.get(model_type)
@@ -206,7 +208,7 @@ class TestBuildGraph:
 
     def test_onnx_checker_passes(self, model_type: str, config_overrides: dict):
         """Run the ONNX CheckerPass to catch attribute/shape/type errors."""
-        if _rejects_routed_fixture(model_type, config_overrides):
+        if model_type == "gpt_oss":
             pytest.skip("No graph to inspect; covered by the typed export rejection.")
         config = _base_config(**config_overrides)
         model_cls = registry.get(model_type)
@@ -217,7 +219,7 @@ class TestBuildGraph:
 
     def test_outputs_have_shapes_and_dtypes(self, model_type: str, config_overrides: dict):
         """Verify shape inference populates all output shapes and dtypes."""
-        if _rejects_routed_fixture(model_type, config_overrides):
+        if model_type == "gpt_oss":
             pytest.skip("No graph to inspect; covered by the typed export rejection.")
         config = _base_config(**config_overrides)
         model_cls = registry.get(model_type)
@@ -301,12 +303,10 @@ class TestBuildEncoderGraph:
         module = model_cls(config)
         task_name = _default_task_for_model(model_type)
         task = get_task(task_name)
-        if model_type == "nomic_bert_moe_gguf":
-            with pytest.raises(SparseMoEExportError, match="ordinary unquantized MLP experts"):
-                task.build(module, config)
-            return
         pkg = task.build(module, config)
         model = pkg["model"]
+        if model_type == "nomic_bert_moe_gguf":
+            assert sum(node.op_type == "GroupedMatMul" for node in model.graph) >= 2
 
         assert model.graph is not None
         input_names = {inp.name for inp in model.graph.inputs}
@@ -321,8 +321,6 @@ class TestBuildEncoderGraph:
         assert not any(n.startswith("present.") for n in output_names)
 
     def test_graph_has_initializers(self, model_type: str, config_overrides: dict):
-        if model_type == "nomic_bert_moe_gguf":
-            pytest.skip("NomicBERT-MoE's non-gated experts have no sparse export route")
         config = _base_config(**config_overrides)
         model_cls = registry.get(model_type)
         module = model_cls(config)
@@ -348,8 +346,6 @@ class TestBuildEncoderGraph:
 
     def test_onnx_checker_passes(self, model_type: str, config_overrides: dict):
         """Run the ONNX CheckerPass to catch attribute/shape/type errors."""
-        if model_type == "nomic_bert_moe_gguf":
-            pytest.skip("NomicBERT-MoE's non-gated experts have no sparse export route")
         config = _base_config(**config_overrides)
         model_cls = registry.get(model_type)
         module = model_cls(config)
@@ -359,8 +355,6 @@ class TestBuildEncoderGraph:
 
     def test_outputs_have_shapes_and_dtypes(self, model_type: str, config_overrides: dict):
         """Verify shape inference populates all output shapes and dtypes."""
-        if model_type == "nomic_bert_moe_gguf":
-            pytest.skip("NomicBERT-MoE's non-gated experts have no sparse export route")
         config = _base_config(**config_overrides)
         model_cls = registry.get(model_type)
         module = model_cls(config)

@@ -306,16 +306,12 @@ def _assess_sparse_moe(
     if not is_nemotron_h_moe and not _is_moe(model_type, num_experts):
         return True, [], []
 
-    if is_nemotron_h_moe:
+    if is_nemotron_h_moe and (quantization or "").upper() == "IQ2_XXS":
         blocker = (
             f"{_SPARSE_MOE_BLOCKER}{source} uses ReLU2 routed experts, but ORT "
-            "1.29 com.microsoft::MoE/QMoE exposes ReLU rather than ReLU2. QMoE also "
-            "does not support GGUF IQ2_XXS storage, and Mobius has no proven IQ2_XXS "
-            "packer/kernel path. QMoE's separate router_probs/router_weights can "
-            "represent correction-biased selection with unbiased sigmoid mixing; "
-            "shared experts and optional latent projections can surround the fused op "
-            "and are not incompatibilities. This architecture has no compatible "
-            "standard grouped lowering."
+            "com.microsoft::MoE/QMoE exposes ReLU rather than ReLU2. Standard "
+            "opset-29 grouped dispatch supports floating ReLU2 experts, but "
+            "DequantizePacked-29 cannot preserve GGUF IQ2_XXS expert storage."
         )
         return False, [blocker], []
 

@@ -14,7 +14,7 @@ from onnx_ir import tensor_adapters
 from onnxscript import OpBuilder, nn
 
 from mobius._configs import ArchitectureConfig, GrokGGUFConfig, GroveMoEGGUFConfig
-from mobius._moe_policy import unsupported_moe
+from mobius._moe_policy import require_grouped_moe
 from mobius._weight_utils import (
     WeightTransform,
     is_packed_quant_key,
@@ -33,7 +33,9 @@ from mobius.components import (
     RMSNormBias,
     SparseMixerGate,
     create_attention_bias,
+    grouped_expert_slots,
     initialize_rope,
+    mix_expert_slots,
 )
 from mobius.components._attention import StaticCacheState, _apply_attention
 from mobius.components._moe import MLP, SigmoidTopKGate, SoftmaxTopKGate
@@ -721,10 +723,13 @@ class GroveMoEBlock(nn.Module):
         hidden_states: ir.Value,
         routing_weights: ir.Value,
         selected_experts: ir.Value,
+        top_k: int,
     ) -> ir.Value:
-        raise unsupported_moe("GroveMoE has no qualified sparse lowering for its dual banks.")
+        slots = grouped_expert_slots(op, experts, hidden_states, selected_experts, top_k)
+        return mix_expert_slots(op, slots, routing_weights, hidden_states, top_k)
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value) -> ir.Value:
+        require_grouped_moe()
         router_logits = self.gate(op, hidden_states)  # (B, S, E)
         routing_probs = op.Softmax(router_logits, axis=-1)
         selection_probs = op.Sigmoid(router_logits)
@@ -745,6 +750,7 @@ class GroveMoEBlock(nn.Module):
             hidden_states,
             routing_weights,
             selected_experts,
+            self._top_k,
         )
 
         # The pinned graph recomputes top-k, maps e -> trunc(e / group_size),
@@ -773,6 +779,7 @@ class GroveMoEBlock(nn.Module):
             main_output,
             chunk_weights,
             chunk_experts,
+            self._chunk_top_k,
         )
         return op.Add(
             main_output,

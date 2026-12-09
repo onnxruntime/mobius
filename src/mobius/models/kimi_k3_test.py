@@ -155,12 +155,12 @@ def test_model_has_attention_residual_latent_moe_and_untied_head() -> None:
     assert model.lm_head.weight is not model.model.embed_tokens.weight
 
 
-def test_latent_routed_experts_reject_even_with_opset29() -> None:
+def test_latent_routed_experts_require_opset29() -> None:
     config = _config()
     with (
-        override_flags(experimental_opset29=True),
+        override_flags(experimental_opset29=False),
         build_context(ep_registry.require("onnx-standard")),
-        pytest.raises(SparseMoEExportError, match="latent SiTU experts"),
+        pytest.raises(SparseMoEExportError, match="experimental_opset29"),
     ):
         KimiK3CausalLMTask().build(KimiK3CausalLMModel(config), config)
 

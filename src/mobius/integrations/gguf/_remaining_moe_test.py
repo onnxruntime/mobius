@@ -12,12 +12,16 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import onnx
 import onnx_ir as ir
 import pytest
 import torch
 from torch.nn import functional
 
+from mobius._build_context import build_context
 from mobius._configs import ArchitectureConfig, GrokGGUFConfig, GroveMoEGGUFConfig
+from mobius._execution_providers import ep_registry
+from mobius._flags import override_flags
 from mobius._registry import registry
 from mobius._testing import create_test_builder, create_test_input
 from mobius._testing.ort_inference import OnnxModelSession
@@ -38,6 +42,9 @@ from mobius.models.moe import (
 from mobius.tasks import CausalLMTask
 
 _HIDDEN = 8
+_requires_grouped_schema = pytest.mark.skipif(
+    not onnx.defs.has("GroupedMatMul", 29), reason="requires opset 29"
+)
 _DENSE = 12
 _EXPERT_WIDTH = 6
 _CHUNK_WIDTH = 4
@@ -398,7 +405,11 @@ def test_exact_tensor_closure_config_and_graph(architecture: str) -> None:
     config = gguf_to_config(source)
     spec = get_arch_spec(architecture)
     module = registry.get(spec.module_type)(config)
-    graph = CausalLMTask().build(module, config)["model"].graph
+    with (
+        override_flags(experimental_opset29=True),
+        build_context(ep_registry.require("onnx-standard")),
+    ):
+        graph = CausalLMTask().build(module, config)["model"].graph
 
     mapped = {
         map_gguf_to_hf_names(name, architecture)
@@ -444,12 +455,17 @@ def test_grok_forward_preserves_optional_base_outputs() -> None:
         output_final_hidden_state=True,
     )
     module = registry.get(get_arch_spec("grok").module_type)(config)
-    graph = CausalLMTask().build(module, config)["model"].graph
+    with (
+        override_flags(experimental_opset29=True),
+        build_context(ep_registry.require("onnx-standard")),
+    ):
+        graph = CausalLMTask().build(module, config)["model"].graph
     assert "mtp_seed" in {output.name for output in graph.outputs}
 
 
 def _run_synthetic_package(package) -> np.ndarray:
-    session = OnnxModelSession(package["model"], device="cpu")
+    from onnx.reference import ReferenceEvaluator
+
     feeds = {
         "input_ids": np.array([[1, 2]], dtype=np.int64),
         "attention_mask": np.ones((1, 2), dtype=np.int64),
@@ -459,25 +475,31 @@ def _run_synthetic_package(package) -> np.ndarray:
         shape = (1, _KV_HEADS, 0, _HEAD_DIM)
         feeds[f"past_key_values.{layer}.key"] = np.empty(shape, dtype=np.float32)
         feeds[f"past_key_values.{layer}.value"] = np.empty(shape, dtype=np.float32)
-    try:
-        return session.run(feeds)["logits"]
-    finally:
-        session.close()
+    return ReferenceEvaluator(ir.serde.serialize_model(package["model"])).run(
+        ["logits"], feeds
+    )[0]
 
 
 @pytest.mark.parametrize("architecture", ["grok", "grovemoe", "hunyuan-moe"])
+@pytest.mark.opset29
+@_requires_grouped_schema
 def test_synthetic_gguf_build_executes_end_to_end(
     architecture: str,
     tmp_path: Path,
 ) -> None:
     path = tmp_path / f"{architecture}.gguf"
     _write_fixture(path, architecture)
-    package = build_from_gguf(path, keep_quantized=False)
+    with override_flags(experimental_opset29=True):
+        package = build_from_gguf(
+            path, keep_quantized=False, execution_provider="onnx-standard"
+        )
     logits = _run_synthetic_package(package)
     assert logits.shape == (1, 2, _VOCAB)
     assert np.isfinite(logits).all()
 
 
+@pytest.mark.opset29
+@_requires_grouped_schema
 def test_grok_ungated_dense_ffn_builds_applies_weights_and_executes(
     tmp_path: Path,
 ) -> None:
@@ -491,7 +513,10 @@ def test_grok_ungated_dense_ffn_builds_applies_weights_and_executes(
 
     path = tmp_path / "grok-ungated-dense.gguf"
     _write_fixture(path, "grok", source=source)
-    package = build_from_gguf(path, keep_quantized=False)
+    with override_flags(experimental_opset29=True):
+        package = build_from_gguf(
+            path, keep_quantized=False, execution_provider="onnx-standard"
+        )
     initializers = package["model"].graph.initializers
     for layer in range(_LAYERS):
         prefix = f"model.layers.{layer}.residual_mlp."
@@ -682,7 +707,11 @@ def test_grok_yarn_defaults_and_fingerprint_isolation() -> None:
     )
 
 
+@pytest.mark.opset29
+@_requires_grouped_schema
 def test_grok_decoder_matches_pinned_synthetic_reference() -> None:
+    from onnx.reference import ReferenceEvaluator
+
     parsed = gguf_to_config(_fixture("grok"))
     assert isinstance(parsed, GrokGGUFConfig)
     config = dataclasses.replace(
@@ -707,10 +736,15 @@ def test_grok_decoder_matches_pinned_synthetic_reference() -> None:
     layer = GrokGGUFDecoderLayer(config)
     builder, op, graph = create_test_builder()
     hidden = create_test_input(builder, "hidden", [1, 2, 4])
-    output, _ = layer(op, hidden, None, None, None)
+    with (
+        override_flags(experimental_opset29=True),
+        build_context(ep_registry.require("onnx-standard")),
+    ):
+        output, _ = layer(op, hidden, None, None, None)
     output.name = "output"
     graph.outputs.append(output)
-    model = ir.Model(graph, ir_version=10)
+    graph.opset_imports[""] = 29
+    model = ir.Model(graph, ir_version=11)
     weights = _fill_parameters(layer, model, seed=11)
     hidden_value = torch.tensor(
         [[[0.3, -0.2, 0.4, 0.7], [-0.5, 0.8, 0.1, -0.4]]],
@@ -765,15 +799,17 @@ def test_grok_decoder_matches_pinned_synthetic_reference() -> None:
     )
     expected = ffn_input + ffn_output
 
-    session = OnnxModelSession(model, device="cpu")
-    try:
-        actual = session.run({"hidden": hidden_value.numpy()})["output"]
-    finally:
-        session.close()
+    actual = ReferenceEvaluator(ir.serde.serialize_model(model)).run(
+        ["output"], {"hidden": hidden_value.numpy()}
+    )[0]
     np.testing.assert_allclose(actual, expected.numpy(), rtol=1e-4, atol=1e-4)
 
 
-def test_grovemoe_block_matches_pinned_two_bank_reference() -> None:
+@pytest.mark.opset29
+@_requires_grouped_schema
+def test_grovemoe_block_matches_pinned_two_bank_reference(tmp_path) -> None:
+    from onnx.reference import ReferenceEvaluator
+
     config = GroveMoEGGUFConfig(
         hidden_size=4,
         intermediate_size=6,
@@ -788,10 +824,17 @@ def test_grovemoe_block_matches_pinned_two_bank_reference() -> None:
     block = GroveMoEBlock(config)
     builder, op, graph = create_test_builder()
     hidden = create_test_input(builder, "hidden", [1, 2, 4])
-    output = block(op, hidden)
+    with (
+        override_flags(experimental_opset29=True),
+        build_context(ep_registry.require("onnx-standard")),
+    ):
+        output = block(op, hidden)
     output.name = "output"
+    output.type = hidden.type
+    output.shape = hidden.shape
     graph.outputs.append(output)
-    model = ir.Model(graph, ir_version=10)
+    graph.opset_imports[""] = 29
+    model = ir.Model(graph, ir_version=11)
     weights = _fill_parameters(block, model, seed=17)
     hidden_value = torch.tensor(
         [[[0.4, -0.3, 0.8, 0.1], [-0.2, 0.7, -0.5, 0.6]]],
@@ -816,6 +859,7 @@ def test_grovemoe_block_matches_pinned_two_bank_reference() -> None:
 
     chunk_source = torch.topk(torch.sigmoid(logits), 2, dim=-1).indices
     chunk_selected = (chunk_source.float() * 0.5).to(torch.int64)
+    assert (chunk_selected[..., 0] == chunk_selected[..., 1]).any()
     chunk_weights = probabilities.gather(-1, chunk_selected)
     chunk_weights /= chunk_weights.sum(dim=-1, keepdim=True).clamp_min(6.103515625e-5)
     chunk = torch.zeros_like(main)
@@ -830,11 +874,10 @@ def test_grovemoe_block_matches_pinned_two_bank_reference() -> None:
         chunk += expert_output * weight
     expected = main + 0.2 * chunk
 
-    session = OnnxModelSession(model, device="cpu")
-    try:
-        actual = session.run({"hidden": hidden_value.numpy()})["output"]
-    finally:
-        session.close()
+    path = tmp_path / "grove.onnx"
+    ir.save(model, path)
+    onnx.checker.check_model(str(path), full_check=True)
+    actual = ReferenceEvaluator(str(path)).run(None, {"hidden": hidden_value.numpy()})[0]
     np.testing.assert_allclose(actual, expected.numpy(), rtol=1e-5, atol=1e-5)
 
 

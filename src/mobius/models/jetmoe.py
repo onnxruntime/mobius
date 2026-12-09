@@ -5,7 +5,7 @@
 
 JetMoE uses expert-routed Q and O projections with shared KV, called
 Mixture-of-Attention (MoA). Each of the top_k expert slots produces a
-separate Q by conditionally accumulating per-expert input_linear projections,
+separate Q using the selected expert's projection,
 then runs standard GQA attention, and applies the O projection from the same
 selected expert scaled by the routing gate.
 
@@ -23,15 +23,19 @@ import torch
 from onnxscript import OpBuilder, nn
 
 from mobius._configs import ArchitectureConfig
-from mobius._moe_policy import unsupported_moe
+from mobius._moe_policy import require_grouped_moe
 from mobius.components import (
     Embedding,
     Linear,
     MoELayer,
     RMSNorm,
+    apply_rotary_pos_emb,
     create_attention_bias,
+    grouped_linear,
     initialize_rope,
+    mix_expert_slots,
 )
+from mobius.components._attention import _apply_attention
 from mobius.models.base import CausalLMModel
 
 if TYPE_CHECKING:
@@ -135,7 +139,53 @@ class _JetMoeAttention(nn.Module):
         Returns:
             tuple[ir.Value, tuple]: (output [bsz, seq, hidden], (present_key, present_value))
         """
-        raise unsupported_moe("JetMoE routed attention has no qualified sparse lowering.")
+        require_grouped_moe()
+        weights, selected = self.router(op, hidden_states)
+        ids = op.Reshape(selected, [-1, self.top_k])
+        batch_seq = op.Shape(hidden_states, end=2)
+        query = grouped_linear(
+            op, self.q_proj_experts, op.Reshape(hidden_states, [-1, self.hidden_size]), ids
+        )
+        # GQA expects the slots for each shared KV head to be contiguous.
+        query = op.Reshape(
+            query, op.Concat(batch_seq, [self.top_k, self.num_kv_heads, self.head_dim], axis=0)
+        )
+        query = op.Reshape(op.Transpose(query, perm=[0, 1, 3, 2, 4]), [0, 0, -1])
+        key, value = op.Split(
+            self.kv_proj(op, hidden_states), num_outputs=2, axis=-1, _outputs=2
+        )
+        query = apply_rotary_pos_emb(
+            op,
+            query,
+            position_embeddings,
+            num_heads=self.num_q_heads,
+            rotary_embedding_dim=self.head_dim,
+        )
+        key = apply_rotary_pos_emb(
+            op,
+            key,
+            position_embeddings,
+            num_heads=self.num_kv_heads,
+            rotary_embedding_dim=self.head_dim,
+        )
+        attended, present_key, present_value = _apply_attention(
+            op,
+            query,
+            key,
+            value,
+            attention_bias,
+            past_key_value[0] if past_key_value is not None else None,
+            past_key_value[1] if past_key_value is not None else None,
+            num_attention_heads=self.num_q_heads,
+            num_key_value_heads=self.num_kv_heads,
+            scale=self.scale,
+        )
+        attended = op.Reshape(attended, [0, 0, self.num_kv_heads, self.top_k, self.head_dim])
+        rows = op.Reshape(op.Transpose(attended, perm=[0, 1, 3, 2, 4]), [-1, self.q_size])
+        slots = grouped_linear(op, self.o_proj_experts, rows, op.Reshape(ids, [-1, 1]))
+        slots = op.Reshape(slots, [-1, self.top_k, self.hidden_size])
+        output = mix_expert_slots(op, slots, weights, hidden_states, self.top_k)
+        return op.Add(output, self.bias), (present_key, present_value)
 
 
 class _JetMoeMLP(nn.Module):

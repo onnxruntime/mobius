@@ -18,13 +18,14 @@ import torch
 from onnxscript import OpBuilder, nn
 
 from mobius._configs import ArchitectureConfig, LongcatFlashConfig
-from mobius._moe_policy import unsupported_moe
+from mobius._moe_policy import require_grouped_moe
 from mobius.components import (
     MLP,
     Embedding,
     Linear,
     RMSNorm,
     create_attention_bias,
+    grouped_expert_slots,
     initialize_rope,
 )
 from mobius.components._rotary_embedding import apply_rotary_pos_emb
@@ -245,8 +246,34 @@ class _LongcatFlashMoE(nn.Module):
         )
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value):
-        raise unsupported_moe(
-            "LongCat Flash identity experts have no qualified sparse lowering."
+        require_grouped_moe()
+        weights, selected = self.router(op, hidden_states)
+        top_k = self.router.top_k
+        ids = op.Reshape(selected, [-1])
+        width = op.Shape(hidden_states, start=-1)
+        rows = op.Reshape(hidden_states, op.Concat([-1], width, axis=0))
+        real = op.Less(ids, op.Constant(value_int=self.n_routed_experts))
+        # Compact real slots before projecting; identity slots never enter the bank.
+        positions = op.Squeeze(op.NonZero(real), [0])
+        token_ids = op.Div(positions, op.Constant(value_int=top_k))
+        real_rows = op.Gather(rows, token_ids)
+        real_ids = op.Gather(ids, positions)
+        real_output = op.Squeeze(
+            grouped_expert_slots(op, self.experts, real_rows, real_ids, 1), [1]
+        )
+        slot_shape = op.Concat(op.Shape(ids), width, axis=0)
+        slot_rows = op.Reshape(
+            op.Expand(
+                op.Unsqueeze(rows, [1]),
+                op.Concat(op.Shape(rows, end=1), [top_k], width, axis=0),
+            ),
+            slot_shape,
+        )
+        slots = op.ScatterND(slot_rows, op.Unsqueeze(positions, [1]), real_output)
+        weighted = op.Mul(slots, op.CastLike(op.Reshape(weights, [-1, 1]), slots))
+        weighted_slots = op.Reshape(weighted, op.Concat([-1, top_k], width, axis=0))
+        return op.Reshape(
+            op.ReduceSum(weighted_slots, [1], keepdims=False), op.Shape(hidden_states)
         )
 
 

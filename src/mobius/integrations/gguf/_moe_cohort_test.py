@@ -13,7 +13,6 @@ import onnx_ir as ir
 import pytest
 import torch
 
-from mobius import SparseMoEExportError
 from mobius._build_context import build_context
 from mobius._configs import ArchitectureConfig
 from mobius._execution_providers import ep_registry
@@ -565,13 +564,13 @@ def test_cohort_exact_tensor_closure_and_tiny_graph(architecture: str) -> None:
         override_flags(experimental_opset29=True),
         build_context(ep_registry.require("onnx-standard")),
     ):
-        if architecture == "nomic-bert-moe":
-            with pytest.raises(SparseMoEExportError, match="ordinary unquantized MLP experts"):
-                task.build(module, config)
-            return
         graph = task.build(module, config)["model"].graph
     assert not any("com.microsoft" in node.domain for node in graph)
-    assert graph.outputs[0].name == "logits"
+    if architecture == "nomic-bert-moe":
+        assert graph.outputs[0].name == "sentence_embedding"
+        assert sum(node.op_type == "GroupedMatMul" for node in graph) >= 2
+    else:
+        assert graph.outputs[0].name == "logits"
 
 
 @pytest.mark.parametrize(

@@ -12,8 +12,14 @@ import torch
 from onnxscript import OpBuilder, nn
 
 from mobius._configs import ArchitectureConfig, KimiK3Config
-from mobius._moe_policy import unsupported_moe
-from mobius.components import Linear, RMSNorm, create_attention_bias
+from mobius._moe_policy import require_grouped_moe
+from mobius.components import (
+    Linear,
+    RMSNorm,
+    create_attention_bias,
+    grouped_expert_slots,
+    mix_expert_slots,
+)
 from mobius.models.base import (
     CausalLMModel,
     embedding_for_config,
@@ -340,8 +346,17 @@ class _SiTUMLP(nn.Module):
         self._linear_beta = linear_beta
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value):
-        gate = op.Cast(self.gate_proj(op, hidden_states), to=ir.DataType.FLOAT)
-        up = op.Cast(self.up_proj(op, hidden_states), to=ir.DataType.FLOAT)
+        return self.down_proj(
+            op,
+            self.grouped_activation(
+                op, self.gate_proj(op, hidden_states), self.up_proj(op, hidden_states)
+            ),
+        )
+
+    def grouped_activation(self, op: OpBuilder, gate: ir.Value, up: ir.Value) -> ir.Value:
+        dtype_source = up
+        gate = op.Cast(gate, to=ir.DataType.FLOAT)
+        up = op.Cast(up, to=ir.DataType.FLOAT)
         situ = op.Mul(
             op.Mul(
                 self._beta,
@@ -350,8 +365,7 @@ class _SiTUMLP(nn.Module):
             op.Sigmoid(gate),
         )
         up = op.Mul(self._linear_beta, op.Tanh(op.Div(up, self._linear_beta)))
-        activated = op.CastLike(op.Mul(situ, up), hidden_states)
-        return self.down_proj(op, activated)
+        return op.CastLike(op.Mul(situ, up), dtype_source)
 
 
 class _KimiK3RoutedMoE(nn.Module):
@@ -377,7 +391,10 @@ class _KimiK3RoutedMoE(nn.Module):
         )
 
     def forward(self, op: OpBuilder, routing_input: ir.Value, latent: ir.Value) -> ir.Value:
-        raise unsupported_moe("Kimi K3 latent SiTU experts have no qualified sparse lowering.")
+        require_grouped_moe()
+        weights, selected = self.gate(op, routing_input)
+        slots = grouped_expert_slots(op, self.experts, latent, selected, self.gate.top_k)
+        return mix_expert_slots(op, slots, weights, latent, self.gate.top_k)
 
 
 class _KimiK3LatentMoE(nn.Module):

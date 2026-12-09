@@ -42,11 +42,12 @@ all-expert fallback. Compatible [packed INT4 QMoE](qmoe-lowering.md) also
 supports opset-29 selected-expert QDQ on `onnx-standard`.
 Compatible [packed GGUF](api/build_from_gguf.md#original-gguf-external-data-opset-29)
 uses `DequantizePacked-29` over original source bytes.
-Floating routed configurations of DeepSeek V4, GroveMoE, JetMoE, Kimi K3
-and Kimi Linear, LongCat Flash, NemotronH, NomicBERT-MoE, and SmallThinker are rejected:
-their specialized expert or attention paths have no qualified floating
-lowering. Qwen4 Exp also rejects its former opset-24 Scan path on providers
-without qualified native MoE. GPT-OSS requires native packed MXFP4.
+Standard grouped dispatch supports floating DeepSeek V4, GroveMoE (both
+banks), JetMoE (including routed Q/O projections), Kimi K3, Kimi Linear,
+LongCat Flash (identity routes bypass projection), NemotronH, NomicBERT-MoE,
+and SmallThinker. This does not qualify new native kernels or packed formats
+such as NemotronH IQ2_XXS. Qwen4 Exp rejects its former opset-24 Scan path on
+providers without qualified native MoE. GPT-OSS requires native packed MXFP4.
 
 This replaces `com.microsoft::MoE` with two standard `GroupedMatMul-29` calls,
 targeting the pinned **CPU reference**, not all execution providers.

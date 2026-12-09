@@ -19,8 +19,16 @@ import torch
 from onnxscript import OpBuilder, nn
 
 from mobius._configs import ArchitectureConfig
-from mobius._moe_policy import unsupported_moe
-from mobius.components import MLP, Attention, RMSNorm, create_attention_bias, initialize_rope
+from mobius._moe_policy import require_grouped_moe
+from mobius.components import (
+    MLP,
+    Attention,
+    RMSNorm,
+    create_attention_bias,
+    grouped_expert_slots,
+    initialize_rope,
+    mix_expert_slots,
+)
 from mobius.models.base import CausalLMModel, embedding_for_config, linear_class_for_config
 
 
@@ -103,7 +111,11 @@ class SmallThinkerMoELayer(nn.Module):
         expert_hidden_states: ir.Value,
         router_hidden_states: ir.Value,
     ):
-        raise unsupported_moe("SmallThinker ReGLU experts have no qualified sparse lowering.")
+        require_grouped_moe()
+        weights, selected = self.gate(op, router_hidden_states)
+        top_k = self.gate.top_k
+        slots = grouped_expert_slots(op, self.experts, expert_hidden_states, selected, top_k)
+        return mix_expert_slots(op, slots, weights, expert_hidden_states, top_k)
 
 
 class SmallThinkerDecoderLayer(nn.Module):
