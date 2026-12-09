@@ -16,7 +16,7 @@ import onnxruntime as ort
 import pytest
 import torch
 
-from mobius import ModelPackage, build, build_from_module
+from mobius import ModelPackage, SparseMoEExportError, build, build_from_module
 from mobius._component_quantization import normalize_component_quantized_weights
 from mobius._configs import (
     ArchitectureConfig,
@@ -1217,14 +1217,21 @@ def _tiny_qwen_vision_config():
 @pytest.mark.parametrize("component_plan", [False, True], ids=["legacy", "component"])
 @pytest.mark.opset29
 def test_shared_expert_gate_float_checkpoint_binds(model_class, component_plan, method):
-    if model_class is Qwen3NextCausalLMModel and not onnx.defs.has("GroupedMatMul", 29):
-        pytest.skip("Qwen3Next shared-gate export requires the GroupedMatMul-29 schema")
     quantization = _quantization(quant_method=method)
     config = _tiny_decoder_config(
         quantization, {"model": quantization} if component_plan else None
     )
     module = model_class(config)
     assert type(module.model.layers[0].mlp.shared_expert_gate) is Linear
+    if model_class is Qwen3NextCausalLMModel and component_plan:
+        with (
+            override_flags(experimental_opset29=True),
+            pytest.raises(SparseMoEExportError, match="ordinary unquantized Linear"),
+        ):
+            _build(module, execution_provider="onnx-standard")
+        return
+    if model_class is Qwen3NextCausalLMModel and not onnx.defs.has("GroupedMatMul", 29):
+        pytest.skip("Qwen3Next shared-gate export requires the GroupedMatMul-29 schema")
     with override_flags(experimental_opset29=True):
         package = _build(
             module,
