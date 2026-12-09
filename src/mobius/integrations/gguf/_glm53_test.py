@@ -19,6 +19,7 @@ import onnx_ir as ir
 import pytest
 import torch
 from onnx.reference import ReferenceEvaluator
+from onnx.reference.op_run import OpRun
 
 from mobius import ModelPackage, build_from_gguf
 from mobius._flags import override_flags
@@ -33,6 +34,17 @@ def _inventory():
 
 
 _BLOCKS = json.loads(_EVIDENCE.with_name("glm53_real_blocks.json").read_text())["blocks"]
+
+
+class Swish(OpRun):
+    """Evaluate the fused activation in FP32 before rounding its BF16 output."""
+
+    op_domain = ""
+
+    def _run(self, x, alpha=None):
+        value = torch.from_numpy(x.astype(np.float32))
+        scale = 1.0 if alpha is None else alpha
+        return ((value * torch.sigmoid(scale * value)).numpy().astype(x.dtype),)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -419,6 +431,7 @@ def test_public_mixed_codec_variant_preserves_external_expert_banks(
     with override_flags(experimental_opset29=True):
         package = build_from_gguf(source, execution_provider="onnx-standard")
         package.save(str(source.parent))
+    assert package.config.dtype == ir.DataType.BFLOAT16
     restored = ModelPackage.load(str(source.parent))
     assert restored.mtp_head is not None
     for component in (restored, restored.mtp_head):
@@ -437,20 +450,25 @@ def test_public_mixed_codec_variant_preserves_external_expert_banks(
             "position_ids": np.array([[0, 1]], np.int64),
         }
         for layer, key_dim in ((0, 768), (1, 512)):
-            feeds[f"past_key_values.{layer}.key"] = np.zeros((1, 1, 0, key_dim), np.float32)
-            feeds[f"past_key_values.{layer}.value"] = np.zeros((1, 1, 0, 256), np.float32)
+            feeds[f"past_key_values.{layer}.key"] = np.zeros(
+                (1, 1, 0, key_dim), ir.DataType.BFLOAT16.numpy()
+            )
+            feeds[f"past_key_values.{layer}.value"] = np.zeros(
+                (1, 1, 0, 256), ir.DataType.BFLOAT16.numpy()
+            )
         values = evaluator.run(None, feeds)
         assert all(np.isfinite(value).all() for value in values)
     assert hashlib.sha256(source.read_bytes()).hexdigest() == original
     assert not list(source.parent.glob("*.data"))
 
 
-def test_public_glm53_import_original_bytes_and_independent_mtp(glm_source):
+@pytest.mark.parametrize("dtype", ["f32", None])
+def test_public_glm53_import_original_bytes_and_independent_mtp(glm_source, dtype):
     source = glm_source
     tmp_path = source.parent
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
     with override_flags(experimental_opset29=True):
-        package = build_from_gguf(source, execution_provider="onnx-standard")
+        package = build_from_gguf(source, execution_provider="onnx-standard", dtype=dtype)
         package.save(str(tmp_path))
     assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
     restored = ModelPackage.load(str(tmp_path))
@@ -462,10 +480,141 @@ def test_public_glm53_import_original_bytes_and_independent_mtp(glm_source):
     manifest = json.loads((tmp_path / "gguf-packed.json").read_text())
     for model in manifest["models"]:
         onnx.checker.check_model(str(tmp_path / model["file"]), full_check=True)
-    _assert_upstream_prefill_decode(tmp_path, source, manifest)
+    expected_dtype = ir.DataType.FLOAT if dtype == "f32" else ir.DataType.BFLOAT16
+    assert package.config.dtype == expected_dtype
+    assert package.mtp_head.config.dtype == expected_dtype
+    assert restored.mtp_head["model"].graph.inputs[0].dtype == expected_dtype
+    for model in (restored["model"], restored.mtp_head["model"]):
+        router_projections = [
+            node
+            for node in model.graph
+            if node.op_type == "MatMul" and "/gate/" in (node.name or "")
+        ]
+        assert router_projections
+        assert all(node.inputs[0].dtype == ir.DataType.FLOAT for node in router_projections)
+        assert all(node.inputs[1].dtype == ir.DataType.FLOAT for node in router_projections)
+        for value in [*model.graph.inputs, *model.graph.outputs]:
+            if value.name.startswith(("past_key_values.", "present.")):
+                assert value.dtype == expected_dtype
+    _assert_upstream_prefill_decode(tmp_path, source, manifest, bf16=dtype is None)
 
 
-def _assert_upstream_prefill_decode(directory, source, manifest):
+def test_glm_default_and_explicit_source_dtype_precedence(glm_source):
+    from transformers import LlamaConfig
+    from transformers.models.glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaConfig
+
+    from mobius._configs import ArchitectureConfig
+    from mobius.integrations.gguf._reader import GGUFModel
+
+    assert gguf_to_config(GGUFModel(glm_source)).dtype == ir.DataType.BFLOAT16
+    for dtype, expected in (
+        (None, ir.DataType.BFLOAT16),
+        ("float32", ir.DataType.FLOAT),
+        ("float16", ir.DataType.FLOAT16),
+        ("bfloat16", ir.DataType.BFLOAT16),
+    ):
+        config = GlmMoeDsaConfig(dtype=dtype)
+        assert ArchitectureConfig.from_transformers(config).dtype == expected
+    assert (
+        ArchitectureConfig.from_transformers(LlamaConfig(dtype=None)).dtype
+        == ir.DataType.FLOAT
+    )
+
+
+@pytest.mark.parametrize("use_dsa", [True, False])
+def test_bf16_public_model_module_path(glm_source, tmp_path, use_dsa):
+    import dataclasses
+
+    from mobius._builder import build_from_module
+    from mobius.integrations._weight_loading import apply_weights
+    from mobius.integrations.gguf._reader import GGUFModel
+    from mobius.models.glm_moe_dsa import GlmMoeDsaCausalLMModel
+    from mobius.tasks._glm_moe_dsa import GlmMoeDsaTask
+
+    config = dataclasses.replace(gguf_to_config(GGUFModel(glm_source)), use_dsa=use_dsa)
+    with override_flags(experimental_opset29=True):
+        package = build_from_module(
+            GlmMoeDsaCausalLMModel(config),
+            config,
+            GlmMoeDsaTask(),
+            execution_provider="onnx-standard",
+        )
+    model = package["model"]
+    rng = np.random.default_rng(42)
+    weights = {
+        name: torch.from_numpy(rng.normal(0, 0.1, tuple(value.shape)).astype(np.float32))
+        for name, value in model.graph.initializers.items()
+        if value.const_value is None
+    }
+    apply_weights(model, weights)
+    path = tmp_path / "bf16_module.onnx"
+    ir.save(model, path)
+    onnx.checker.check_model(str(path), full_check=True)
+    feeds = {
+        "input_ids": np.array([[2, 4]], np.int64),
+        "attention_mask": np.ones((1, 2), np.int64),
+        "position_ids": np.array([[0, 1]], np.int64),
+    }
+    for layer, key_dim in ((0, 48), (1, 32)):
+        feeds[f"past_key_values.{layer}.key"] = np.zeros(
+            (1, 1, 0, key_dim) if use_dsa else (1, 2, 0, 16), ir.DataType.BFLOAT16.numpy()
+        )
+        feeds[f"past_key_values.{layer}.value"] = np.zeros(
+            (1, 1, 0, 16) if use_dsa else (1, 2, 0, 8), ir.DataType.BFLOAT16.numpy()
+        )
+    actual = ReferenceEvaluator(str(path), new_ops=[Swish]).run(None, feeds)
+    assert all(value.dtype == ir.DataType.BFLOAT16.numpy() for value in actual)
+    assert all(np.isfinite(value).all() for value in actual)
+
+
+def test_glm_bf16_expert_contributions_round_in_expert_id_order(tmp_path):
+    from mobius._testing import make_config
+    from mobius.models.glm_moe_dsa import GlmMoELayer
+    from mobius.tasks._base import _make_graph, _make_model
+
+    layer = GlmMoELayer(make_config(num_local_experts=4, num_experts_per_tok=3))
+    graph, builder = _make_graph("glm_rounding")
+    projected = builder.input("projected", dtype=ir.DataType.BFLOAT16, shape=[2, 3, 8])
+    routing = builder.input("routing", dtype=ir.DataType.FLOAT, shape=[2, 3, 1])
+    indices = builder.input("indices", dtype=ir.DataType.INT64, shape=[2, 3])
+    output = layer._combine_experts(
+        builder.op, projected, routing, indices, builder.op.Gather(projected, 0, axis=1)
+    )
+    output.type = ir.TensorType(ir.DataType.BFLOAT16)
+    output.shape = ir.Shape([2, 8])
+    builder.add_output(output, "output")
+    model = _make_model(graph)
+    model.graph.opset_imports[""] = 29
+    path = tmp_path / "rounding.onnx"
+    ir.save(model, path)
+    onnx.checker.check_model(str(path), full_check=True)
+    values = (
+        np.random.default_rng(42)
+        .normal(0, 100, (2, 3, 8))
+        .astype(ir.DataType.BFLOAT16.numpy())
+    )
+    weights = np.array([[[0.53123], [0.32871], [0.14006]]] * 2, np.float32)
+    ids = np.array([[2, 0, 1], [1, 3, 0]], np.int64)
+    weighted = (torch.from_numpy(values.astype(np.float32)) * torch.from_numpy(weights)).to(
+        torch.bfloat16
+    )
+    expected = torch.zeros((2, 8), dtype=torch.bfloat16)
+    for slot in range(3):
+        for row in range(2):
+            expected[row] += weighted[row, np.argsort(ids[row])[slot]]
+    actual = ReferenceEvaluator(str(path)).run(
+        None, {"projected": values, "routing": weights, "indices": ids}
+    )[0]
+    np.testing.assert_array_equal(actual.astype(np.float32), expected.float().numpy())
+    assert not torch.equal(
+        (torch.from_numpy(values.astype(np.float32)) * torch.from_numpy(weights))
+        .sum(1)
+        .to(torch.bfloat16),
+        expected,
+    )
+
+
+def _assert_upstream_prefill_decode(directory, source, manifest, *, bf16=False):
     from transformers.models.glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaConfig
     from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaForCausalLM
 
@@ -550,14 +699,20 @@ def _assert_upstream_prefill_decode(directory, source, manifest):
                 prefix + "exp_probs_b.bias"
             ]
     reference.load_state_dict(weights, strict=True)
-    evaluator = ReferenceEvaluator(str(directory / manifest["models"][0]["file"]))
-    head = ReferenceEvaluator(str(directory / manifest["models"][1]["file"]))
+    if bf16:
+        reference.to(torch.bfloat16)
+        reference.model.layers[1].mlp.gate.float()
+    evaluator = ReferenceEvaluator(
+        str(directory / manifest["models"][0]["file"]), new_ops=[Swish]
+    )
+    head = ReferenceEvaluator(str(directory / manifest["models"][1]["file"]), new_ops=[Swish])
+    array_dtype = ir.DataType.BFLOAT16.numpy() if bf16 else np.float32
     head_cache = {
-        f"past_key_values.0.{kind}": np.zeros((2, 2, 0, dim), np.float32)
+        f"past_key_values.0.{kind}": np.zeros((2, 2, 0, dim), array_dtype)
         for kind, dim in (("key", 16), ("value", 8))
     }
     cache = {
-        f"past_key_values.{layer}.{kind}": np.zeros((2, 1, 0, dim), np.float32)
+        f"past_key_values.{layer}.{kind}": np.zeros((2, 1, 0, dim), array_dtype)
         for layer, key_dim in ((0, 48), (1, 32))
         for kind, dim in (("key", key_dim), ("value", 16))
     }
@@ -596,18 +751,26 @@ def _assert_upstream_prefill_decode(directory, source, manifest):
                 strict=True,
             )
         )
+        assert all(
+            value.dtype == array_dtype
+            for name, value in actual.items()
+            if name.startswith("present.")
+        )
         # A completely padded query has no semantic output; all valid queries must match.
         valid = mask[:, -ids.shape[1] :].astype(bool)
         np.testing.assert_allclose(
-            actual["logits"][valid], expected.logits.numpy()[valid], rtol=1e-4, atol=1e-4
+            actual["logits"][valid].astype(np.float32),
+            expected.logits.float().numpy()[valid],
+            rtol=1e-2 if bf16 else 1e-4,
+            atol=1e-2 if bf16 else 1e-4,
         )
         np.testing.assert_allclose(
-            actual["mtp_seed"][valid],
-            expected.hidden_states[-1].numpy()[valid],
-            rtol=1e-4,
-            atol=1e-4,
+            actual["mtp_seed"][valid].astype(np.float32),
+            expected.hidden_states[-1].float().numpy()[valid],
+            rtol=1e-2 if bf16 else 1e-4,
+            atol=1e-2 if bf16 else 1e-4,
         )
-        embedding = raw["token_embd.weight"][torch.from_numpy(ids)].numpy()
+        embedding = raw["token_embd.weight"][torch.from_numpy(ids)].numpy().astype(array_dtype)
         head_feeds = {
             "inputs_embeds": embedding,
             "hidden_states": actual["mtp_seed"],
@@ -616,10 +779,15 @@ def _assert_upstream_prefill_decode(directory, source, manifest):
             **head_cache,
         }
         head_actual = dict(zip(head.output_names, head.run(None, head_feeds), strict=True))
-        head_expected = _torch_glm_mtp(raw, head_feeds)
+        assert all(value.dtype == array_dtype for value in head_actual.values())
+        head_expected = _torch_glm_mtp(raw, head_feeds, bf16=bf16)
         for name, value in head_expected.items():
             np.testing.assert_allclose(
-                head_actual[name], value, rtol=1e-4, atol=1e-4, err_msg=name
+                head_actual[name].astype(np.float32),
+                value,
+                rtol=1e-2 if bf16 else 1e-4,
+                atol=1e-2 if bf16 else 1e-4,
+                err_msg=name,
             )
         head_cache = {
             f"past_key_values.0.{kind}": head_actual[f"present.0.{kind}"]
@@ -632,19 +800,29 @@ def _assert_upstream_prefill_decode(directory, source, manifest):
         }
     # Continue drafting from the head's own post-norm state and the shared target LM head.
     for _ in range(2):
-        ids = np.argmax(head_actual["mtp_hidden"] @ raw["output.weight"].numpy().T, -1)
+        ids = np.argmax(
+            head_actual["mtp_hidden"].astype(np.float32)
+            @ raw["output.weight"].numpy().astype(array_dtype).astype(np.float32).T,
+            -1,
+        )
         mask = np.concatenate((mask, np.ones((2, 1), np.int64)), axis=1)
         feeds = {
-            "inputs_embeds": raw["token_embd.weight"][torch.from_numpy(ids)].numpy(),
+            "inputs_embeds": raw["token_embd.weight"][torch.from_numpy(ids)]
+            .numpy()
+            .astype(array_dtype),
             "hidden_states": head_actual["mtp_hidden"],
             "attention_mask": mask,
             "position_ids": (np.cumsum(mask, axis=1) - 1)[:, -1:],
             **head_cache,
         }
         head_actual = dict(zip(head.output_names, head.run(None, feeds), strict=True))
-        for name, value in _torch_glm_mtp(raw, feeds).items():
+        for name, value in _torch_glm_mtp(raw, feeds, bf16=bf16).items():
             np.testing.assert_allclose(
-                head_actual[name], value, rtol=1e-4, atol=1e-4, err_msg=name
+                head_actual[name].astype(np.float32),
+                value,
+                rtol=1e-2 if bf16 else 1e-4,
+                atol=1e-2 if bf16 else 1e-4,
+                err_msg=name,
             )
         head_cache = {
             f"past_key_values.0.{kind}": head_actual[f"present.0.{kind}"]
@@ -652,7 +830,7 @@ def _assert_upstream_prefill_decode(directory, source, manifest):
         }
 
 
-def _torch_glm_mtp(raw, feeds):
+def _torch_glm_mtp(raw, feeds, *, bf16=False):
     """Independent literal transcription of pinned llama.cpp graph_mtp math."""
     from torch.nn import functional as f
 
@@ -661,10 +839,23 @@ def _torch_glm_mtp(raw, feeds):
         for name, value in raw.items()
         if name.startswith("blk.2.")
     }
-    x = {name: torch.from_numpy(value) for name, value in feeds.items()}
+    dtype = torch.bfloat16 if bf16 else torch.float32
+    w = {
+        name: value if name in ("ffn_gate_inp.weight", "exp_probs_b.bias") else value.to(dtype)
+        for name, value in w.items()
+    }
+    x = {
+        name: torch.from_numpy(value.astype(np.float32)).to(dtype)
+        if value.dtype == ir.DataType.BFLOAT16.numpy()
+        else torch.from_numpy(value)
+        for name, value in feeds.items()
+    }
 
     def norm(value, name):
-        return f.rms_norm(value, (value.shape[-1],), w[name + ".weight"], 1e-5)
+        normalized = value.float() * torch.rsqrt(
+            value.float().square().mean(-1, keepdim=True) + 1e-5
+        )
+        return normalized.to(value.dtype) * w[name + ".weight"]
 
     def linear(value, name):
         return f.linear(value, w[name + ".weight"])
@@ -673,7 +864,8 @@ def _torch_glm_mtp(raw, feeds):
         angles = x["position_ids"].float()[..., None] * (
             8_000_000.0 ** (-torch.arange(0, 8, 2).float() / 8)
         )
-        cos, sin = angles.cos()[:, :, None, :], angles.sin()[:, :, None, :]
+        cos = angles.cos()[:, :, None, :].to(dtype)
+        sin = angles.sin()[:, :, None, :].to(dtype)
         even, odd = value[..., 0::2], value[..., 1::2]
         return torch.stack((even * cos - odd * sin, odd * cos + even * sin), -1).flatten(-2)
 
@@ -706,11 +898,11 @@ def _torch_glm_mtp(raw, feeds):
     )
     allowed = allowed[None, None] & x["attention_mask"][:, None, None].bool()
     scores = (query @ key.transpose(-1, -2)) * (16**-0.5)
-    scores = scores.masked_fill(~allowed, torch.finfo(torch.float32).min)
-    context = (scores.softmax(-1) @ value).transpose(1, 2).flatten(2)
+    scores = scores.float().masked_fill(~allowed, torch.finfo(dtype).min)
+    context = (scores.softmax(-1).to(dtype) @ value).transpose(1, 2).flatten(2)
     hidden = residual + linear(context, "attn_output")
     residual, hidden = hidden, norm(hidden, "ffn_norm")
-    probabilities = linear(hidden, "ffn_gate_inp").sigmoid()
+    probabilities = linear(hidden.float(), "ffn_gate_inp").sigmoid()
     ids = (probabilities + w["exp_probs_b.bias"]).topk(2, -1).indices
     route = probabilities.gather(-1, ids)
     route = route / route.sum(-1, keepdim=True).clamp_min(6.103515625e-5) * 2.5
@@ -719,14 +911,14 @@ def _torch_glm_mtp(raw, feeds):
         gate = f.silu(f.linear(hidden, w["ffn_gate_exps.weight"][expert]))
         up = f.linear(hidden, w["ffn_up_exps.weight"][expert])
         output = f.linear(gate * up, w["ffn_down_exps.weight"][expert])
-        experts += output * (route * (ids == expert)).sum(-1, keepdim=True)
+        experts += (output.float() * (route * (ids == expert)).sum(-1, keepdim=True)).to(dtype)
     shared = linear(
         f.silu(linear(hidden, "ffn_gate_shexp")) * linear(hidden, "ffn_up_shexp"),
         "ffn_down_shexp",
     )
     output = norm(residual + experts + shared, "nextn.shared_head_norm")
     return {
-        "mtp_hidden": output.numpy(),
-        "present.0.key": key.numpy(),
-        "present.0.value": value.numpy(),
+        "mtp_hidden": output.float().numpy(),
+        "present.0.key": key.float().numpy(),
+        "present.0.value": value.float().numpy(),
     }

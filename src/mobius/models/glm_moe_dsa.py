@@ -50,6 +50,7 @@ from mobius.components import (
     Embedding,
     LayerNorm,
     Linear,
+    MoELayer,
     RMSNorm,
     create_attention_bias,
     initialize_rope,
@@ -94,6 +95,46 @@ def _indexer_types(config: ArchitectureConfig) -> list[str]:
         "full" if (max(i - offset + 1, 0) % freq) == 0 else "shared"
         for i in range(config.num_hidden_layers)
     ]
+
+
+class GlmMoeDsaGate(DeepSeekMoEGate):
+    """Keep GLM router projections and selection bias in upstream FP32 precision."""
+
+    def __init__(self, config: ArchitectureConfig):
+        super().__init__(config)
+        self.weight._keep_float32 = True  # type: ignore[attr-defined]
+        if self.use_expert_bias:
+            self.e_score_correction_bias._keep_float32 = True  # type: ignore[attr-defined]
+
+
+class GlmMoELayer(MoELayer):
+    """Preserve GLM's activation-rounded contributions and expert-order addition."""
+
+    def _combine_experts(
+        self,
+        op: OpBuilder,
+        projected: ir.Value,
+        routing: ir.Value,
+        ids: ir.Value,
+        hidden: ir.Value,
+        *,
+        fp32_weighting: bool = False,
+    ) -> ir.Value:
+        routing = op.Reshape(routing, [-1, self.top_k, 1])
+        ids = op.Reshape(ids, [-1, self.top_k])
+        weighted = op.CastLike(op.Mul(op.CastLike(projected, routing), routing), projected)
+        # Upstream index_add visits experts in ascending ID order, rounding
+        # each contribution and each addition to the activation dtype.
+        _, order = op.TopK(ids, [self.top_k], axis=-1, largest=0, sorted=1, _outputs=2)
+        order = op.Expand(op.Unsqueeze(order, [-1]), op.Shape(weighted))
+        ordered = op.GatherElements(weighted, order, axis=1)
+        if self.top_k == 1:
+            return op.Reshape(op.Squeeze(ordered, [1]), op.Shape(hidden), allowzero=1)
+        contributions = op.Split(ordered, [1] * self.top_k, axis=1, _outputs=self.top_k)
+        result = contributions[0]
+        for contribution in contributions[1:]:
+            result = op.Add(result, contribution)
+        return op.Reshape(op.Squeeze(result, [1]), op.Shape(hidden), allowzero=1)
 
 
 class GlmMoeDsaIndexer(nn.Module):
@@ -374,9 +415,9 @@ class GlmMoeDsaAttention(DeepSeekMLA):
         if flags.experimental_opset29:
             op.builder.graph.opset_imports["mobius"] = 1
             result = op.GlmSparseAttention(
-                op.Cast(q_bnsh, to=ir.DataType.FLOAT),
-                op.Cast(present_key, to=ir.DataType.FLOAT),
-                op.Cast(present_value, to=ir.DataType.FLOAT),
+                q_bnsh,
+                present_key,
+                present_value,
                 topk_indices,
                 op.Cast(attention_bias, to=ir.DataType.FLOAT),
                 op.Constant(value_float=self.scaling),
@@ -536,7 +577,10 @@ class GlmMoeDsaDecoderLayer(nn.Module):
         self.self_attn = GlmMoeDsaAttention(config, indexer_type, linear_class)
         if is_moe:
             self.mlp = _DeepSeekMoEFFN(
-                config, DeepSeekMoEGate(config), linear_class=linear_class
+                config, GlmMoeDsaGate(config), linear_class=linear_class
+            )
+            self.mlp.moe = GlmMoELayer(
+                config, gate=GlmMoeDsaGate(config), linear_class=linear_class
             )
         else:
             self.mlp = MLP(config, linear_class=linear_class)
@@ -690,6 +734,14 @@ class GlmMoeDsaCausalLMModel(DeepSeekV3CausalLMModel):
         self.model = (
             GlmMoeDsaTextModel(config) if config.use_dsa else DeepSeekV3TextModel(config)
         )
+        if not config.use_dsa:
+            for layer in self.model.layers:
+                if isinstance(layer.mlp, _DeepSeekMoEFFN):
+                    layer.mlp.moe = GlmMoELayer(
+                        config,
+                        gate=GlmMoeDsaGate(config),
+                        linear_class=_linear_factory(config),
+                    )
         self.lm_head = Linear(config.hidden_size, config.vocab_size, bias=False)
 
     def preprocess_weights(

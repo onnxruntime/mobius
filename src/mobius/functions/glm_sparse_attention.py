@@ -26,18 +26,32 @@ def glm_sparse_attention(*, opset_version: int = OPSET_VERSION) -> ir.Function:
         selected_key = op.Transpose(selected_key, perm=[0, 3, 1, 2, 4])
         selected_value = op.Transpose(selected_value, perm=[0, 3, 1, 2, 4])
         scores = op.ReduceSum(
-            op.Mul(op.Unsqueeze(query, [3]), selected_key), [-1], keepdims=False
+            op.Mul(
+                op.Unsqueeze(op.Cast(query, to=ir.DataType.FLOAT), [3]),
+                op.Cast(selected_key, to=ir.DataType.FLOAT),
+            ),
+            [-1],
+            keepdims=False,
         )
-        scores = op.Mul(scores, scale)
+        # Match eager BF16 matmul/scaling boundaries while retaining FP32 dot
+        # reductions and softmax. F32 inputs leave these boundaries unchanged.
+        scores = op.Cast(op.CastLike(scores, query), to=ir.DataType.FLOAT)
+        scores = op.CastLike(op.Mul(scores, scale), query)
+        scores = op.Cast(scores, to=ir.DataType.FLOAT)
         # TopK may include masked keys when a query has fewer than K valid keys.
         # Selection alone therefore cannot encode causality or padding.
         mask = op.GatherElements(attention_bias, op.Unsqueeze(indices, [1]), axis=3)
         probabilities = op.Softmax(op.Add(scores, mask), axis=-1)
-        return op.ReduceSum(
-            op.Mul(op.Unsqueeze(probabilities, [-1]), selected_value),
+        probabilities = op.Cast(op.CastLike(probabilities, query), to=ir.DataType.FLOAT)
+        output = op.ReduceSum(
+            op.Mul(
+                op.Unsqueeze(probabilities, [-1]),
+                op.Cast(selected_value, to=ir.DataType.FLOAT),
+            ),
             [3],
             keepdims=False,
         )
+        return op.CastLike(output, query)
 
     return build_function(
         body,

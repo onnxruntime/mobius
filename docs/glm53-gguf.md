@@ -6,6 +6,15 @@ requantization, or dense replacement checkpoint is produced. Routed experts use
 selected-expert `GroupedMatMul`; DSA gathers selected keys before attention and
 retains causal and padding masks.
 
+Compute and target/NextN caches default to **BF16** for GLM-DSA, independently of
+GGUF storage codecs. Router projections, correction biases, routing probabilities,
+normalization reductions, and attention reductions/softmax retain FP32 precision.
+The graph preserves BF16 attention boundaries and per-contribution expert
+rounding in upstream expert-ID order. Casts execute in the graph; original weight
+bytes are unchanged. Explicit `dtype="f32"` remains available for reference/debug
+exports, and explicit dtype requests override the architecture default. The
+HuggingFace config path likewise defaults to BF16 only when no dtype is specified.
+
 ```python
 from mobius import build_from_gguf
 from mobius._flags import override_flags
@@ -91,7 +100,8 @@ interface does not implement a speculative-decoding engine.
 Evidence covers all actual shard headers, exact-byte codec decoding, public
 mixed-codec reduced exports for all 12 variants, and saved-package reload and
 ONNX checking. A reduced F32 model compares padded batched prefill and cached
-decode against Transformers `GlmMoeDsaForCausalLM`; an independent transcription
+decode against Transformers `GlmMoeDsaForCausalLM` in explicit F32 and default
+BF16 (with rounded weights/activations and FP32 routing); an independent transcription
 of the pinned NextN graph checks the head, cache reuse, and feedback. These
 checks do not establish full-checkpoint quantized numerical parity.
 

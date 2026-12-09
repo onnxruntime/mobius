@@ -20,6 +20,7 @@ from mobius._configs import ArchitectureConfig
 from mobius.components import DeepSeekMLA, Linear, RMSNorm, create_attention_bias
 from mobius.components._rotary_embedding import initialize_rope
 from mobius.models.deepseek import DeepSeekMLADecoderLayer, DeepSeekV3CausalLMModel
+from mobius.models.glm_moe_dsa import GlmMoeDsaGate, GlmMoELayer
 
 
 class GlmDsaMtpModel(DeepSeekV3CausalLMModel):
@@ -32,6 +33,7 @@ class GlmDsaMtpModel(DeepSeekV3CausalLMModel):
         self.pre_fc_norm_hidden = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.fc = Linear(2 * config.hidden_size, config.hidden_size, bias=False)
         layer = DeepSeekMLADecoderLayer(config, is_moe=True)
+        layer.mlp.moe = GlmMoELayer(config, gate=GlmMoeDsaGate(config))
         # Keep the source's split K/V-B layout; no absorbed/repacked replacement weights.
         layer.self_attn = DeepSeekMLA(config, split_kv_b=True)
         self.layers = nn.ModuleList([layer])

@@ -95,9 +95,7 @@ def build_glm_dsa_mtp(
     """Build the sidecar only through the opset-29 original-external-byte path."""
     from mobius._builder import build_from_module
     from mobius.integrations.gguf._builder import (
-        _assert_grouped_moe_capability,
         _normalize_gguf_weights,
-        _replace_grouped_moe_layers,
     )
     from mobius.integrations.gguf._packed import bind_packed_weights
     from mobius.integrations.gguf._tensor_mapping import map_gguf_to_hf_names
@@ -118,8 +116,6 @@ def build_glm_dsa_mtp(
         indexer_types=["full"],
     )
     module = GlmDsaMtpModel(head_config)
-    _replace_grouped_moe_layers(module)
-    _assert_grouped_moe_capability(module, source="GLM-DSA NextN", allow_dense=False)
     package = build_from_module(
         module, head_config, GlmDsaMtpTask(), execution_provider=execution_provider
     )
