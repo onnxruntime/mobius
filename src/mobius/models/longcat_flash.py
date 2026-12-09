@@ -268,12 +268,15 @@ class _LongcatFlashMoE(nn.Module):
                 op.Concat(op.Shape(rows, end=1), [top_k], width, axis=0),
             ),
             slot_shape,
+            allowzero=1,
         )
         slots = op.ScatterND(slot_rows, op.Unsqueeze(positions, [1]), real_output)
         weighted = op.Mul(slots, op.CastLike(op.Reshape(weights, [-1, 1]), slots))
         weighted_slots = op.Reshape(weighted, op.Concat([-1, top_k], width, axis=0))
         return op.Reshape(
-            op.ReduceSum(weighted_slots, [1], keepdims=False), op.Shape(hidden_states)
+            op.ReduceSum(weighted_slots, [1], keepdims=False),
+            op.Shape(hidden_states),
+            allowzero=1,
         )
 
 

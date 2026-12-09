@@ -362,7 +362,7 @@ class NemotronHMoEBlock(nn.Module):
             op.Cast(slots, to=ir.DataType.FLOAT), op.Reshape(weights, [-1, top_k, 1])
         )
         routed = op.CastLike(op.ReduceSum(weighted, [1], keepdims=False), routed_input)
-        routed = op.Reshape(routed, op.Shape(routed_input))
+        routed = op.Reshape(routed, op.Shape(routed_input), allowzero=1)
         if self._has_latent:
             routed = self.fc2_latent_proj(op, routed)
         return op.Add(routed, self.shared_experts(op, hidden_states))

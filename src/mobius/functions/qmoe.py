@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Selected-expert QDQ lowering for the native raw blockwise INT4 QMoE ABI."""
+"""Selected-expert QDQ lowering for raw blockwise affine MoE weights."""
 
 from __future__ import annotations
 
@@ -35,6 +35,12 @@ class QMoEFunctionConfig:
     zero_points1: bool = False
     zero_points2: bool = False
     router_weights: bool = False
+    fc1_bits: int = 4
+    fc2_bits: int = 4
+
+    @property
+    def has_int3(self) -> bool:
+        return 3 in (self.fc1_bits, self.fc2_bits)
 
 
 def _input(node: ir.Node, index: int) -> ir.Value | None:
@@ -46,6 +52,22 @@ def _error(message: str) -> ValueError:
 
 
 def _validate_config(config: QMoEFunctionConfig) -> QMoEFunctionConfig:
+    widths = (config.fc1_bits, config.fc2_bits)
+    allowed_dtypes = (ir.DataType.FLOAT, ir.DataType.FLOAT16)
+    if config.has_int3:
+        if any(type(bits) is not int or bits not in {2, 3, 4, 8} for bits in widths):
+            raise _error("INT3 companions must use raw affine INT2, INT3, INT4, or INT8")
+        if config.block not in {32, 64, 128}:
+            raise _error("INT3 block_size must be 32, 64, or 128")
+        allowed_dtypes = (ir.DataType.FLOAT16, ir.DataType.BFLOAT16)
+        if (config.fc1_bits == 3 and config.zero_points1) or (
+            config.fc2_bits == 3 and config.zero_points2
+        ):
+            raise _error("INT3 requires implicit symmetric zero point 4")
+    elif widths != (4, 4):
+        raise _error(
+            "only uniform INT4 or layouts with a symmetric INT3 projection are supported"
+        )
     alpha, beta, limit = validate_config_parameters(
         experts=config.experts,
         hidden=config.hidden,
@@ -56,6 +78,7 @@ def _validate_config(config: QMoEFunctionConfig) -> QMoEFunctionConfig:
         limit=config.limit,
         dtype=config.dtype,
         caller="QMoE fallback",
+        allowed_dtypes=allowed_dtypes,
     )
     validate_block(config.block, config.hidden, config.intermediate)
     return replace(config, alpha=alpha, beta=beta, limit=limit)
@@ -107,10 +130,20 @@ def validate_call(node: ir.Node) -> QMoEFunctionConfig:
     if attrs.get_int("accuracy_level", 0) not in (0, 1):
         raise _error("accuracy_level must be 0 or 1 (FLOAT GEMM)")
     bits = attrs.get_int("expert_weight_bits", 4)
-    if bits != 4 or any(
-        attrs.get_int(f"fc{i}_expert_weight_bits", bits) != 4 for i in (1, 2, 3)
+    fc1_bits = attrs.get_int("fc1_expert_weight_bits", bits)
+    fc2_bits = attrs.get_int("fc2_expert_weight_bits", bits)
+    fc3_bits = attrs.get_int("fc3_expert_weight_bits", bits)
+    has_int3 = 3 in (fc1_bits, fc2_bits)
+    if (
+        fc3_bits != fc1_bits
+        or bits not in {3, 4}
+        or (not has_int3 and (bits, fc1_bits, fc2_bits) != (4, 4, 4))
     ):
-        raise _error("only uniform INT4 expert_weight_bits are supported")
+        raise _error(
+            "only uniform INT4 or symmetric INT3 with FC3 width matching FC1 is supported"
+        )
+    if has_int3 and any(width not in {2, 3, 4, 8} for width in (fc1_bits, fc2_bits)):
+        raise _error("INT3 companions must use raw affine INT2, INT3, INT4, or INT8")
     if attrs.get_string("activation_type", "") != "swiglu":
         raise _error("activation_type must be 'swiglu'")
     if attrs.get_int("swiglu_fusion", 0) != 1:
@@ -148,14 +181,15 @@ def validate_call(node: ir.Node) -> QMoEFunctionConfig:
     hidden = input_shape[-1]
     # The raw CPU kernel lifts half inputs/scales to FLOAT and keeps both GEMMs,
     # SwiGLU, and routing accumulation in FLOAT, casting only the final output.
-    if x.dtype not in (ir.DataType.FLOAT, ir.DataType.FLOAT16):
+    if has_int3 and x.dtype not in {ir.DataType.FLOAT16, ir.DataType.BFLOAT16}:
+        raise _error("INT3 requires FLOAT16 or BFLOAT16")
+    if not has_int3 and x.dtype not in (ir.DataType.FLOAT, ir.DataType.FLOAT16):
         raise _error("only FLOAT and FLOAT16 hidden inputs are supported")
+    assert x.dtype is not None
     for index in (0, 1, 3, 6, 14):
         value = _input(node, index)
         if value is not None and value.dtype != x.dtype:
-            raise _error(
-                f"input {index} must have the same FLOAT/FLOAT16 dtype as hidden input"
-            )
+            raise _error(f"input {index} must have the same dtype as hidden input")
     w1, w2 = node.inputs[2], node.inputs[5]
     assert w1 is not None and w2 is not None
     first_weight_shape = _shape(w1, "fc1 weights")
@@ -173,12 +207,10 @@ def validate_call(node: ir.Node) -> QMoEFunctionConfig:
     intermediate = twice_intermediate // 2
     block = attrs.get_int("block_size", 0)
     validate_block(block, hidden, intermediate)
-    if first_weight_shape != (experts, 2 * intermediate, hidden // 2) or down_weight_shape != (
-        experts,
-        hidden,
-        intermediate // 2,
+    if first_weight_shape != (experts, 2 * intermediate, (hidden * fc1_bits + 7) // 8) or (
+        down_weight_shape != (experts, hidden, (intermediate * fc2_bits + 7) // 8)
     ):
-        raise _error("only raw [E,2I,H/2] and [E,H,I/2] packed weights are supported")
+        raise _error("expected raw [E,N,ceil(K*bits/8)] packed weights along the last axis")
     k = attrs.get_int("k", 0)
     if not 1 <= k <= experts:
         raise _error(f"k must be between 1 and num_experts ({experts})")
@@ -210,9 +242,9 @@ def validate_call(node: ir.Node) -> QMoEFunctionConfig:
             raise _error(
                 "router_weights must be rank 2 with E experts and compatible token counts"
             )
-    for weight_index, scale_index, zero_point_index, rows, width in (
-        (2, 3, 11, 2 * intermediate, hidden),
-        (5, 6, 12, hidden, intermediate),
+    for weight_index, scale_index, zero_point_index, rows, width, projection_bits in (
+        (2, 3, 11, 2 * intermediate, hidden, fc1_bits),
+        (5, 6, 12, hidden, intermediate, fc2_bits),
     ):
         weight, scale = node.inputs[weight_index], node.inputs[scale_index]
         assert weight is not None and scale is not None
@@ -222,14 +254,16 @@ def validate_call(node: ir.Node) -> QMoEFunctionConfig:
         if _shape(scale, f"input {scale_index} scales") != (experts, rows, blocks):
             raise _error(f"input {scale_index} scales must have shape [E,N,K/block_size]")
         zero_points = _input(node, zero_point_index)
-        if zero_points is not None and (
-            zero_points.dtype != ir.DataType.UINT8
-            or _shape(zero_points, f"input {zero_point_index} zero points")
-            != (experts, rows, (blocks + 1) // 2)
-        ):
-            raise _error(
-                f"input {zero_point_index} zero points must be UINT8 [E,N,ceil(nblocks/2)]"
-            )
+        if zero_points is not None:
+            if projection_bits == 3:
+                raise _error("INT3 requires implicit symmetric zero point 4")
+            if zero_points.dtype != ir.DataType.UINT8 or _shape(
+                zero_points, f"input {zero_point_index} zero points"
+            ) != (experts, rows, (blocks * projection_bits + 7) // 8):
+                raise _error(
+                    f"input {zero_point_index} zero points must be UINT8 "
+                    "[E,N,ceil(nblocks*bits/8)]"
+                )
     validate_output_metadata(node, x, caller="QMoE fallback")
     return _validate_config(
         QMoEFunctionConfig(
@@ -246,6 +280,8 @@ def validate_call(node: ir.Node) -> QMoEFunctionConfig:
             _input(node, 11) is not None,
             _input(node, 12) is not None,
             router_weights is not None,
+            fc1_bits,
+            fc2_bits,
         )
     )
 
@@ -255,7 +291,7 @@ def qmoe(config: QMoEFunctionConfig) -> ir.Function:
     c = _validate_config(config)
 
     def body(op: OpBuilder, x, router, w1, s1, b1, w2, s2, b2, w3, s3, b3, z1, z2, z3, rw):
-        half = c.dtype == ir.DataType.FLOAT16
+        promote = c.dtype != ir.DataType.FLOAT
 
         def ints(values: list[int]):
             return op.Constant(value_ints=values)
@@ -264,7 +300,7 @@ def qmoe(config: QMoEFunctionConfig) -> ir.Function:
             return op.Constant(value_float=float(value))
 
         def compute(value):
-            return op.Cast(value, to=ir.DataType.FLOAT) if half else value
+            return op.Cast(value, to=ir.DataType.FLOAT) if promote else value
 
         reversed_router = op.Slice(
             compute(router),
@@ -294,7 +330,7 @@ def qmoe(config: QMoEFunctionConfig) -> ir.Function:
         mask = op.Constant(value=ir.tensor(np.uint8(15)))
         shift = op.Constant(value=ir.tensor(np.uint8(4)))
 
-        def unpack(packed, rows: int, width: int):
+        def unpack_int4(packed, rows: int, width: int):
             low = op.BitwiseAnd(packed, mask)
             high = op.BitShift(packed, shift, direction="RIGHT")
             pairs = op.Concat(
@@ -303,28 +339,46 @@ def qmoe(config: QMoEFunctionConfig) -> ir.Function:
             # Copy the runtime expert dimension, including a zero-length selection.
             return op.Reshape(pairs, ints([0, rows, width]))
 
-        def dequantize(packed, scale, zp, has_zp: bool, rows: int, width: int):
-            codes = unpack(op.Gather(packed, experts, axis=0), rows, width)
-            scale = compute(op.Gather(scale, experts, axis=0))
-            blocks = width // c.block
-            if has_zp:
-                zeros = unpack(op.Gather(zp, experts, axis=0), rows, 2 * ((blocks + 1) // 2))
-                zeros = op.Slice(zeros, ints([0]), ints([blocks]), ints([2]))
-            else:
-                # QMoE's implicit zero point is 8, not ONNX DQ's default 0.
-                zeros = op.ConstantOfShape(
-                    op.Shape(scale), value=ir.tensor(np.array([8], dtype=np.uint8))
+        def dequantize(packed, scale, zp, has_zp: bool, rows: int, width: int, bits: int):
+            def unpack(data, count: int):
+                selected_rows = op.Gather(data, experts, axis=0)
+                if bits == 8:
+                    return selected_rows
+                if bits == 4:
+                    codes = unpack_int4(selected_rows, rows, 2 * ((count + 1) // 2))
+                    if count % 2:
+                        codes = op.Slice(codes, ints([0]), ints([count]), ints([2]))
+                    return op.Cast(codes, to=ir.DataType.UINT4)
+                # Olive packs each K row LSB-first with no padding between blocks.
+                return op.Unpack(
+                    selected_rows, op.Constant(value_int=count), axis=-1, bits=bits
                 )
+
+            codes = unpack(packed, width)
+            scale = compute(op.Gather(scale, experts, axis=0))
+            if has_zp:
+                zeros = unpack(zp, width // c.block)
+            else:
+                zeros = op.ConstantOfShape(
+                    op.Shape(scale),
+                    value=ir.tensor(np.array([1 << (bits - 1)], dtype=np.uint8)),
+                )
+                if bits == 4:
+                    zeros = op.Cast(zeros, to=ir.DataType.UINT4)
             return op.DequantizeLinear(
-                op.Cast(codes, to=ir.DataType.UINT4),
+                codes,
                 scale,
-                op.Cast(zeros, to=ir.DataType.UINT4),
+                zeros,
                 axis=2,
                 block_size=c.block,
             )
 
-        first_weights = dequantize(w1, s1, z1, c.zero_points1, 2 * c.intermediate, c.hidden)
-        down_weights = dequantize(w2, s2, z2, c.zero_points2, c.hidden, c.intermediate)
+        first_weights = dequantize(
+            w1, s1, z1, c.zero_points1, 2 * c.intermediate, c.hidden, c.fc1_bits
+        )
+        down_weights = dequantize(
+            w2, s2, z2, c.zero_points2, c.hidden, c.intermediate, c.fc2_bits
+        )
         flat = op.Reshape(compute(x), ints([-1, c.hidden]))
         first = op.GroupedMatMul(flat, first_weights, remapped, transB=1)
         gate = op.Slice(first, ints([0]), ints([2 * c.intermediate]), ints([2]), ints([2]))
@@ -346,7 +400,7 @@ def qmoe(config: QMoEFunctionConfig) -> ir.Function:
         result = op.Reshape(
             op.ReduceSum(weighted, ints([1]), keepdims=0), op.Shape(x), allowzero=1
         )
-        return op.Cast(result, to=ir.DataType.FLOAT16) if half else result
+        return op.Cast(result, to=c.dtype) if promote else result
 
     return build_function(
         body,

@@ -150,6 +150,8 @@ def _config_identity(config: MoEFunctionConfig | QMoEFunctionConfig) -> str:
     if isinstance(config, QMoEFunctionConfig):
         # Do not reuse old specializations that decoded the entire bank.
         fields["lowering"] = "selected-expert-qdq"
+        if config.fc1_bits == config.fc2_bits == 4:
+            del fields["fc1_bits"], fields["fc2_bits"]
     fields.update(
         zip(
             ("alpha", "beta", "limit"),

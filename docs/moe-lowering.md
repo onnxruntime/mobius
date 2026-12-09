@@ -38,7 +38,7 @@ that function specialization, not to direct model-specific grouped dispatch.
 
 Native-capable EPs keep opset 24 and native calls. A routed layer without an
 exact selected-expert lowering fails with `SparseMoEExportError`; there is no
-all-expert fallback. Compatible [packed INT4 QMoE](qmoe-lowering.md) also
+all-expert fallback. Compatible [affine INT4 and INT3 MoE](qmoe-lowering.md) also
 supports opset-29 selected-expert QDQ on `onnx-standard`.
 Compatible [packed GGUF](api/build_from_gguf.md#original-gguf-external-data-opset-29)
 uses `DequantizePacked-29` over original source bytes.

@@ -152,7 +152,7 @@ def test_qnn_raw_int4_qmoe_is_rejected_without_decoding():
     caps = ep_registry.require("qnn")
     with build_context(caps):
         model = quantized_model(opset=get_build_opset_version())
-    with pytest.raises(NotImplementedError, match="Selected-expert INT4 QDQ"):
+    with pytest.raises(NotImplementedError, match="Selected-expert INT4/INT3 QDQ"):
         optimize_model(model, ep="qnn")
     assert next(iter(model.graph)).op_type == "QMoE"
     assert not any(fn.name in {"MoE", "QMoE"} for fn in model.functions.values())

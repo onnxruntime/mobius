@@ -290,8 +290,6 @@ def test_remaining_scale_does_not_overflow_finite_expert_output(enabled, update,
 
 
 def test_half_adversarial_cancellation_keeps_dense_rounding_with_flag_on(tmp_path):
-    from onnx.reference import ReferenceEvaluator
-
     fc1 = np.zeros((2, 2, 64), dtype=np.float16)
     fc1[:, 0, 0], fc1[:, 1, 0] = 10, 1
     fc2 = np.zeros((2, 64, 1), dtype=np.float16)
@@ -299,27 +297,18 @@ def test_half_adversarial_cancellation_keeps_dense_rounding_with_flag_on(tmp_pat
     hidden = np.zeros((1, 64), dtype=np.float16)
     hidden[0, 0] = 1
     logits = np.array([[0.0002, -0.0002]], dtype=np.float16)
-    results = []
-    for enabled in (True,):
-        model = _expert_boundary_model(
-            enabled=enabled,
-            dtype=ir.DataType.FLOAT16,
-            fc1=fc1,
-            fc2=fc2,
-            scale=np.ones(2, dtype=np.float16),
-            update="preinitialized",
-        )
-        # Execute the actual grouped graph without relabeling its imports.
-        path = tmp_path / f"dense-{enabled}.onnx"
-        ir.save(model, path)
-        results.append(
-            ReferenceEvaluator(str(path)).run(
-                None, {"normed": hidden, "logits": logits.astype(np.float32)}
-            )[0]
-        )
+    model = _expert_boundary_model(
+        enabled=True,
+        dtype=ir.DataType.FLOAT16,
+        fc1=fc1,
+        fc2=fc2,
+        scale=np.ones(2, dtype=np.float16),
+        update="preinitialized",
+    )
+    result = _run_experts(model, hidden, logits, tmp_path)
     weights = torch.softmax(torch.from_numpy(logits).float(), dim=-1)
     expert = torch.tensor([60000, -60000], dtype=torch.float16)
     expected = (expert.float() * weights).half().sum(-1)
     unrounded = (expert.float() * weights).sum(-1).half()
     assert expected.item() == 0 and unrounded.item() == 12
-    np.testing.assert_array_equal(results[0], np.zeros((1, 64), dtype=np.float16))
+    np.testing.assert_array_equal(result, np.zeros((1, 64), dtype=np.float16))

@@ -121,7 +121,9 @@ def mix_expert_slots(
         if fp32_weighting
         else op.Mul(slots, op.CastLike(routing, slots))
     )
-    return op.Reshape(op.ReduceSum(weighted, [1], keepdims=False), op.Shape(hidden))
+    return op.Reshape(
+        op.ReduceSum(weighted, [1], keepdims=False), op.Shape(hidden), allowzero=1
+    )
 
 
 def _supported_qmoe_quantization(
@@ -667,19 +669,23 @@ class MoELayer(nn.Module):
         assert quantization is not None
         caps = ep_capabilities()
         selected_qdq = caps.name == "onnx-standard" and get_build_opset_version() == 29
-        if quantization.has_int3 or not (supports_native_moe(packed=True) or selected_qdq):
-            raise unsupported_moe(
-                f"No qualified packed QMoE ABI on {caps.name!r}; "
-                "selected-expert INT4 QDQ requires experimental opset 29 on onnx-standard."
-            )
-        if selected_qdq and (
-            quantization.fc1.bits != 4
-            or quantization.fc2.bits != 4
-            or self._qmoe_activation_type != "swiglu"
-            or get_build_dtype() not in {ir.DataType.FLOAT, ir.DataType.FLOAT16}
+        if not selected_qdq and (
+            quantization.has_int3 or not supports_native_moe(packed=True)
         ):
             raise unsupported_moe(
-                "Selected-expert QDQ requires affine INT4 SwiGLU experts and FLOAT or FLOAT16."
+                f"No qualified packed QMoE ABI on {caps.name!r}; "
+                "selected-expert INT4/INT3 QDQ requires experimental opset 29 on onnx-standard."
+            )
+        qualified_qdq = (
+            get_build_dtype() in {ir.DataType.FLOAT16, ir.DataType.BFLOAT16}
+            if quantization.has_int3
+            else quantization.fc1.bits == quantization.fc2.bits == 4
+            and get_build_dtype() in {ir.DataType.FLOAT, ir.DataType.FLOAT16}
+        )
+        if selected_qdq and (not qualified_qdq or self._qmoe_activation_type != "swiglu"):
+            raise unsupported_moe(
+                "Selected-expert SwiGLU QDQ requires affine INT4 (FLOAT/FLOAT16) or "
+                "a supported symmetric INT3 layout (FLOAT16/BFLOAT16)."
             )
         router_probs, router_weights, normalize, output_scale = (
             _realize_gate_and_get_qmoe_routing(op, self.gate, hidden_states, *gate_args)
@@ -697,7 +703,7 @@ class MoELayer(nn.Module):
         fc1_scales: ir.Value
         fc1_experts_zero_points: ir.Value | None
         if quantization.has_int3:
-            # The draft checkpoint adapter binds already-interleaved raw tensors.
+            # The INT3 checkpoint adapter binds already-interleaved raw tensors.
             fc1_experts_weights = self.fc1_experts_weights
             fc1_scales = self.fc1_scales
             fc1_experts_zero_points = self.fc1_experts_zero_points
@@ -769,15 +775,6 @@ class MoELayer(nn.Module):
             **activation_kwargs,
             **bit_width_kwargs,
         )
-        if quantization.has_int3:
-            node = result.producer()
-            assert node is not None
-            node.metadata_props["mobius.int3_qmoe.format"] = (
-                "draft-2026-10-08:row-local-lsb-first-uint8"
-            )
-            node.metadata_props["mobius.int3_qmoe.runtime_support"] = (
-                "unqualified; requires reviewed INT3 QMoE schema and kernels"
-            )
         if output_scale != 1.0:  # noqa: RUF069
             result = op.Mul(result, op.CastLike(output_scale, result))
         return result

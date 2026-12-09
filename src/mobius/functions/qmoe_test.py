@@ -481,7 +481,7 @@ def test_reject_unsupported_optional_inputs(index):
         (0, [2, 2, 2, 32], ir.DataType.FLOAT, "rank 2 or 3"),
         (0, [2, "hidden"], ir.DataType.FLOAT, "static hidden"),
         (0, [2, 32], ir.DataType.BFLOAT16, "only FLOAT"),
-        (3, [3, 96, 2], ir.DataType.FLOAT16, "same FLOAT/FLOAT16"),
+        (3, [3, 96, 2], ir.DataType.FLOAT16, "same dtype"),
         (1, [2, 4], ir.DataType.FLOAT, "router_probs"),
         (2, [3, 96, 17], ir.DataType.UINT8, "raw"),
         (3, [3, 96, 1], ir.DataType.FLOAT, "scales"),
@@ -512,6 +512,136 @@ def test_packed_lowering_fails_atomically(tmp_path):
         register_function_bodies(model, moe_fallback=True)
     ir.save(model, after)
     assert before.read_bytes() == after.read_bytes()
+
+
+def _int3_model(fc1_bits, fc2_bits):
+    model = _model(dtype=ir.DataType.FLOAT16, clipped=True, k=2, zero_points=False)
+    node = next(iter(model.graph))
+    for name, value in (
+        ("block_size", 32),
+        ("fc1_expert_weight_bits", fc1_bits),
+        ("fc2_expert_weight_bits", fc2_bits),
+        ("fc3_expert_weight_bits", fc1_bits),
+    ):
+        node.attributes[name] = ir.AttrInt64(name, value)
+    rng = np.random.default_rng(3)
+    dense = []
+    for weight_slot, scale_slot, zero_slot, rows, width, bits in (
+        (2, 3, 11, 128, 32, fc1_bits),
+        (5, 6, 12, 32, 64, fc2_bits),
+    ):
+
+        def pack(codes, bits):
+            packed = [
+                list(
+                    sum(int(code) << (bits * i) for i, code in enumerate(row)).to_bytes(
+                        (codes.shape[-1] * bits + 7) // 8, "little"
+                    )
+                )
+                for row in codes.reshape(-1, codes.shape[-1])
+            ]
+            return np.asarray(packed, dtype=np.uint8).reshape(*codes.shape[:-1], -1)
+
+        def bind(index, values):
+            previous = node.inputs[index]
+            if previous is not None:
+                del model.graph.initializers[previous.name]
+            value = _value(f"packed_{index}", values)
+            model.graph.initializers.add(value)
+            node.replace_input_with(index, value)
+
+        codes = rng.integers(0, 1 << bits, (3, rows, width), dtype=np.uint8)
+        if bits == 3:
+            codes[2, 0, :8] = np.arange(8, dtype=np.uint8)
+        scales = (
+            rng.uniform(0.001, 0.04, (3, rows, width // 32)) * min(1, 8 / (1 << bits))
+        ).astype(np.float16)
+        zeros = np.full(scales.shape, 1 << (bits - 1), dtype=np.uint8)
+        if bits != 3:
+            zeros = rng.integers(0, 1 << bits, scales.shape, dtype=np.uint8)
+            bind(zero_slot, pack(zeros, bits))
+        bind(weight_slot, pack(codes, bits))
+        bind(scale_slot, scales)
+        dense.append(
+            (codes.astype(np.float64) - np.repeat(zeros, 32, axis=-1))
+            * np.repeat(scales.astype(np.float64), 32, axis=-1)
+        )
+    return model, dense
+
+
+@pytest.mark.skipif(not onnx.defs.has("Unpack", 29), reason="requires Unpack-29")
+@pytest.mark.parametrize("bits", [(3, 3), (4, 3), (3, 2), (8, 3)])
+def test_int3_selected_unpack_qdq_matches_independent_reference(tmp_path, bits):
+    from onnx.reference import ReferenceEvaluator
+
+    model, (fc1, fc2) = _int3_model(*bits)
+    feeds = _feeds(count=3, dtype=np.float16)
+    feeds["router"][:] = [[0, -1, 2], [2, -1, 0], [1, -1, 1]]
+    expected = []
+    for x, logits, weights in zip(
+        feeds["x"], feeds["router"], feeds["routing_weights"], strict=True
+    ):
+        ids = sorted((0, 2), key=lambda i: (logits[i], i), reverse=True)
+        routing = weights[ids].astype(np.float64)
+        routing /= routing.sum()
+        result = np.zeros(32)
+        for expert, weight in zip(ids, routing, strict=True):
+            gate, up = (fc1[expert] @ x).reshape(64, 2).T
+            gate = np.minimum(gate, 0.2)
+            up = np.clip(up, -0.2, 0.2) + 0.3
+            result += weight * (fc2[expert] @ (gate / (1 + np.exp(-1.7 * gate)) * up))
+        expected.append(result)
+    original = {
+        name: value.const_value.tobytes() for name, value in model.graph.initializers.items()
+    }
+    with override_flags(experimental_opset29=True):
+        optimize_model(model, ep="onnx-standard", dtype=ir.DataType.FLOAT16)
+    graph = model.graph
+    nodes = list(graph)
+    assert not model.functions and not any(node.domain for node in nodes)
+    gathered_ids = next(node.outputs[0] for node in nodes if node.op_type == "Unique")
+    for name, payload in original.items():
+        original_value = graph.initializers[name]
+        assert original_value.const_value.tobytes() == payload
+        (gather,) = original_value.consumers()
+        assert gather.op_type == "Gather" and gather.inputs[1] is gathered_ids
+    unpack = [
+        node
+        for node in nodes
+        if node.op_type == "Unpack" and node.attributes["bits"].value == 3
+    ]
+    assert len(unpack) == bits.count(3)
+    for node in unpack:
+        assert node.inputs[0].producer().op_type == "Gather"
+        assert node.attributes["axis"].value == -1
+        count = node.inputs[1].const_value.numpy()
+        assert count.shape == () and count.dtype == np.int64 and count.item() in {32, 64}
+        (dq,) = node.outputs[0].consumers()
+        assert dq.op_type == "DequantizeLinear" and dq.attributes["block_size"].value == 32
+        (gmm,) = dq.outputs[0].consumers()
+        assert gmm.op_type == "GroupedMatMul" and gmm.inputs[1] is dq.outputs[0]
+    path = tmp_path / "int3.onnx"
+    ir.save(model, path)
+    onnx.checker.check_model(str(path), full_check=True)
+    evaluator = ReferenceEvaluator(str(path))
+    (actual,) = evaluator.run(None, feeds)
+    np.testing.assert_allclose(actual, np.asarray(expected, np.float16), atol=4e-5, rtol=5e-4)
+    (empty,) = evaluator.run(None, _feeds(count=0, dtype=np.float16))
+    assert empty.shape == (0, 32)
+
+
+def test_int3_rejects_noncanonical_layout_and_native_export():
+    model, _ = _int3_model(3, 4)
+    with pytest.raises(SparseMoEExportError, match="no qualified packed bit-width ABI"):
+        optimize_model(model, ep="cpu", dtype=ir.DataType.FLOAT16)
+    node = next(iter(model.graph))
+    node.replace_input_with(11, node.inputs[12])
+    with pytest.raises(ValueError, match="implicit symmetric zero point 4"):
+        validate_call(node)
+    node.replace_input_with(11, None)
+    node.inputs[2].shape = ir.Shape([3, 128, 16])
+    with pytest.raises(ValueError, match="packed weights along the last axis"):
+        validate_call(node)
 
 
 @_requires_opset29

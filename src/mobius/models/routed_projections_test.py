@@ -134,8 +134,8 @@ def test_grouped_specialized_ffn_slots_match_independent_projections(variant):
     np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=1e-5)
 
 
-@pytest.mark.parametrize("all_identity", [False, True])
-def test_longcat_only_projects_real_slots(all_identity):
+@pytest.mark.parametrize("mode", ["mixed", "all_identity", "empty"])
+def test_longcat_only_projects_real_slots(mode):
     config = LongcatFlashConfig(
         hidden_size=4,
         moe_intermediate_size=3,
@@ -148,16 +148,19 @@ def test_longcat_only_projects_real_slots(all_identity):
     )
     module = _LongcatFlashMoE(config)
     builder, op, graph = create_test_builder()
-    hidden = create_test_input(builder, "hidden", [1, 2, 4])
+    hidden = create_test_input(builder, "hidden", [1, "sequence", 4])
     with (
         override_flags(experimental_opset29=True),
         build_context(ep_registry.require("onnx-standard")),
     ):
         output = module(op, hidden)
     weights = _weights(module, graph)
+    all_identity = mode == "all_identity"
     bias = np.array([-2 if all_identity else 2, -3, 3, 0 if all_identity else -2], np.float32)
     graph.initializers["router.e_score_correction_bias"].const_value = ir.tensor(bias)
     x = np.array([[[0.5, -1, 0.3, 1.2], [-0.2, 0.4, -0.8, 0.7]]], np.float32)
+    if mode == "empty":
+        x = x[:, :0]
     probs = _softmax(x @ weights["router.classifier.weight"].T)
     selected = np.argsort(-(probs + bias), axis=-1)[..., :2]
     expected = np.zeros_like(x)

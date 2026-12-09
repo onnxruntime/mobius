@@ -124,7 +124,9 @@ class TestMoELayer:
         with (
             override_flags(experimental_opset29=True),
             build_context(ep_registry.require("onnx-standard")),
-            pytest.raises(SparseMoEExportError, match="ordinary unquantized MLP experts"),
+            pytest.raises(
+                SparseMoEExportError, match="ordinary unquantized Linear projections"
+            ),
         ):
             layer(op, hidden)
 

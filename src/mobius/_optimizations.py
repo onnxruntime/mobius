@@ -832,7 +832,7 @@ def optimize_model(
             if not native_moe_available(caps, node_dtype, packed=node.op_type == "QMoE"):
                 raise unsupported_moe(
                     f"{caps.name!r} cannot execute native {node.op_type} at {node_dtype}; "
-                    "Selected-expert INT4 QDQ requires experimental opset 29 on onnx-standard."
+                    "Selected-expert INT4/INT3 QDQ requires experimental opset 29 on onnx-standard."
                 )
             if node.op_type == "QMoE":
                 if any(
