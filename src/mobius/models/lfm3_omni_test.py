@@ -12,6 +12,9 @@ import onnx_ir as ir
 import pytest
 
 from mobius import build_from_module
+from mobius.integrations.onnx_genai.workflow_metadata import (
+    write_native_vlm_package_metadata,
+)
 from mobius.integrations.ort_genai import write_ort_genai_config
 from mobius.models.lfm3_omni import Lfm3OmniForConditionalGeneration
 
@@ -63,6 +66,16 @@ def test_omni_has_no_ort_genai_config(tmp_path):
     )
     with pytest.raises(ValueError, match="Lfm3OmniPipeline"):
         write_ort_genai_config(package, str(tmp_path))
+    assert not list(tmp_path.iterdir())
+
+
+def test_omni_has_no_onnx_genai_metadata(tmp_path):
+    config = lfm3_omni_config()
+    package = build_from_module(
+        Lfm3OmniForConditionalGeneration(config), config, task="lfm3-omni"
+    )
+    with pytest.raises(ValueError, match="Lfm3OmniPipeline"):
+        write_native_vlm_package_metadata(package, str(tmp_path), config=config)
     assert not list(tmp_path.iterdir())
 
 

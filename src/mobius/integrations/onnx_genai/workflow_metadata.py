@@ -5933,6 +5933,13 @@ def build_vlm_workflow_metadata(
             "onnx-genai cannot bind Qwen4-Exp ple_input_ids and four-axis "
             "position state; use the decoder's mobius.state_manifest metadata"
         )
+    if getattr(config, "model_type", None) in {"lfm3_audio", "lfm3_omni"}:
+        raise ValueError(
+            "The onnx-genai VLM workflow has no audio preprocessing and no speech "
+            "output, so it cannot run LFM3-Audio or LFM3-Omni; run them with "
+            "mobius.integrations.lfm3_audio.Lfm3AudioPipeline or "
+            "mobius.integrations.lfm3_omni.Lfm3OmniPipeline."
+        )
     required = {"vision_encoder", "embedding", "decoder"}
     missing = sorted(required.difference(pkg.keys()))
     if missing:

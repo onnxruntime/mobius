@@ -67,7 +67,8 @@ LFM3-Omni is float32 only and runs through
 `mobius.integrations.lfm3_omni.Lfm3OmniPipeline`. ORT GenAI has no `lfm3_omni`
 model type, and its `lfm3_audio` type does not load the graphs exported here
 (batched clips and a speech-code input), so `--runtime ort-genai` is refused
-for LFM3-Omni and LFM3-Audio.
+for LFM3-Omni and LFM3-Audio. `--runtime onnx-genai` is refused for both too:
+its VLM workflow has no audio preprocessing and no speech output.
 
 Supports **290+ Transformers model types** and **10 Diffusers component types**
 across **40+ task types** and **100+ reusable components**.
