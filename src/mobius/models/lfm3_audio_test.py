@@ -14,6 +14,7 @@ import pytest
 from mobius import build_from_module
 from mobius._configs import Lfm2Config, Lfm3AudioConfig
 from mobius._testing import create_test_builder, create_test_input
+from mobius.integrations.ort_genai import write_ort_genai_config
 from mobius.models.lfm3_audio import Lfm3AudioEncoder, Lfm3AudioForConditionalGeneration
 
 # tests/_test_configs.py provides the tiny LFM3-Audio config.
@@ -98,6 +99,16 @@ def test_encoder_builds_dynamic_batch_and_frames():
     assert len(graph.outputs) == 2
     assert any(node.op_type == "Attention" for node in graph)
     assert any(node.op_type == "CausalConvWithState" for node in graph)
+
+
+def test_audio_has_no_ort_genai_config(tmp_path):
+    config = lfm3_audio_config()
+    package = build_from_module(
+        Lfm3AudioForConditionalGeneration(config), config, task="lfm3-audio"
+    )
+    with pytest.raises(ValueError, match="Lfm3AudioPipeline"):
+        write_ort_genai_config(package, str(tmp_path))
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("ep", ["cpu", "onnx-standard"])

@@ -64,8 +64,10 @@ memory under GenAI, and at about 27 GB with the `chunk_size` search option set
 to 2048.
 
 LFM3-Omni is float32 only and runs through
-`mobius.integrations.lfm3_omni.Lfm3OmniPipeline`; no ORT GenAI release has an
-`lfm3_omni` model type, so it has no GenAI package.
+`mobius.integrations.lfm3_omni.Lfm3OmniPipeline`. ORT GenAI has no `lfm3_omni`
+model type, and its `lfm3_audio` type does not load the graphs exported here
+(batched clips and a speech-code input), so `--runtime ort-genai` is refused
+for LFM3-Omni and LFM3-Audio.
 
 Supports **290+ Transformers model types** and **10 Diffusers component types**
 across **40+ task types** and **100+ reusable components**.

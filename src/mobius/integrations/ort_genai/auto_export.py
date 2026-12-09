@@ -2372,6 +2372,13 @@ def write_ort_genai_config(
             "KV caches, DPM-Solver sampling, and prefilled voice-prompt caches; it "
             "cannot be represented by an ONNX Runtime GenAI configuration."
         )
+    if getattr(config, "model_type", None) in ("lfm3_audio", "lfm3_omni"):
+        raise ValueError(
+            "LFM3-Audio and LFM3-Omni graphs take batched clips and speech codes, which "
+            "ONNX Runtime GenAI does not load; run them with "
+            "mobius.integrations.lfm3_audio.Lfm3AudioPipeline or "
+            "mobius.integrations.lfm3_omni.Lfm3OmniPipeline."
+        )
     os.makedirs(directory, exist_ok=True)
     if set(pkg) in ({"audio_encoder"}, {"speaker_encoder"}) and getattr(
         pkg, "gguf_projector_type", None
