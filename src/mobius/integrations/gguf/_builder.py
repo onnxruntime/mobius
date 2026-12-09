@@ -6740,7 +6740,7 @@ def build_from_gguf(
         if lossless_packed:
             from mobius.integrations.gguf._shard_set import open_gguf_model
 
-            native_path = _resolve_gguf_path(gguf_path, keep_quantized)
+            native_path = str(_resolve_gguf_path(gguf_path, keep_quantized))
             native_source = (
                 _gguf_model if _gguf_model is not None else open_gguf_model(native_path)
             )
