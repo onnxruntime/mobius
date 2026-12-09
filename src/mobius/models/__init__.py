@@ -95,6 +95,7 @@ __all__ = [
     "HunYuanV1DenseCausalLMModel",
     "HyV3CausalLMModel",
     "HyV3MtpModel",
+    "Hy4GGUFModel",
     "HunYuanVLMoTModel",
     "HunyuanDiT2DModel",
     "IPAdapterModel",
@@ -382,6 +383,7 @@ from mobius.models.hunyuan_dit import HunyuanDiT2DModel
 from mobius.models.hunyuan_v1 import HunYuanV1DenseCausalLMModel
 from mobius.models.hunyuan_vl_mot import HunYuanVLMoTModel
 from mobius.models.hy_v3 import HyV3CausalLMModel, HyV3MtpModel
+from mobius.models.hy_v4 import Hy4GGUFModel
 from mobius.models.internlm import InternLM2CausalLMModel
 from mobius.models.internvl import InternVL2Model
 from mobius.models.jamba import JambaCausalLMModel

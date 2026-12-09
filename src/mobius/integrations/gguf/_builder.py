@@ -6895,6 +6895,30 @@ def build_from_gguf(
     )
     if not lossless_packed:
         _reject_packed_routed_experts(gguf_model)
+    if gguf_model.architecture == "hy_v4":
+        if (
+            static_cache
+            or task is not None
+            or output_layer_indices is not None
+            or target_config is not None
+        ):
+            raise ValueError(
+                "Hy4 currently exports text-only dynamic compressed-cache decoding; "
+                "static cache, task overrides, and drafter feature outputs are not implemented."
+            )
+        if not keep_quantized:
+            raise ValueError(
+                "Hy4 requires original GGUF bytes; dense weight export is not supported."
+            )
+        from mobius.integrations.gguf._hy_v4 import build_hy4_from_source
+
+        return build_hy4_from_source(
+            gguf_model,
+            dtype=dtype,
+            execution_provider=execution_provider,
+            source_path=Path(gguf_path),
+            source_filename=logical_source_filename,
+        )
     if lossless_packed:
         reuse_gguf_weights = False
     if reuse_gguf_weights and isinstance(gguf_model, GgufShardSet):

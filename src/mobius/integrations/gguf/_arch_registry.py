@@ -1824,6 +1824,19 @@ _SPECS: tuple[GGUFArchitectureSpec, ...] = (
             "deferred."
         ),
     ),
+    GGUFArchitectureSpec(
+        gguf_arch="hy_v4",
+        model_type="hy_v4",
+        module_type="Hy4GGUFModel",
+        tensor_map_recipe=("hy_v4_native",),
+        config_postprocessor="hy_v4",
+        reason=(
+            "Final Hy4 text uses original external GGUF bytes, compressed dynamic MLA "
+            "state, shared DSA indices, fp32 iHC, and GroupedMatMul-29 experts. "
+            "Requires experimental opset 29 and onnx-standard. Vision/DFly2, static "
+            "cache, nonstandard STQ1_0 type 44, and full-checkpoint runtime are not supported."
+        ),
+    ),
     # ------------------------- Remaining conventional-attention MoE (audited/deferred)
     GGUFArchitectureSpec(
         gguf_arch="arctic",

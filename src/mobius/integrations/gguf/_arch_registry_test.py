@@ -59,7 +59,7 @@ from mobius.integrations.gguf._upstream import upstream_architectures
 #: Number of importable architectures. Pinned so that adding support is a
 #: deliberate act that also updates the documented support matrix, and so that
 #: accidentally losing an architecture is a failure rather than a silence.
-_EXPECTED_SUPPORTED_COUNT = 106
+_EXPECTED_SUPPORTED_COUNT = 107
 _PROMOTED_CONVENTIONAL_DECODERS = frozenset(
     {
         "bitnet",
@@ -173,6 +173,7 @@ _FINAL_CENSUS_SUFFIXLESS_TENSORS = frozenset(
 # modules before joining this set.
 _EXPECTED_QUANTIZED_IMPORT_ARCHITECTURES = frozenset(
     {
+        "hy_v4",
         "apertus",
         "arcee",
         "baichuan",
@@ -443,7 +444,7 @@ class TestNamespaceHygiene:
         went unmapped or were unreachable.
         """
         assert spec.gguf_arch in upstream_architectures(), (
-            f"{spec.gguf_arch!r} is not one of the 148 pinned GGUF formats. "
+            f"{spec.gguf_arch!r} is not one of the 149 pinned GGUF formats. "
             "If it is a defensive spelling, declare it in `aliases` instead of "
             "as the canonical name."
         )
@@ -460,7 +461,7 @@ class TestNamespaceHygiene:
     def test_registry_exactly_closes_the_pinned_census(self) -> None:
         specs = iter_arch_specs()
         _validate_census_closure(specs, frozenset(upstream_architectures()))
-        assert len(specs) == 148
+        assert len(specs) == 149
         assert {spec.gguf_arch for spec in specs} == set(upstream_architectures())
 
     @pytest.mark.parametrize(
@@ -1647,7 +1648,7 @@ class TestRejectionsAreActionable:
     def test_an_unknown_architecture_is_distinguished_from_an_upstream_one(self) -> None:
         with pytest.raises(
             UnsupportedGGUFArchitectureError,
-            match="not among the 148 pinned",
+            match="not among the 149 pinned",
         ):
             get_arch_spec("definitely-not-real")
 

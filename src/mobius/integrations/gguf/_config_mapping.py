@@ -5343,7 +5343,14 @@ def _qwen4exp_postprocess(
 # Keyed by postprocessor name rather than by ``model_type``: the old
 # model_type keying is what let the Gemma weight processor drift out of reach
 # when an architecture's model_type gained a ``_text`` suffix.
+def _hy_v4_postprocess(config, metadata, model):
+    from mobius.integrations.gguf._hy_v4 import hy4_config
+
+    return hy4_config(model)[0]
+
+
 _CONFIG_POSTPROCESSORS: dict[str, Any] = {
+    "hy_v4": _hy_v4_postprocess,
     "conventional_legacy": _conventional_legacy_postprocess,
     "exact_legacy_gguf": _exact_legacy_gguf_postprocess,
     "dflash": _dflash_postprocess,

@@ -50,11 +50,15 @@ from typing import Any
 
 UPSTREAM_COMMIT = "8d9af256337d1a501250f9bbf4c0859a654bddd6"
 EXTERNAL_ARCHITECTURE_PINS = {
+    "hy_v4": (
+        "AngelSlim/Hy4-GGUF@3ab6319e385d482075b5e9eb6e4bc1c3ffede8ec;"
+        "Little0o0/llama.cpp@f8d4cc414546b8320a281f4c1364aba5f07d4149"
+    ),
     "qwen4exp": (
         "unsloth/Qwen3.8-Flash-Next-GGUF@d3bc75ee6ccef3efc1e228ec00a6cc2cdb1e2249;"
         "unsloth/Qwen4-35B-A3B-GGUF@3ef64303abd0e81681d257437fc35d1ab0d49519;"
         "llama.cpp@59b716523f1ba73be12a9f0f51eb4c072b7fa523"
-    )
+    ),
 }
 
 _DATA_PACKAGE = "mobius.integrations.gguf._upstream_data"
@@ -199,6 +203,62 @@ def upstream_architectures() -> dict[str, UpstreamArchitecture]:
         )
         for name, fields in _payload()["architectures"].items()
     }
+    architectures["hy_v4"] = UpstreamArchitecture(
+        gguf_arch="hy_v4",
+        cohort="post-census-final-hy4",
+        cpp_loader=True,
+        dual_moe=False,
+        tensor_names=(
+            "token_embd.weight",
+            "output.weight",
+            "output_norm.weight",
+            "output_hc_fn.weight",
+            "output_hc_base.weight",
+            "output_hc_scale.weight",
+            *(
+                f"blk.{{bid}}.{name}.weight"
+                for name in (
+                    "attn_norm",
+                    "attn_sinks",
+                    "attn_q_a",
+                    "attn_q_a_norm",
+                    "attn_q_b",
+                    "attn_kv_a_mqa",
+                    "attn_kv_a_norm",
+                    "attn_k_b",
+                    "attn_v_b",
+                    "attn_gate",
+                    "attn_output",
+                    "ffn_norm",
+                    "hc_attn_fn",
+                    "hc_attn_base",
+                    "hc_attn_scale",
+                    "hc_ffn_fn",
+                    "hc_ffn_base",
+                    "hc_ffn_scale",
+                    "ffn_gate",
+                    "ffn_up",
+                    "ffn_down",
+                    "ffn_gate_inp",
+                    "ffn_gate_exps",
+                    "ffn_up_exps",
+                    "ffn_down_exps",
+                    "ffn_gate_shexp",
+                    "ffn_up_shexp",
+                    "ffn_down_shexp",
+                    "indexer.attn_q_b",
+                    "indexer.attn_k",
+                    "indexer.k_norm",
+                    "indexer.proj",
+                )
+            ),
+            "blk.{bid}.indexer.k_norm.bias",
+            "blk.{bid}.exp_probs_b.bias",
+        ),
+        expert_tensor_suffixes=("weight",),
+        tensor_closure_status="exact final Hy4 native split-MLA/iHC/DSA text tensor closure",
+        loader_source=EXTERNAL_ARCHITECTURE_PINS["hy_v4"],
+    )
     common = (
         "blk.{bid}.ffn_down_exps.weight",
         "blk.{bid}.ffn_gate_exps.weight",
