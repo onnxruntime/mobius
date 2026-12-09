@@ -811,8 +811,6 @@ def optimize_model(
     qmoe_fallback = moe_fallback and caps.name == "onnx-standard"
     for root in (model.graph, *(function.graph for function in model.functions.values())):
         for node in root.all_nodes():
-            if (node.domain, node.op_type) == ("pkg.nxrt", "BlockQuantizedMoE"):
-                raise unsupported_moe("pkg.nxrt::BlockQuantizedMoE is not an export route.")
             if node.domain != "com.microsoft" or node.op_type not in {"MoE", "QMoE"}:
                 continue
             if node.op_type == "MoE" and moe_fallback:
