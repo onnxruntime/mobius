@@ -10,6 +10,7 @@ import math
 from pathlib import Path
 
 import numpy as np
+import onnx
 import onnx_ir as ir
 import onnxruntime as ort
 import pytest
@@ -25,6 +26,7 @@ from mobius._configs import (
     VisionConfig,
     WhisperConfig,
 )
+from mobius._flags import override_flags
 from mobius._testing import make_config
 from mobius.components import Linear, QuantizedLinear
 from mobius.models import CausalLMModel
@@ -98,8 +100,8 @@ def _decode_symmetric_olive_weight(
     return (codes.astype(np.float32) - zero_point) * expanded_scales
 
 
-def _build(module):
-    return build_from_module(module, module.config, task=module.default_task)
+def _build(module, **kwargs):
+    return build_from_module(module, module.config, task=module.default_task, **kwargs)
 
 
 def _canonical_checkpoint(package):
@@ -1213,14 +1215,23 @@ def _tiny_qwen_vision_config():
 @pytest.mark.parametrize("method", ["olive", "gptq", "awq"])
 @pytest.mark.parametrize("model_class", [Qwen2MoECausalLMModel, Qwen3NextCausalLMModel])
 @pytest.mark.parametrize("component_plan", [False, True], ids=["legacy", "component"])
+@pytest.mark.opset29
 def test_shared_expert_gate_float_checkpoint_binds(model_class, component_plan, method):
+    if model_class is Qwen3NextCausalLMModel and not onnx.defs.has("GroupedMatMul", 29):
+        pytest.skip("Qwen3Next shared-gate export requires the GroupedMatMul-29 schema")
     quantization = _quantization(quant_method=method)
     config = _tiny_decoder_config(
         quantization, {"model": quantization} if component_plan else None
     )
     module = model_class(config)
     assert type(module.model.layers[0].mlp.shared_expert_gate) is Linear
-    package = _build(module)
+    with override_flags(experimental_opset29=True):
+        package = _build(
+            module,
+            execution_provider=(
+                "onnx-standard" if model_class is Qwen3NextCausalLMModel else "default"
+            ),
+        )
     target = "model.layers.0.mlp.shared_expert_gate.weight"
     value = _floats(1, 32)
 

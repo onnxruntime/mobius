@@ -58,6 +58,11 @@ ORT 1.31.1 cannot execute these graphs directly. There is no production
 opset-24 expansion or performance/memory-use promise. Default dependency
 minimums are unchanged.
 
+L1 graph-construction checks still run with released ONNX packages. Only
+`GroupedMatMul` checker calls and public standard-export fixtures that require
+its schema are skipped when that schema is absent. The pinned-schema CI job
+runs the L1 suite as well, keeping these validations covered.
+
 ## Supported ABI
 
 * Input 0: FLOAT or FLOAT16 hidden states `[T,H]` or `[B,S,H]`, positive static
