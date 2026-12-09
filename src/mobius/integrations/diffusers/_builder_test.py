@@ -797,6 +797,25 @@ class TestBuildDiffusersPipelineSuccess:
     @patch(
         "mobius.integrations.diffusers._builder._load_diffusers_pipeline_index",
     )
+    def test_graph_name_uses_pipeline_class_for_local_directory(
+        self,
+        mock_load_index,
+        mock_load_config,
+        mock_build_from_module,
+        tmp_path,
+    ):
+        """A local pipeline directory is not written into the graph name."""
+        self._mock_build_for_vae(mock_load_index, mock_load_config, mock_build_from_module)
+        result = build_diffusers_pipeline(str(tmp_path), load_weights=False)
+        assert result["vae"].graph.name == "FluxPipeline/vae"
+
+    @patch("mobius.integrations.diffusers._builder.build_from_module")
+    @patch(
+        "mobius.integrations.diffusers._builder._load_diffusers_component_config",
+    )
+    @patch(
+        "mobius.integrations.diffusers._builder._load_diffusers_pipeline_index",
+    )
     def test_multi_model_subpackage_prefixed(
         self,
         mock_load_index,

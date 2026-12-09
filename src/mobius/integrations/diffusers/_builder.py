@@ -546,6 +546,8 @@ def build_diffusers_pipeline(
     package = ModelPackage({})
     component_configs: dict[str, dict] = {}
     pipeline_class = str(pipeline_index.get("_class_name", "DiffusionPipeline"))
+    # Exported graphs must not record the filesystem path of a local pipeline.
+    graph_source_name = pipeline_class if os.path.isdir(model_id) else model_id
 
     for component_name, component_info in pipeline_index.items():
         if component_name.startswith("_"):
@@ -616,14 +618,14 @@ def build_diffusers_pipeline(
 
         # Flatten sub-package into the top-level package
         if len(sub_pkg) == 1 and "model" in sub_pkg:
-            sub_pkg["model"].graph.name = f"{model_id}/{component_name}"
+            sub_pkg["model"].graph.name = f"{graph_source_name}/{component_name}"
             package[component_name] = sub_pkg["model"]
         else:
             for sub_name, sub_model in sub_pkg.items():
                 package_name = (
                     component_name if sub_name == "model" else f"{component_name}_{sub_name}"
                 )
-                sub_model.graph.name = f"{model_id}/{package_name}"
+                sub_model.graph.name = f"{graph_source_name}/{package_name}"
                 package[package_name] = sub_model
 
         if load_weights:
