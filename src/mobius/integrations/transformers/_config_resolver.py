@@ -195,6 +195,8 @@ def _model_type_from_architectures(architectures) -> str | None:
     import transformers
 
     for architecture in architectures:
+        if architecture == "DSparkDraftModel":
+            return architecture
         model_class = getattr(transformers, str(architecture), None)
         config_class = getattr(model_class, "config_class", None)
         model_type = getattr(config_class, "model_type", None)

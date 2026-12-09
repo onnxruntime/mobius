@@ -145,7 +145,10 @@ def use_original_gguf_decay(module, config) -> frozenset[str]:
     from mobius.components import GatedDeltaNet, OriginalDecayGatedDeltaNet
     from mobius.integrations.gguf._builder import _replace_child_module
     from mobius.models.kimi_k3 import KimiK3DeltaAttention
-    from mobius.models.kimi_k31 import OriginalDecayKimiK31DeltaAttention
+    from mobius.models.kimi_k31 import (
+        KimiK31DeltaAttention,
+        OriginalDecayKimiK31DeltaAttention,
+    )
     from mobius.models.qwen4_exp import Qwen4ExpGatedDeltaNet
     from mobius.models.qwen35 import Qwen35GatedDeltaNet
 
@@ -162,6 +165,7 @@ def use_original_gguf_decay(module, config) -> frozenset[str]:
     }
     if config.model_type == "kimi_k31":
         replacements[KimiK3DeltaAttention] = OriginalDecayKimiK31DeltaAttention
+        replacements[KimiK31DeltaAttention] = OriginalDecayKimiK31DeltaAttention
     paths = set()
     for name, child in list(module.named_modules()):
         replacement = replacements.get(type(child))

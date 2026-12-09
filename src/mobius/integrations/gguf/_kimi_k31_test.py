@@ -170,8 +170,9 @@ def packed_sources(tmp_path_factory):
 
 
 @pytest.mark.parametrize("variant", _VARIANTS)
+@pytest.mark.parametrize("dtype", ["f32", None], ids=["explicit-f32", "default-bf16"])
 def test_public_mixed_packed_import_and_save_load_preserve_original_bytes(
-    packed_sources, variant
+    packed_sources, variant, dtype
 ) -> None:
     source = packed_sources[variant]
     codecs = _VARIANTS[variant]
@@ -185,7 +186,10 @@ def test_public_mixed_packed_import_and_save_load_preserve_original_bytes(
         tensors, tokens, low_rank_norm_eps=1e-5
     )
     with override_flags(experimental_opset29=True):
-        package = build_from_gguf(source, execution_provider="onnx-standard")
+        package = build_from_gguf(source, dtype=dtype, execution_provider="onnx-standard")
+    assert package.config.dtype == (
+        ir.DataType.FLOAT if dtype == "f32" else ir.DataType.BFLOAT16
+    )
     model = package["model"]
     assert model.graph.opset_imports[""] == 29
     assert sum(node.op_type == "GroupedMatMul" for node in model.graph) == 3
@@ -215,10 +219,20 @@ def test_public_mixed_packed_import_and_save_load_preserve_original_bytes(
     del feeds["past_key_values.1.key"], feeds["past_key_values.1.value"]
     feeds["past_key_values.1.latent"] = np.zeros((1, 0, 48), np.float32)
     feeds["past_key_values.1.index_key"] = np.zeros((1, 0, 8), np.float32)
+    if dtype is None:
+        import ml_dtypes
+
+        for name, value in feeds.items():
+            if name.startswith("past_key_values.") and "recurrent_state" not in name:
+                feeds[name] = value.astype(ml_dtypes.bfloat16)
     evaluator = ReferenceEvaluator(str(saved))
     actual_logits, actual_state = evaluator.run(["logits", "present.0.recurrent_state"], feeds)
-    np.testing.assert_allclose(actual_logits, expected_logits, rtol=2e-4, atol=2e-4)
-    np.testing.assert_allclose(actual_state, expected_state, rtol=2e-4, atol=2e-4)
+    # Keep the original F32 oracle gate; BF16 is compared at its compute precision.
+    rtol, atol = (2e-4, 2e-4) if dtype == "f32" else (0.02, 0.005)
+    np.testing.assert_allclose(
+        actual_logits.astype(np.float32), expected_logits, rtol=rtol, atol=atol
+    )
+    np.testing.assert_allclose(actual_state, expected_state, rtol=rtol, atol=atol)
 
     def run(ids, previous=None):
         state = (
@@ -247,7 +261,14 @@ def test_public_mixed_packed_import_and_save_load_preserve_original_bytes(
         expected = run(np.asarray([prefix], np.int64))
         for name, value in actual.items():
             target = expected[name][:, -len(chunk) :] if name == "logits" else expected[name]
-            np.testing.assert_allclose(value, target, rtol=2e-4, atol=2e-4, err_msg=name)
+            tolerance = 2e-4 if dtype == "f32" else 0.02
+            np.testing.assert_allclose(
+                value.astype(np.float32),
+                target.astype(np.float32),
+                rtol=tolerance,
+                atol=tolerance,
+                err_msg=name,
+            )
         previous = actual
     assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
     assert hashlib.sha256((destination / source.name).read_bytes()).hexdigest() == digest
@@ -255,6 +276,23 @@ def test_public_mixed_packed_import_and_save_load_preserve_original_bytes(
         package["model"].metadata_props["mobius.gguf.external_initializers"]
         == restored["model"].metadata_props["mobius.gguf.external_initializers"]
     )
+
+
+def test_gguf_capture_bridges_keep_original_packed_target_weights(packed_sources):
+    source = packed_sources["KLX-IQ1_S"]
+    with override_flags(experimental_opset29=True):
+        package = build_from_gguf(
+            source, output_layer_indices=[0, 1], execution_provider="onnx-standard"
+        )
+    assert set(package) == {"model", "embedding", "lm_head"}
+    for model in package.values():
+        assert all(
+            value.const_value is not None for value in model.graph.initializers.values()
+        )
+    package.save(source.parent, progress_bar=False)
+    manifest = json.loads((source.parent / "gguf-packed.json").read_text())
+    for model in manifest["models"]:
+        onnx.checker.check_model(str(source.parent / model["file"]), full_check=True)
 
 
 @pytest.mark.parametrize(

@@ -15,16 +15,55 @@ from mobius.tasks._base import ModelTask, _make_graph, _make_model
 
 
 class KimiK31CausalLMTask(ModelTask):
-    """Text-only dynamic states, with cell-aligned latent and index-key histories."""
+    """Dynamic KDA/DSA state, optional MoonViT3d, and target draft bridges."""
+
+    @staticmethod
+    def bind_shared_initializers(package):
+        if "lm_head" not in package:
+            return
+        from mobius.tasks._draft_target import DraftTargetCausalLMTask
+
+        # The existing shared-weight bridge helper uses the legacy model key.
+        view = (
+            package
+            if "model" in package
+            else ModelPackage(
+                {
+                    "model": package["decoder"],
+                    "embedding": package["embedding"],
+                    "lm_head": package["lm_head"],
+                }
+            )
+        )
+        DraftTargetCausalLMTask.bind_shared_initializers(view)
 
     def __init__(self, *, static_cache: bool = False, **_: object):
         if static_cache:
             raise ValueError("Kimi K3.1 requires dynamic heterogeneous KDA/DSA state")
 
     def build(self, module: nn.Module, config: ArchitectureConfig) -> ModelPackage:
+        from mobius._configs import KimiK31Config
+        from mobius.models.kimi_k31 import KimiK31CausalLMModel
+
+        if not isinstance(config, KimiK31Config) or not isinstance(
+            module, KimiK31CausalLMModel
+        ):
+            raise TypeError("KimiK31CausalLMTask requires a K3.1 model/config")
         graph, builder = _make_graph()
         batch, seq, past = "batch", "sequence_len", "past_sequence_len"
-        ids = builder.input("input_ids", dtype=ir.DataType.INT64, shape=[batch, seq])
+        vision = getattr(config, "vision_config_fields", None) is not None
+        ids = (
+            None
+            if vision
+            else builder.input("input_ids", dtype=ir.DataType.INT64, shape=[batch, seq])
+        )
+        embeds = (
+            builder.input(
+                "inputs_embeds", dtype=config.dtype, shape=[batch, seq, config.hidden_size]
+            )
+            if vision
+            else None
+        )
         mask = builder.input(
             "attention_mask", dtype=ir.DataType.INT64, shape=[batch, "total_sequence_len"]
         )
@@ -73,14 +112,19 @@ class KimiK31CausalLMTask(ModelTask):
                     for name, dtype, shape in specs
                 )
             )
-        logits, present = module(
+        kwargs = {"inputs_embeds": embeds} if vision else {}
+        result = module(
             builder.op,
             input_ids=ids,
             attention_mask=mask,
             position_ids=positions,
             past_key_values=states,
+            **kwargs,
         )
+        logits, present = result[:2]
         builder.add_output(logits, "logits")
+        if len(result) > 2:
+            builder.add_output(builder.op.Concat(*result[2], axis=-1), "target_hidden")
         for i, (state_names, values) in enumerate(zip(names, present)):
             for name, value in zip(state_names, values):
                 builder.add_output(value, f"present.{i}.{name}")
@@ -109,7 +153,93 @@ class KimiK31CausalLMTask(ModelTask):
             "rollback=whole-state;replay=exact-prior-state"
         )
         model.metadata_props["mobius.runtime_support"] = (
-            "Text graph only. No generic ORT GenAI heterogeneous cache adapter, "
-            "vision/image pipeline, or speculative draft head is provided."
+            "Dynamic heterogeneous-state decoder. Reorder/rollback the complete state; "
+            "partial acceptance requires replay from the pre-verification state. "
+            "No generic ORT GenAI heterogeneous cache adapter."
         )
-        return ModelPackage({"model": model}, config=config)
+        if not vision and not config.output_layer_indices:
+            return ModelPackage({"model": model}, config=config)
+        if not vision:
+            embed_graph, embedding = _make_graph()
+            tokens = embedding.input("input_ids", dtype=ir.DataType.INT64, shape=[batch, seq])
+            embedding.push_module("model", type(module.model).__qualname__)
+            try:
+                embedding.add_output(
+                    module.model.embed_tokens(embedding.op, tokens), "inputs_embeds"
+                )
+            finally:
+                embedding.pop_module()
+            package = ModelPackage(
+                {
+                    "model": model,
+                    "embedding": _make_model(embed_graph),
+                    "lm_head": _lm_head_model(module, config),
+                },
+                config=config,
+            )
+            self.bind_shared_initializers(package)
+            return package
+        encoder_graph, encoder = _make_graph()
+        fields = config.vision_config_fields
+        assert fields is not None
+        pixels = encoder.input(
+            "pixel_values",
+            dtype=ir.DataType.FLOAT,
+            shape=["patches", 3, fields["patch_size"], fields["patch_size"]],
+        )
+        grid = encoder.input("grid_thw", dtype=ir.DataType.INT64, shape=[3])
+        features = module.mm_projector(
+            encoder.op, module.vision_tower(encoder.op, pixels, grid)
+        )
+        encoder.add_output(features, "image_features")
+
+        embed_graph, embedding = _make_graph()
+        tokens = embedding.input("input_ids", dtype=ir.DataType.INT64, shape=[batch, seq])
+        media = embedding.input(
+            "image_features",
+            dtype=config.dtype,
+            shape=["image_tokens", config.hidden_size],
+        )
+        op = embedding.op
+        mask = op.Equal(tokens, config.media_placeholder_token_id)
+        safe_tokens = op.Where(mask, op.CastLike(0, tokens), tokens)
+        # Enter the parent scope explicitly when exporting the shared token table.
+        embedding.push_module("model", type(module.model).__qualname__)
+        try:
+            text = module.model.embed_tokens(op, safe_tokens)
+        finally:
+            embedding.pop_module()
+        zero = op.Expand(op.CastLike(0.0, media), [1, config.hidden_size])
+        padded = op.Concat(zero, media, axis=0)
+        offsets = op.CumSum(op.Cast(op.Reshape(mask, [-1]), to=ir.DataType.INT64), 0)
+        selected = op.Reshape(op.Gather(padded, offsets, axis=0), op.Shape(text))
+        embedding.add_output(
+            op.Where(op.Unsqueeze(mask, [-1]), selected, text), "inputs_embeds"
+        )
+        vision_model = _make_model(encoder_graph)
+        vision_model.metadata_props["mobius.vision_contract"] = (
+            "One processor-native media grid per call; T/H/W packed patch order; "
+            "bilinear divided-fixed position embedding; temporal mean and 2x2 spatial merge. "
+            "Concatenate output features in flattened-batch placeholder order."
+        )
+        components = {
+            "decoder": model,
+            "vision_encoder": vision_model,
+            "embedding": _make_model(embed_graph),
+        }
+        if config.output_layer_indices:
+            components["lm_head"] = _lm_head_model(module, config)
+        package = ModelPackage(components, config=config)
+        self.bind_shared_initializers(package)
+        return package
+
+
+def _lm_head_model(module, config):
+    graph, builder = _make_graph()
+    hidden = builder.input(
+        "hidden_states", dtype=config.dtype, shape=["batch", "sequence", config.hidden_size]
+    )
+    builder.add_output(
+        builder.op.Cast(module.lm_head(builder.op, hidden), to=ir.DataType.FLOAT), "logits"
+    )
+    return _make_model(graph)

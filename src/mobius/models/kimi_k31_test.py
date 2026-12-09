@@ -65,7 +65,9 @@ def _weights(model: ir.Model, seed: int = 73) -> dict[str, torch.Tensor]:
         data = rng.normal(0, 0.2, tuple(value.shape)).astype(np.float32)
         if "norm" in name and name.endswith(".weight"):
             data += 1
-        weights[name] = torch.from_numpy(data)
+        weights[name] = torch.from_numpy(data).to(
+            torch.bfloat16 if value.dtype == ir.DataType.BFLOAT16 else torch.float32
+        )
     apply_weights(model, weights)
     return weights
 
@@ -227,8 +229,12 @@ def test_grouped_situ_routes_on_full_input_without_executing_unselected_experts(
     np.testing.assert_allclose(actual, expected.numpy(), atol=2e-5, rtol=2e-5)
 
 
-def test_full_hybrid_state_is_chunk_invariant() -> None:
-    config = _config()
+@pytest.mark.parametrize("dtype", [ir.DataType.FLOAT, ir.DataType.BFLOAT16])
+def test_full_hybrid_state_is_chunk_invariant(dtype) -> None:
+    import ml_dtypes
+
+    config = _config(dtype=dtype)
+    cache_dtype = ml_dtypes.bfloat16 if dtype == ir.DataType.BFLOAT16 else np.float32
     with override_flags(experimental_opset29=True):
         package = build_from_module(
             KimiK31CausalLMModel(config),
@@ -241,7 +247,7 @@ def test_full_hybrid_state_is_chunk_invariant() -> None:
     evaluator = ReferenceEvaluator(ir.serde.serialize_model(model))
     state = {
         **{
-            f"past_key_values.{layer}.{kind}": np.zeros((2, 32, 3), np.float32)
+            f"past_key_values.{layer}.{kind}": np.zeros((2, 32, 3), cache_dtype)
             for layer in (0, 2)
             for kind in ("q_conv_state", "k_conv_state", "v_conv_state")
         },
@@ -249,8 +255,8 @@ def test_full_hybrid_state_is_chunk_invariant() -> None:
             f"past_key_values.{layer}.recurrent_state": np.zeros((2, 2, 16, 16), np.float32)
             for layer in (0, 2)
         },
-        "past_key_values.1.latent": np.zeros((2, 0, 20), np.float32),
-        "past_key_values.1.index_key": np.zeros((2, 0, 8), np.float32),
+        "past_key_values.1.latent": np.zeros((2, 0, 20), cache_dtype),
+        "past_key_values.1.index_key": np.zeros((2, 0, 8), cache_dtype),
     }
     ids = np.asarray([[1, 2, 3, 4, 5], [0, 7, 8, 9, 10]], np.int64)
     mask = np.asarray([[1, 1, 1, 1, 1], [0, 1, 1, 1, 1]], np.int64)
@@ -276,13 +282,49 @@ def test_full_hybrid_state_is_chunk_invariant() -> None:
             name.replace("present.", "past_key_values."): value
             for name, value in zip(outputs[1:], values[1:], strict=True)
         }
-    np.testing.assert_allclose(full[0], np.concatenate(chunks, 1), atol=3e-5, rtol=3e-5)
+    tolerance = 0.02 if dtype == ir.DataType.BFLOAT16 else 3e-5
+    np.testing.assert_allclose(
+        full[0].astype(np.float32),
+        np.concatenate(chunks, 1).astype(np.float32),
+        atol=tolerance,
+        rtol=tolerance,
+    )
     for expected, actual in zip(full[1:], values[1:], strict=True):
-        np.testing.assert_allclose(actual, expected, atol=3e-5, rtol=3e-5)
+        np.testing.assert_allclose(
+            actual.astype(np.float32),
+            expected.astype(np.float32),
+            atol=tolerance,
+            rtol=tolerance,
+        )
     onnx.checker.check_model(ir.serde.serialize_model(model), full_check=True)
 
 
-@pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16, ir.DataType.BFLOAT16])
+@pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16])
 def test_unqualified_compute_dtypes_fail_closed(dtype) -> None:
-    with pytest.raises(ValueError, match="only f32"):
+    with pytest.raises(ValueError, match="only f32/bf16"):
         KimiK31CausalLMModel(_config(dtype=dtype))
+
+
+def test_bf16_state_contract_preserves_float32_recurrence_and_parameters() -> None:
+    config = _config(dtype=ir.DataType.BFLOAT16)
+    with override_flags(experimental_opset29=True):
+        package = build_from_module(
+            KimiK31CausalLMModel(config),
+            config,
+            KimiK31CausalLMTask(),
+            execution_provider="onnx-standard",
+        )
+    model = package["model"]
+    _weights(model)
+    for value in (*model.graph.inputs, *model.graph.outputs):
+        if "recurrent_state" in value.name:
+            assert value.dtype == ir.DataType.FLOAT
+        elif "state" in value.name or "latent" in value.name or "index_key" in value.name:
+            assert value.dtype == ir.DataType.BFLOAT16
+    for name, value in model.graph.initializers.items():
+        if any(
+            part in name
+            for part in ("A_log", "dt_bias", "conv1d", "res_score", "correction_bias")
+        ):
+            assert value.dtype == ir.DataType.FLOAT, name
+    onnx.checker.check_model(ir.serde.serialize_model(model), full_check=True)

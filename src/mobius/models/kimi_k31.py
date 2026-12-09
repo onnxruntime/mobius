@@ -1,12 +1,13 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Kimi K3.1 Pro text decoder with gated DSA and selected-expert latent SiTU.
+"""Kimi K3.1 Pro gated DSA/KDA, selected latent SiTU, and MoonViT3d wiring.
 
 Replicates the GGUF text contract in llama.cpp kimi-k31.cpp at
 98c7da3730c48714ded9bb79cc74da276cebf0a0. Inputs are token IDs, a full-prefix
 mask, and heterogeneous KDA/latent-DSA states; outputs are logits and states.
-Vision preprocessing, image encoding and speculative draft heads are not exported.
+Native vision uses dedicated encoder/embedding/decoder graphs. Optional target
+captures expose the pre-norm mixture read by the next consumer for released DSpark.
 """
 
 from __future__ import annotations
@@ -15,7 +16,13 @@ import onnx_ir as ir
 from onnxscript import OpBuilder, nn
 
 from mobius._configs import ArchitectureConfig, KimiK31Config
-from mobius.components import GroupedMoELayer, LayerNorm, Linear, RMSNorm
+from mobius.components import (
+    GroupedMoELayer,
+    LayerNorm,
+    Linear,
+    RMSNorm,
+    create_attention_bias,
+)
 from mobius.models.base import embedding_for_config
 from mobius.models.deepseek import DeepSeekMoEGate
 from mobius.models.kimi_k3 import (
@@ -24,12 +31,36 @@ from mobius.models.kimi_k3 import (
     KimiK3DeltaAttention,
     KimiK3MLAAttention,
     KimiK3TextModel,
+    _DepthwiseConv1d,
     _KimiK3LatentMoE,
     _SiTUMLP,
 )
 
 
-class OriginalDecayKimiK31DeltaAttention(KimiK3DeltaAttention):
+class _KimiK31DepthwiseConv(_DepthwiseConv1d):
+    def forward(self, op, x, state):
+        output, present = super().forward(
+            op, op.Cast(x, to=ir.DataType.FLOAT), op.Cast(state, to=ir.DataType.FLOAT)
+        )
+        return op.CastLike(output, x), op.CastLike(present, state)
+
+
+class KimiK31DeltaAttention(KimiK3DeltaAttention):
+    """BF16 convolution IO with original FP32 kernels, gates and recurrence."""
+
+    def __init__(self, config: KimiK31Config):
+        super().__init__(config)
+        for name in ("q_conv1d", "k_conv1d", "v_conv1d"):
+            convolution = _KimiK31DepthwiseConv(
+                self._projection_size, config.linear_conv_kernel_dim
+            )
+            convolution.weight._keep_float32 = True  # type: ignore[attr-defined]
+            setattr(self, name, convolution)
+        for parameter in (self.A_log, self.dt_bias, self.o_norm.weight):
+            parameter._keep_float32 = True  # type: ignore[attr-defined]
+
+
+class OriginalDecayKimiK31DeltaAttention(KimiK31DeltaAttention):
     """Consume GGUF's original negative decay without a log/exp round trip."""
 
     def _decay_scale(self, op: OpBuilder) -> ir.Value:
@@ -58,11 +89,20 @@ class KimiK31Indexer(nn.Module):
             self.wq_b(op, q_latent), [0, 0, self._heads, self._dim]
         )  # (B, S, index_heads, index_dim)
         scores = op.Relu(
-            op.MatMul(query, op.Unsqueeze(op.Transpose(keys, perm=[0, 2, 1]), [1]))
+            op.MatMul(
+                op.Cast(query, to=ir.DataType.FLOAT),
+                op.Cast(
+                    op.Unsqueeze(op.Transpose(keys, perm=[0, 2, 1]), [1]),
+                    to=ir.DataType.FLOAT,
+                ),
+            )
         )
-        weights = op.Mul(self.weights_proj(op, hidden), (self._heads * self._dim) ** -0.5)
+        weights = op.Mul(
+            op.Cast(self.weights_proj(op, hidden), to=ir.DataType.FLOAT),
+            (self._heads * self._dim) ** -0.5,
+        )
         scores = op.ReduceSum(op.Mul(scores, op.Unsqueeze(weights, [-1])), [2], keepdims=False)
-        causal = op.Squeeze(attention_bias, [1])  # (B, S, total)
+        causal = op.Cast(op.Squeeze(attention_bias, [1]), to=ir.DataType.FLOAT)
         scores = op.Add(scores, causal)
         count = op.Min(op.Shape(keys, start=1, end=2), [self._topk])
         _, selected = op.TopK(scores, count, axis=-1, sorted=0, _outputs=2)
@@ -74,7 +114,9 @@ class KimiK31Indexer(nn.Module):
             op.Expand(op.Constant(value_float=0.0), op.Shape(selected)),
             axis=-1,
         )
-        return keys, op.Add(attention_bias, op.Unsqueeze(selected_mask, [1]))
+        return keys, op.Add(
+            attention_bias, op.CastLike(op.Unsqueeze(selected_mask, [1]), attention_bias)
+        )
 
 
 class KimiK31DSAAttention(KimiK3MLAAttention):
@@ -138,6 +180,7 @@ class KimiK31RoutedMoE(GroupedMoELayer):
         assert config.moe_intermediate_size is not None
         assert config.activation_situ_linear_beta is not None
         self.gate = DeepSeekMoEGate(config)
+        self.gate.e_score_correction_bias._keep_float32 = True  # type: ignore[attr-defined]
         self.top_k = config.num_experts_per_tok
         self._width = config.routed_expert_hidden_size
         self._intermediate = config.moe_intermediate_size
@@ -181,19 +224,24 @@ class KimiK31RoutedMoE(GroupedMoELayer):
         ids = op.Reshape(selected, [-1, self.top_k])
         gate = op.GroupedMatMul(flat, weights["gate_proj"], ids, transB=1)
         up = op.GroupedMatMul(flat, weights["up_proj"], ids, transB=1)
+        gate = op.Cast(gate, to=ir.DataType.FLOAT)
+        up = op.Cast(up, to=ir.DataType.FLOAT)
         gate = op.Mul(op.Mul(self._beta, op.Tanh(op.Div(gate, self._beta))), op.Sigmoid(gate))
         up = op.Mul(self._linear_beta, op.Tanh(op.Div(up, self._linear_beta)))
-        activated = op.Reshape(op.Mul(gate, up), [-1, self._intermediate])
+        activated = op.Reshape(op.CastLike(op.Mul(gate, up), latent), [-1, self._intermediate])
         projected = op.GroupedMatMul(
             activated, weights["down_proj"], op.Reshape(ids, [-1, 1]), transB=1
         )
         projected = op.Reshape(projected, [-1, self.top_k, self._width])
         combined = op.ReduceSum(
-            op.Mul(projected, op.Reshape(routing, [-1, self.top_k, 1])),
+            op.Mul(
+                op.Cast(projected, to=ir.DataType.FLOAT),
+                op.Reshape(routing, [-1, self.top_k, 1]),
+            ),
             [1],
             keepdims=False,
         )
-        return op.Reshape(combined, op.Shape(latent))
+        return op.CastLike(op.Reshape(combined, op.Shape(latent)), latent)
 
 
 class _KimiK31LatentMoE(_KimiK3LatentMoE):
@@ -226,7 +274,7 @@ class KimiK31DecoderLayer(KimiK3DecoderLayer):
         self._block_size = config.attn_res_block_size
         self._is_kda = config.layer_types[layer_idx] == "kimi_k3_attention"
         self.self_attn = (
-            KimiK3DeltaAttention(config) if self._is_kda else KimiK31DSAAttention(config)
+            KimiK31DeltaAttention(config) if self._is_kda else KimiK31DSAAttention(config)
         )
         self.mlp = (
             _SiTUMLP(
@@ -246,19 +294,71 @@ class KimiK31DecoderLayer(KimiK3DecoderLayer):
         self._residual_eps = config.rms_norm_eps
         self.attn_res_score = Linear(config.hidden_size, 1, bias=False)
         self.ffn_res_score = Linear(config.hidden_size, 1, bias=False)
+        self.attn_res_score.weight._keep_float32 = True  # type: ignore[attr-defined]
+        self.ffn_res_score.weight._keep_float32 = True  # type: ignore[attr-defined]
 
 
 class KimiK31TextModel(KimiK3TextModel):
     def __init__(self, config: KimiK31Config):
         nn.Module.__init__(self)
+        self.config = config
         self.embed_tokens = embedding_for_config(config)
         self.layers = nn.ModuleList(
             [KimiK31DecoderLayer(config, i) for i in range(config.num_hidden_layers)]
         )
         self._residual_eps = config.rms_norm_eps
         self.output_res_score = Linear(config.hidden_size, 1, bias=False)
+        self.output_res_score.weight._keep_float32 = True  # type: ignore[attr-defined]
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self._dtype = config.dtype
+
+    def forward(
+        self,
+        op,
+        input_ids,
+        attention_mask,
+        position_ids,
+        past_key_values,
+        inputs_embeds=None,
+    ):
+        del position_ids
+        hidden = self.embed_tokens(op, input_ids) if inputs_embeds is None else inputs_embeds
+        shape_source = input_ids if input_ids is not None else op.Gather(hidden, 0, axis=-1)
+        bias = create_attention_bias(op, shape_source, attention_mask, dtype=self._dtype)
+        bank: list[ir.Value] = []
+        present, captures = [], {}
+        indices = self.config.output_layer_indices or []
+        if len(set(indices)) != len(indices) or any(
+            index < 0 or index >= len(self.layers) for index in indices
+        ):
+            raise ValueError("Kimi K3.1 capture indices must be unique decoder layer indices")
+        for index, (layer, past) in enumerate(zip(self.layers, past_key_values)):
+            hidden, bank, state = layer(op, hidden, bank, bias, attention_mask, past)
+            present.append(state)
+            if index in indices:
+                if index + 1 < len(self.layers):
+                    next_layer = self.layers[index + 1]
+                    assert isinstance(next_layer, KimiK31DecoderLayer)
+                    # The next consumer owns the mixture weights. Preserve its
+                    # naming scope even though this is an auxiliary graph tap.
+                    op.builder.push_module(
+                        f"layers.{index + 1}", type(next_layer).__qualname__
+                    )
+                    try:
+                        captures[index] = KimiK3DecoderLayer._mix(
+                            op, hidden, bank, next_layer.attn_res_score, self._residual_eps
+                        )
+                    finally:
+                        op.builder.pop_module()
+                else:
+                    captures[index] = KimiK3DecoderLayer._mix(
+                        op, hidden, bank, self.output_res_score, self._residual_eps
+                    )
+        hidden = KimiK3DecoderLayer._mix(
+            op, hidden, bank, self.output_res_score, self._residual_eps
+        )
+        result = self.norm(op, hidden), present
+        return (*result, [captures[index] for index in indices]) if indices else result
 
 
 class KimiK31CausalLMModel(KimiK3CausalLMModel):
@@ -279,11 +379,47 @@ class KimiK31CausalLMModel(KimiK3CausalLMModel):
             or config.index_skip_topk_offset != 1
         ):
             raise ValueError("Kimi K3.1 requires its complete per-layer KDA/NoPE-DSA schedule")
-        if config.dtype != ir.DataType.FLOAT:
-            raise ValueError("Kimi K3.1 GGUF currently supports only f32 graph computation")
+        if config.dtype not in (ir.DataType.FLOAT, ir.DataType.BFLOAT16):
+            raise ValueError("Kimi K3.1 supports only f32/bf16 graph computation")
         if config.tie_word_embeddings or config.quantization is not None:
             raise ValueError("Kimi K3.1 requires untied, original-byte ONNX-standard weights")
         self.config = config
         # The base class infers a tied-head type even for untied configurations.
         self.lm_head = Linear(config.hidden_size, config.vocab_size, bias=False)  # type: ignore[assignment]
         self._replace_text_model(KimiK31TextModel(config))
+        if config.vision_config_fields is not None:
+            from mobius.models._kimi_k31_vision import KimiK31Projector, KimiK31VisionTower
+
+            if (
+                config.vision_config_fields["text_hidden_size"] != config.hidden_size
+                or config.vision_config_fields["mm_hidden_size"]
+                != config.vision_config_fields["vt_hidden_size"]
+            ):
+                raise ValueError("Kimi K3.1 vision/projector/decoder widths must align")
+            self.vision_tower = KimiK31VisionTower(config.vision_config_fields, config.dtype)
+            self.mm_projector = KimiK31Projector(config.vision_config_fields)
+
+    def forward(
+        self,
+        op,
+        input_ids,
+        attention_mask,
+        position_ids,
+        past_key_values=None,
+        inputs_embeds=None,
+    ):
+        if inputs_embeds is None:
+            return super().forward(
+                op, input_ids, attention_mask, position_ids, past_key_values
+            )
+        result = self.model(
+            op,
+            input_ids,
+            attention_mask,
+            position_ids,
+            past_key_values,
+            inputs_embeds=inputs_embeds,
+        )
+        hidden, present = result[:2]
+        logits = self.lm_head(op, hidden)
+        return (logits, present, result[2]) if len(result) == 3 else (logits, present)

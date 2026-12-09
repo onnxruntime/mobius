@@ -4629,6 +4629,7 @@ def _kimi_k31_postprocess(
     fields = _shallow_fields(base)
     fields.update(
         model_type="kimi_k31",
+        dtype=ir.DataType.BFLOAT16,
         use_dsa=True,
         index_n_heads=int(metadata[f"{arch}.attention.indexer.head_count"]),
         index_head_dim=int(metadata[f"{arch}.attention.indexer.key_length"]),

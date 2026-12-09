@@ -110,6 +110,7 @@ from mobius.models import (
     Jais2CausalLMModel,
     KimiK3CausalLMModel,
     KimiK31CausalLMModel,
+    KimiK31DSparkModel,
     KimiLinearCausalLMModel,
     LayerNormCausalLMModel,
     Lfm2CausalLMModel,
@@ -673,6 +674,9 @@ _REGISTRATIONS: dict[str, ModelRegistration] = {
     "DFlashDraftModel": ModelRegistration(
         DFlashDraftModel, task="dflash-draft", family="dflash", variant="qwen3"
     ),
+    "DSparkDraftModel": ModelRegistration(
+        KimiK31DSparkModel, task="kimi-k31-dspark", family="dspark", variant="kimi-k31"
+    ),
     # Qwen3.6 MTP self-speculative head.  Like DFlash, it is an auxiliary
     # drafter that is NOT auto-routed by ``model_type`` (the main checkpoint
     # maps to the qwen3_5 VL / text model); it is looked up directly by
@@ -1222,6 +1226,7 @@ def _create_default_registry() -> ModelRegistry:
 # idempotent: a text-only model_type maps to itself so ``text_only=True`` is a
 # no-op when the resolved type is already text-only.
 _TEXT_ONLY_MODEL_TYPE: dict[str, str] = {
+    "kimi_k31": "kimi_k31",
     "muse_glimmer": "muse_glimmer_text",
     "muse_glimmer_text": "muse_glimmer_text",
     "gemma3n": "gemma3n_text",

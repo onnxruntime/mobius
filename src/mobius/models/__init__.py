@@ -108,6 +108,7 @@ __all__ = [
     "JetMoeCausalLMModel",
     "KimiK3CausalLMModel",
     "KimiK31CausalLMModel",
+    "KimiK31DSparkModel",
     "KimiLinearCausalLMModel",
     "KevModel",
     "KevPointerHead",
@@ -389,6 +390,7 @@ from mobius.models.jamba import JambaCausalLMModel
 from mobius.models.jetmoe import JetMoeCausalLMModel
 from mobius.models.kimi_k3 import KimiK3CausalLMModel
 from mobius.models.kimi_k31 import KimiK31CausalLMModel
+from mobius.models.kimi_k31_dspark import KimiK31DSparkModel
 from mobius.models.kimi_linear import KimiLinearCausalLMModel
 from mobius.models.legacy_decoder import (
     CodeShellCausalLMModel,
