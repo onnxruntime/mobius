@@ -102,7 +102,7 @@ def build_hy4_vision_from_source(
     from mobius.integrations.gguf._packed import bind_packed_weights
     from mobius.tasks._hy_v4_vision import Hy4VisionTask
 
-    compute = resolve_dtype(dtype) or ir.DataType.FLOAT
+    compute = resolve_dtype(dtype) or ir.DataType.BFLOAT16
     if not flags.experimental_opset29:
         raise ValueError("Final Hy4 original-byte vision requires experimental opset 29")
     if compute not in (ir.DataType.FLOAT, ir.DataType.BFLOAT16):

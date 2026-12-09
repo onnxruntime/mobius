@@ -6621,6 +6621,7 @@ def build_from_gguf(
     max_seq_len: int | None = None,
     reuse_gguf_weights: bool = False,
     target_config: str | Path | Mapping[str, object] | None = None,
+    dfly2: str | Path | None = None,
     output_layer_indices: Sequence[int] | None = None,
     _gguf_model: Any | None = None,
 ) -> ModelPackage:
@@ -6694,7 +6695,13 @@ def build_from_gguf(
         target_config: Exact target model directory, config path, or explicit
             config mapping for a ``dflash``/``eagle3`` speculative draft. A
             mapping must include the complete ``tokenizer_json`` object. Required for draft GGUFs
-            and rejected for standalone architectures.
+            and rejected for standalone architectures. With Hy4 ``dfly2``, supplies
+            the official root-level DFly2 configuration instead.
+        dfly2: Final Hy4 original drafter safetensors shard. Adds flat ``draft``
+            and ``draft_correction`` graphs using the target's original embedding/head
+            and read-only compressed caches. Requires ``target_config``, preserved
+            weights, experimental opset 29, and all sources in one directory.
+            Sampling, verification and target-cache commitment remain caller-owned.
         output_layer_indices: Optional zero-based decoder layers to expose as
             ``hidden_states.{index}`` outputs. This is used by target-coupled
             draft packages and leaves ordinary decoder exports unchanged.
@@ -6719,6 +6726,8 @@ def build_from_gguf(
     from mobius._flags import flags
 
     lossless_packed = flags.experimental_opset29 and keep_quantized
+    if dfly2 is not None and not lossless_packed:
+        raise ValueError("Hy4 dfly2 requires preserved weights and experimental opset 29")
     if mmproj is not None:
         if reuse_gguf_weights:
             raise ValueError(
@@ -6727,6 +6736,34 @@ def build_from_gguf(
         if static_cache:
             raise ValueError("static_cache=True is not supported with a companion mmproj.")
         from mobius.integrations.gguf._mmproj import build_vlm_from_gguf
+
+        if lossless_packed:
+            from mobius.integrations.gguf._shard_set import open_gguf_model
+
+            native_path = _resolve_gguf_path(gguf_path, keep_quantized)
+            native_source = (
+                _gguf_model if _gguf_model is not None else open_gguf_model(native_path)
+            )
+            if native_source.architecture == "hy_v4":
+                if task is not None or output_layer_indices is not None:
+                    raise ValueError(
+                        "Hy4 multimodal import uses its dedicated dynamic-cache task"
+                    )
+                from mobius.integrations.gguf._hy_v4_vlm import build_hy4_vlm
+
+                return build_hy4_vlm(
+                    native_source,
+                    Path(native_path),
+                    _logical_source_filename(str(gguf_path), str(native_path)),
+                    mmproj,
+                    dtype=dtype,
+                    execution_provider=execution_provider,
+                    image_token_id=image_token_id,
+                    dfly2=dfly2,
+                    target_config=target_config,
+                )
+            if dfly2 is not None:
+                raise ValueError("dfly2 requires final Hy4")
 
         parsed_source = {"_text_gguf_model": _gguf_model} if _gguf_model is not None else {}
         if lossless_packed:
@@ -6738,7 +6775,7 @@ def build_from_gguf(
                 dtype=dtype,
                 execution_provider=execution_provider,
                 image_token_id=image_token_id,
-                text_source=_gguf_model,
+                text_source=native_source,
             )
         else:
             pkg = build_vlm_from_gguf(
@@ -6896,15 +6933,10 @@ def build_from_gguf(
     if not lossless_packed:
         _reject_packed_routed_experts(gguf_model)
     if gguf_model.architecture == "hy_v4":
-        if (
-            static_cache
-            or task is not None
-            or output_layer_indices is not None
-            or target_config is not None
-        ):
+        if static_cache or task is not None or output_layer_indices is not None:
             raise ValueError(
-                "Hy4 currently exports text-only dynamic compressed-cache decoding; "
-                "static cache, task overrides, and drafter feature outputs are not implemented."
+                "Hy4 uses its dedicated dynamic compressed-cache task; "
+                "static cache, task overrides, and arbitrary layer outputs are unsupported."
             )
         if not keep_quantized:
             raise ValueError(
@@ -6918,7 +6950,11 @@ def build_from_gguf(
             execution_provider=execution_provider,
             source_path=Path(gguf_path),
             source_filename=logical_source_filename,
+            dfly2=dfly2,
+            target_config=target_config,
         )
+    if dfly2 is not None:
+        raise ValueError("dfly2 requires final Hy4 and an original drafter safetensors shard")
     if lossless_packed:
         reuse_gguf_weights = False
     if reuse_gguf_weights and isinstance(gguf_model, GgufShardSet):

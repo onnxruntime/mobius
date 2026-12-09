@@ -1831,10 +1831,12 @@ _SPECS: tuple[GGUFArchitectureSpec, ...] = (
         tensor_map_recipe=("hy_v4_native",),
         config_postprocessor="hy_v4",
         reason=(
-            "Final Hy4 text uses original external GGUF bytes, compressed dynamic MLA "
-            "state, shared DSA indices, fp32 iHC, and GroupedMatMul-29 experts. "
-            "Requires experimental opset 29 and onnx-standard. Vision/DFly2, static "
-            "cache, nonstandard STQ1_0 type 44, and full-checkpoint runtime are not supported."
+            "Final Hy4 defaults to BF16 with FP32 precision islands; original external "
+            "GGUF bytes, compressed MLA state, shared DSA and GroupedMatMul-29 experts "
+            "are preserved. Optional original mmproj and official safetensors DFly2 "
+            "components include media insertion and 3-axis M-RoPE. Requires experimental "
+            "opset 29 and onnx-standard. Static cache and nonstandard STQ1_0 type 44 are "
+            "unsupported; full-checkpoint runtime and speculative scheduling are not qualified."
         ),
     ),
     # ------------------------- Remaining conventional-attention MoE (audited/deferred)

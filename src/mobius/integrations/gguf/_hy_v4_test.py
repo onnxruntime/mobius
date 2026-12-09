@@ -313,11 +313,33 @@ def _reference():
         pytest.skip(
             "Numerical oracle requires immutable final-Hy4 Transformers revision 61a74f0"
         )
-    from transformers.models.hy_v4.configuration_hy_v4 import HYV4Config
-    from transformers.models.hy_v4.modeling_hy_v4 import HYV4ForCausalLM
+    from types import SimpleNamespace
+
+    from transformers.models.hy_v4_vl.configuration_hy_v4_vl import HYV4VLTextConfig
+    from transformers.models.hy_v4_vl.modeling_hy_v4_vl import HYV4VLTextModel
+
+    class Reference(torch.nn.Module):
+        def __init__(self, config, dtype=torch.float32):
+            super().__init__()
+            self.config = config
+            self.model = HYV4VLTextModel._from_config(config, dtype=dtype)
+            self.lm_head = torch.nn.Linear(
+                config.hidden_size, config.vocab_size, bias=False, dtype=torch.float32
+            )
+
+        @classmethod
+        def _from_config(cls, config, dtype):
+            return cls(config, dtype)
+
+        def forward(self, *, past_key_values=None, **kwargs):
+            result = self.model(cache=past_key_values, **kwargs)
+            return SimpleNamespace(
+                logits=self.lm_head(result.last_hidden_state.float()),
+                past_key_values=result.past_key_values,
+            )
 
     torch.manual_seed(7)
-    config = HYV4Config(
+    config = HYV4VLTextConfig(
         hidden_size=32,
         intermediate_size=64,
         num_hidden_layers=3,
@@ -328,6 +350,8 @@ def _reference():
         kv_lora_rank=8,
         qk_nope_head_dim=4,
         qk_rope_head_dim=4,
+        head_dim=4,
+        mrope_section=[1, 1, 0],
         v_head_dim=8,
         index_head_dim=8,
         index_n_heads=8,
@@ -339,13 +363,17 @@ def _reference():
         moe_intermediate_size=16,
         n_shared_experts=1,
         swiglu_limit=0.1,
-        rope_parameters={"rope_type": "default", "rope_theta": 10000000.0},
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": 10000000.0,
+            "mrope_section": [1, 1, 0],
+        },
         pad_token_id=0,
         bos_token_id=1,
         eos_token_id=2,
     )
     config._attn_implementation = "eager"
-    model = HYV4ForCausalLM(config).eval()
+    model = Reference(config).eval()
     # Nontrivial parameters exercise selection-only bias, sinks and iHC gates.
     with torch.no_grad():
         for name, value in model.named_parameters():
@@ -449,11 +477,13 @@ def _native_weights(reference):
     return weights
 
 
-def _write(path, reference, *, quantized=False):
+def _write(path, reference, *, quantized=False, multimodal=False):
     import gguf
 
     c = reference.config
     writer = gguf.GGUFWriter(str(path), "hy_v4")
+    if multimodal:
+        writer.add_array("hy_v4.rope.dimension_sections", [1, 1, 0, 0])
     integers = {
         "block_count": c.num_hidden_layers,
         "context_length": c.max_position_embeddings,
@@ -548,6 +578,14 @@ def _bf16_reference_ops():
         def _run(self, x):
             return (array(torch.sigmoid(tensor(x))),)
 
+    class Gelu(OpRun):
+        op_domain = ""
+
+        def _run(self, x, approximate=None):
+            return (
+                array(torch.nn.functional.gelu(tensor(x), approximate=approximate or "none")),
+            )
+
     class GroupedMatMul(OpRun):
         op_domain = ""
 
@@ -556,7 +594,7 @@ def _bf16_reference_ops():
             selected = tensor(b)[tensor(indices)]
             return (array(torch.einsum("td,tkod->tko", tensor(a), selected)),)
 
-    return [MatMul, Einsum, Swish, Sigmoid, GroupedMatMul]
+    return [MatMul, Einsum, Swish, Sigmoid, Gelu, GroupedMatMul]
 
 
 @pytest.mark.parametrize("compute_dtype", ["f32", "bf16"])
@@ -588,9 +626,7 @@ def test_prefill_cached_decode_and_original_bytes(
                         )
                     )
     if compute_dtype == "bf16":
-        from transformers.models.hy_v4.modeling_hy_v4 import HYV4ForCausalLM
-
-        oracle = HYV4ForCausalLM._from_config(reference.config, dtype=torch.bfloat16)
+        oracle = type(reference)._from_config(reference.config, dtype=torch.bfloat16)
         oracle.load_state_dict(reference.state_dict())
         reference = oracle.eval()
     before = hashlib.sha256(path.read_bytes()).hexdigest()

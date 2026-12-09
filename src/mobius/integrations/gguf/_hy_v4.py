@@ -155,7 +155,16 @@ def hy4_weight_name(name: str, architecture: str) -> str:
 
 
 def build_hy4_from_source(
-    source, *, dtype, execution_provider, source_path: Path, source_filename: str
+    source,
+    *,
+    dtype,
+    execution_provider,
+    source_path: Path,
+    source_filename: str,
+    dfly2=None,
+    target_config=None,
+    multimodal=False,
+    defer_dfly2=False,
 ):
     """Bind the full validated text tensor closure to original external bytes."""
     from mobius._builder import build_from_module, resolve_dtype
@@ -169,7 +178,7 @@ def build_hy4_from_source(
         raise ValueError(
             "Hy4 original-byte import requires experimental opset 29 and ep=onnx-standard"
         )
-    compute_dtype = resolve_dtype(dtype) or ir.DataType.FLOAT
+    compute_dtype = resolve_dtype(dtype) or ir.DataType.BFLOAT16
     if compute_dtype not in (ir.DataType.FLOAT, ir.DataType.BFLOAT16):
         raise ValueError(
             "Hy4 implements float32 or bfloat16 compute; original stored weight dtypes are unchanged"
@@ -179,7 +188,26 @@ def build_hy4_from_source(
     tokenizer_verdict = inspect_gguf_tokenizer(source.metadata, source=str(source_path))
     config, magnitude = hy4_config(source)
     config.dtype = compute_dtype
-    module = Hy4GGUFModel(config, magnitude=magnitude)
+    if multimodal:
+        sections = source.metadata.get("hy_v4.rope.dimension_sections")
+        if sections is None or sections[3] != 0:
+            raise ValueError(
+                "Hy4 multimodal import requires the exact three-axis M-RoPE sections"
+            )
+        config.mrope_section = sections[:3]
+        config.mrope_interleaved = True
+    draft_layers = ()
+    if dfly2 is not None:
+        if target_config is None:
+            raise ValueError("Hy4 DFly2 requires the exact official target_config")
+        from mobius.integrations.gguf._hy_v4_dfly2 import _config
+
+        draft_layers = _config(target_config, config).target_kv_layers
+    elif target_config is not None:
+        raise ValueError("Hy4 target_config requires an original DFly2 shard")
+    module = Hy4GGUFModel(
+        config, magnitude=magnitude, draft_target_layers=draft_layers, multimodal=multimodal
+    )
     expected = {}
     for name, param in module.named_parameters():
         if param.const_value is None:
@@ -240,4 +268,8 @@ def build_hy4_from_source(
     )
     package.gguf_tokenizer_verdict = tokenizer_verdict
     attach_tokenizer_export_report(package, tokenizer_verdict, model_route="hy_v4")
+    if dfly2 is not None and not defer_dfly2:
+        from mobius.integrations.gguf._hy_v4_dfly2 import attach_hy4_dfly2
+
+        attach_hy4_dfly2(package, source, dfly2, target_config, execution_provider)
     return package

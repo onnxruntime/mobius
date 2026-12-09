@@ -3,7 +3,7 @@
 
 """Final Hy4 text decoder in the original GGUF tensor layout.
 
-Replicates ``HYV4ForCausalLM`` using compressed MLA caches, cross-layer DSA
+Replicates final ``HYV4VLTextModel`` using compressed MLA caches, cross-layer DSA
 selection, independent hyper-connections, and selected-expert GroupedMatMul.
 Vision and the target-coupled DFly2 drafter are separate contracts.
 """
@@ -232,8 +232,8 @@ class Hy4Layer(nn.Module):
             c.qk_nope_head_dim,
             c.v_head_dim,
         )
-        # Upstream latent RMSNorm modules use their default 1e-6, not block epsilon.
-        qr = _rms(op, _linear(op, hidden, self.attn_q_a), self.attn_q_a_norm, 1e-6)
+        # Final VL attention passes block epsilon explicitly to both latent norms.
+        qr = _rms(op, _linear(op, hidden, self.attn_q_a), self.attn_q_a_norm, c.rms_norm_eps)
         query = op.Reshape(_linear(op, qr, self.attn_q_b), [0, 0, heads, nope + rope])
         q_pass, q_rot = op.Split(query, [nope, rope], axis=-1, _outputs=2)
         query = op.Transpose(
@@ -243,7 +243,7 @@ class Hy4Layer(nn.Module):
         latent, k_rot = op.Split(
             _linear(op, hidden, self.attn_kv_a_mqa), [kr, rope], axis=-1, _outputs=2
         )
-        latent = _rms(op, latent, self.attn_kv_a_norm, 1e-6)
+        latent = _rms(op, latent, self.attn_kv_a_norm, c.rms_norm_eps)
         latent = op.Concat(op.Slice(op.Squeeze(past[0], [1]), [0], [kr], [2]), latent, axis=1)
         k_rot = op.Concat(
             op.Squeeze(past[1], [1]),
@@ -364,14 +364,23 @@ class Hy4Layer(nn.Module):
 
 
 class Hy4GGUFModel(nn.Module):
-    """Final Hy4 text-only GGUF decoder; original native parameter names/layouts."""
+    """Final Hy4 GGUF decoder; original native parameter names/layouts."""
 
     category = "Mixture of Experts"
     default_task = "hy4-text-generation"
 
-    def __init__(self, config: Hy4Config, *, magnitude: float = 2.0):
+    def __init__(
+        self,
+        config: Hy4Config,
+        *,
+        magnitude: float = 2.0,
+        draft_target_layers=(),
+        multimodal=False,
+    ):
         super().__init__()
         self.config = config
+        self.draft_target_layers = tuple(draft_target_layers)
+        self.multimodal = multimodal
         self.token_embd = nn.Parameter([config.vocab_size, config.hidden_size])
         self.output = nn.Parameter([config.vocab_size, config.hidden_size])
         self.output_norm = nn.Parameter([config.hidden_size])
@@ -395,9 +404,11 @@ class Hy4GGUFModel(nn.Module):
             raise ValueError("Hy4 requires rotary position embeddings")
         self.rotary_emb = rotary_emb
 
-    def forward(self, op, input_ids, attention_mask, position_ids, past_key_values):
+    def forward(
+        self, op, input_ids, attention_mask, position_ids, past_key_values, inputs_embeds=None
+    ):
         c = self.config
-        hidden = op.Gather(self.token_embd, input_ids)
+        hidden = inputs_embeds if self.multimodal else op.Gather(self.token_embd, input_ids)
         streams = op.Tile(op.Unsqueeze(hidden, [2]), [1, 1, c.hc_mult, 1])
         embeddings = self.rotary_emb(op, position_ids)
         bias = create_attention_bias(
@@ -405,9 +416,13 @@ class Hy4GGUFModel(nn.Module):
         )
         selection = None
         presents = []
-        for layer, past in zip(self.layers, past_key_values, strict=True):
+        selections = {}
+        for i, (layer, past) in enumerate(zip(self.layers, past_key_values, strict=True)):
             streams, present, selection = layer(op, streams, embeddings, bias, past, selection)
             presents.append(present)
+            if i in self.draft_target_layers:
+                # Exclude padding/future entries even when TopK's budget exceeds valid keys.
+                selections[i] = op.And(selection, op.Squeeze(op.Greater(bias, -1e20), [1]))
         pre = op.Add(
             op.Sigmoid(
                 _mix(
@@ -430,4 +445,7 @@ class Hy4GGUFModel(nn.Module):
             hidden,
         )
         hidden = _rms(op, hidden, self.output_norm, c.rms_norm_eps)
-        return _linear(op, op.Cast(hidden, to=ir.DataType.FLOAT), self.output), presents
+        result = _linear(op, op.Cast(hidden, to=ir.DataType.FLOAT), self.output), presents
+        if self.draft_target_layers:
+            return *result, hidden, [selections[i] for i in self.draft_target_layers]
+        return result

@@ -1,7 +1,6 @@
 # `build_from_gguf()`
 
-Build an ONNX `ModelPackage` directly from GGUF metadata and tensors without
-tracing PyTorch.
+Build an ONNX `ModelPackage` from GGUF metadata and tensors without tracing PyTorch.
 
 Metadata parsing, graph export, tokenizer packaging, and runtime validation have
 independent verdicts. See the [GGUF capability and evidence catalog](../gguf-capability-catalog.md).
@@ -56,8 +55,8 @@ vision = build_mmproj_from_gguf(
 vision.save("weights")
 ```
 
-Paired Qwen4 `mmproj=` insertion is supported as described below; other lossless
-projectors and paired architectures remain unsupported.
+Paired Qwen4 and [BF16-default Hy4](build_from_gguf_hy4.md) support original mmproj;
+other paired architectures remain unsupported.
 MTP retains its architecture-specific sharing contract, one physical prediction
 block and independent dynamic cache; speculative acceptance policy is not included.
 
@@ -75,57 +74,6 @@ do not certify runtime kernels or fusion. See the
 Former lossy affine/requantization routes now raise actionable errors when the
 flag is off. Exact legacy routes remain available. Explicit `--dequantize` is a
 separate float-storage choice, not source-byte preservation.
-
-## Final Tencent Hy4 (text only)
-
-The final [`tencent/Hy4`](https://huggingface.co/tencent/Hy4/tree/d5189e504c89ca3bcf58a2d1b58e5a9f2ecdbe3d)
-architecture is not the preview or flash model. No public Unsloth Hy4 repository
-was found in the publisher inventory. The verified fallback is the official
-model card's [`AngelSlim/Hy4-GGUF`](https://huggingface.co/AngelSlim/Hy4-GGUF/tree/3ab6319e385d482075b5e9eb6e4bc1c3ffede8ec).
-Its `Hy4-Q4_K_M.gguF` (case-sensitive filename) and `Hy4-IQ2.gguf` are monolithic,
-2,134-tensor text checkpoints using F32/BF16 plus Q8_0, Q4_K, Q6_K and IQ2_XS.
-The native-layout importer is publisher-independent.
-
-```python
-import os
-os.environ["MOBIUS_EXPERIMENTAL_OPSET29"] = "1"
-from mobius import build_from_gguf
-
-package = build_from_gguf(
-    "weights/Hy4-Q4_K_M.gguF",
-    execution_provider="onnx-standard",
-)
-package.save("weights")  # Keep the original file beside the saved package.
-```
-
-Float32 and BF16 **compute** are supported; original typed and quantized
-weight storage remains unchanged. Routing, indexer reductions, iHC, sinks, and
-the LM head retain upstream FP32 precision. Selected experts use `GroupedMatMul-29`, never
-dense all-expert evaluation. Packed expert decoding can still need full-bank
-workspace. Gated DSA uses standard score/mask operations, not a specialized sparse
-attention kernel.
-
-Inputs are int64 `input_ids`/`position_ids` `[batch, sequence]`, binary
-`attention_mask` `[batch, past+sequence]`, and per-layer dynamic caches.
-`past_key_values.N.key` is `[batch, 1, past, kv_rank+index_dim]` on full-indexer
-layers, otherwise `[batch, 1, past, kv_rank]`; `.value` is the rotated positional
-key `[batch, 1, past, rope_dim]`, **not** an ordinary value-head cache.
-Initialize with zero past length and feed each `present.N.*` back unchanged.
-Sparse selections are shared across layers within a call and recomputed on
-every call. Logits remain FP32; caches use the requested compute dtype.
-
-`Hy4-STQ1_0.gguf` requires the publisher's custom, nonstandard GGML type 44
-(STQ1_0); it is not aliased or transcoded. The separate
-`mmproj-HY4-VL-BF16.gguf` image encoder, image-token/position contract, and
-target-coupled DFly2 drafter are not implemented. Static caches, FP16
-compute, and dense weight export are explicitly unsupported.
-
-Reduced saved-package upstream prefill/cached-decode checks and bounded real
-codec blocks do not establish full-checkpoint generation or deployment-runtime
-support. The 230–470 GB checkpoints were not downloaded or executed in full.
-Tests pin the numerical oracle to Transformers
-`61a74f023997861252da227d113bb57c18e03067`; older releases have different RoPE
-pairing and are not valid final-Hy4 references.
 
 ## Qwen4-35B-A3B
 
@@ -166,6 +114,7 @@ def build_from_gguf(
     max_seq_len: int | None = None,
     reuse_gguf_weights: bool = False,
     target_config: str | Path | Mapping[str, object] | None = None,
+    dfly2: str | Path | None = None,
     output_layer_indices: Sequence[int] | None = None,
 ) -> ModelPackage:
 ```

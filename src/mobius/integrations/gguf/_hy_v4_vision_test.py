@@ -220,6 +220,7 @@ def test_final_vision_reference_and_original_byte_roundtrip(tmp_path, mixed):
                 assert stream.read(length) == bytes.fromhex(raw)[:length]
     package = build_hy4_vision_from_source(
         source,
+        dtype="f32",
         source_path=path,
         source_filename=path.name,
     )
@@ -322,29 +323,45 @@ def test_bf16_graph_keeps_fp32_norms_and_position(tmp_path):
     assert hy4_vision_weight_name("mm.0.weight", "clip") == "proj_conv.weight"
 
 
-def test_official_processor_flat_chw_row_major_contract():
+@pytest.mark.parametrize("kind", ["image", "video"])
+def test_official_processor_flat_chw_row_major_contract(kind):
     pytest.importorskip("torchvision")
     from transformers.models.hy_v4_vl.image_processing_hy_v4_vl import HYV4VLImageProcessor
+    from transformers.models.hy_v4_vl.video_processing_hy_v4_vl import HYV4VLVideoProcessor
 
     # Exact official processor_config.json settings at
     # tencent/Hy4@d5189e504c89ca3bcf58a2d1b58e5a9f2ecdbe3d, except disabling
     # resize here to isolate normalization and patch ordering without PIL drift.
-    processor = HYV4VLImageProcessor(
+    processor_class = HYV4VLImageProcessor if kind == "image" else HYV4VLVideoProcessor
+    processor = processor_class(
         image_mean=[0.5] * 3,
         image_std=[0.5] * 3,
         patch_size=16,
         merge_size=2,
         temporal_patch_size=1,
-        min_pixels=4096,
-        max_pixels=4194304,
+        **({"min_pixels": 4096, "max_pixels": 4194304} if kind == "image" else {}),
     )
     pixels = (torch.arange(3 * 64 * 96).reshape(3, 64, 96) % 251).to(torch.uint8)
-    batch = processor(images=pixels, do_resize=False, return_tensors="pt")
-    assert batch.pixel_values.dtype == torch.float32
-    torch.testing.assert_close(batch.image_grid_thw, torch.tensor([[1, 4, 6]]))
-    expected = ((pixels.float() / 255 - 0.5) / 0.5).reshape(3, 4, 16, 6, 16)
-    expected = expected.permute(1, 3, 0, 2, 4).reshape(24, 768)
-    torch.testing.assert_close(batch.pixel_values, expected, atol=2e-7, rtol=2e-6)
+    samples = [pixels, pixels.flip(-1)]
+    if kind == "image":
+        batch = processor(images=samples, do_resize=False, return_tensors="pt")
+        actual = batch.pixel_values
+        torch.testing.assert_close(batch.image_grid_thw, torch.tensor([[1, 4, 6], [1, 4, 6]]))
+    else:
+        batch = processor(
+            videos=[torch.stack(samples), pixels[None]],
+            do_resize=False,
+            do_sample_frames=False,
+            return_tensors="pt",
+        )
+        actual = batch.pixel_values_videos
+        samples.append(pixels)
+        torch.testing.assert_close(batch.video_grid_thw, torch.tensor([[2, 4, 6], [1, 4, 6]]))
+    assert actual.dtype == torch.float32
+    pixels = torch.stack(samples)
+    expected = ((pixels.float() / 255 - 0.5) / 0.5).reshape(-1, 3, 4, 16, 6, 16)
+    expected = expected.permute(0, 2, 4, 1, 3, 5).reshape(-1, 768)
+    torch.testing.assert_close(actual, expected, atol=2e-7, rtol=2e-6)
 
 
 def test_bf16_reduced_reference_execution(tmp_path):
@@ -421,3 +438,50 @@ def test_bf16_reduced_reference_execution(tmp_path):
             atol=1e-2,
             rtol=1e-2,
         )
+
+
+def test_public_vision_without_draft_keeps_both_original_sources(tmp_path):
+    from onnx.reference import ReferenceEvaluator
+
+    from mobius import build_from_gguf
+    from mobius.integrations.gguf._hy_v4_test import _bf16_reference_ops
+    from mobius.integrations.gguf._hy_v4_test import _reference as text_reference
+    from mobius.integrations.gguf._hy_v4_test import _write as write_text
+
+    text = text_reference()
+    text_path = tmp_path / "text.gguf"
+    write_text(text_path, text, multimodal=True)
+    _stable_source(text_path)
+    vision = _reference()
+    vision.config.out_hidden_size = text.config.hidden_size
+    vision = type(vision)(vision.config).eval()
+    companion = tmp_path / "vision.gguf"
+    _write(companion, vision)
+    _stable_source(companion)
+    package = build_from_gguf(
+        text_path, mmproj=companion, image_token_id=40, execution_provider="onnx-standard"
+    )
+    package.save(tmp_path)
+    restored = ModelPackage.load(str(tmp_path))
+    assert set(restored) == {"model", "vision_encoder", "embedding"}
+    assert len(restored.gguf_packed_sources) == 2
+    manifest = json.loads((tmp_path / "gguf-packed.json").read_text())
+    path = tmp_path / next(
+        item["file"] for item in manifest["models"] if item["component"] == "embedding"
+    )
+    runner = ReferenceEvaluator(str(path), new_ops=_bf16_reference_ops())
+    import ml_dtypes
+
+    empty = np.zeros((1, 0, text.config.hidden_size), dtype=ml_dtypes.bfloat16)
+    result = runner.run(
+        None,
+        {"input_ids": np.array([[1], [2]]), "image_features": empty, "video_features": empty},
+    )[0]
+    np.testing.assert_array_equal(
+        result.astype(np.float32),
+        text.model.embed_tokens.weight.detach()
+        .float()
+        .numpy()[[1, 2]][:, None]
+        .astype(ml_dtypes.bfloat16)
+        .astype(np.float32),
+    )
