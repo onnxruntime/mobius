@@ -10,7 +10,7 @@ import dataclasses
 import onnx_ir as ir
 from onnxscript import OpBuilder, nn
 
-from mobius._build_context import get_build_opset_version
+from mobius._build_context import get_build_opset_version, has_standard_op_schema
 from mobius._configs import ArchitectureConfig, Lfm3Config
 from mobius.components import (
     Attention,
@@ -91,7 +91,7 @@ class Lfm3MLP(nn.Module):
 
     def forward(self, op: OpBuilder, x: ir.Value) -> ir.Value:
         gate, up = self.w1(op, x), self.w3(op, x)
-        if get_build_opset_version() >= 28:
+        if has_standard_op_schema("SwiGLU", get_build_opset_version()):
             return self.w2(op, op.SwiGLU(gate, up))
         return self.w2(op, op.Mul(self.activation(op, gate), up))
 
@@ -172,19 +172,12 @@ def _sliding_mask(
     return op.Unsqueeze(allowed, [1])  # (B, 1, T, past + T)
 
 
-class Lfm3TextModel(nn.Module):
-    """Lfm3Model: token IDs and growing hybrid cache -> normalized hidden states/cache.
-
-    Position IDs must describe ordinary, unpacked sequences. Document restarts
-    and upstream's segmented-convolution/packed attention are not supported.
-    Sliding layers retain a growing cache, with a bounded attention window;
-    this deliberately preserves global cache-slot indices across chunks.
-    """
+class _Lfm3Backbone(nn.Module):
+    """Layers shared by the cached text model and offline codec."""
 
     def __init__(self, config: Lfm3Config):
         super().__init__()
         self.config = config
-        self.embed_tokens = Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(
             [Lfm3DecoderLayer(config, i) for i in range(config.num_hidden_layers)]
         )
@@ -205,15 +198,37 @@ class Lfm3TextModel(nn.Module):
         self.rotary_emb = nn.ModuleList([ropes[kind] for kind in self._rope_types])
         self.embedding_norm = Lfm3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
+
+class Lfm3TextModel(_Lfm3Backbone):
+    """Lfm3Model: token IDs and growing hybrid cache -> normalized hidden states/cache.
+
+    Position IDs must describe ordinary, unpacked sequences. Document restarts
+    and upstream's segmented-convolution/packed attention are not supported.
+    Sliding layers retain a growing cache, with a bounded attention window;
+    this deliberately preserves global cache-slot indices across chunks.
+    """
+
+    def __init__(self, config: Lfm3Config):
+        super().__init__(config)
+        self.embed_tokens = Embedding(config.vocab_size, config.hidden_size)
+
     def forward(
         self,
         op: OpBuilder,
-        input_ids: ir.Value,
+        input_ids: ir.Value | None,
         attention_mask: ir.Value,
         position_ids: ir.Value,
         past_key_values: list,
+        inputs_embeds: ir.Value | None = None,
     ):
-        hidden_states = self.embed_tokens(op, input_ids)
+        if inputs_embeds is None:
+            if input_ids is None:
+                raise ValueError("LFM3 requires input_ids or precomputed inputs_embeds.")
+            hidden_states = self.embed_tokens(op, input_ids)
+            sequence = input_ids
+        else:
+            hidden_states = inputs_embeds
+            sequence = inputs_embeds
         if hidden_states.dtype != ir.DataType.FLOAT:
             raise ValueError(_FLOAT32_ONLY)
         embeddings = {
@@ -223,15 +238,15 @@ class Lfm3TextModel(nn.Module):
         masks = {}
         if "full_attention" in embeddings:
             masks["full_attention"] = create_padding_mask(
-                op, input_ids=input_ids, attention_mask=attention_mask
+                op, input_ids=sequence, attention_mask=attention_mask
             )
         if "sliding_attention" in embeddings:
             window = self.config.sliding_window
             assert window is not None
-            masks["sliding_attention"] = _sliding_mask(op, input_ids, attention_mask, window)
+            masks["sliding_attention"] = _sliding_mask(op, sequence, attention_mask, window)
         total = op.Shape(attention_mask, start=1, end=2)
         current_mask = op.Slice(
-            attention_mask, op.Sub(total, op.Shape(input_ids, start=1, end=2)), total, [1]
+            attention_mask, op.Sub(total, op.Shape(sequence, start=1, end=2)), total, [1]
         )
         present = []
         intermediates = []
