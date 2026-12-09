@@ -103,7 +103,7 @@ scheduling are provided.
 scale). Each four-lane group has one zero and three signed scale values.
 See the pinned [publisher format patch](https://huggingface.co/AngelSlim/Hy4-GGUF/blob/3ab6319e385d482075b5e9eb6e4bc1c3ffede8ec/0001-stq1_0-quant-and-cuda.patch).
 As checked on 2026-12-09, canonical llama.cpp
-`5535733e8e4027934e8ce8daeabafb479871a098` has no STQ enum/decoder;
+`d2640767401fd480bd939b18209b460b57a648a4` has no STQ enum/decoder;
 [ggml-org/llama.cpp#22836](https://github.com/ggml-org/llama.cpp/pull/22836)
 remains unmerged. Numeric type 44 is not a standardized codec identity and is
 not aliased/transcoded. Static caches, FP16 compute and dense weight export
