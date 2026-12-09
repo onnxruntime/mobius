@@ -5,19 +5,94 @@
 
 from __future__ import annotations
 
+import ml_dtypes
 import numpy as np
+import onnx
 import onnx_ir as ir
 import pytest
+from onnx.reference import ReferenceEvaluator
 from onnxscript.rewriter import rewrite
 
-from mobius._builder import build_from_module
+from mobius._build_context import build_context
+from mobius._builder import _cast_module_dtype, build_from_module
 from mobius._configs import ArchitectureConfig, VisionConfig
+from mobius._execution_providers import ep_registry
+from mobius._testing import create_test_input
 from mobius._testing.ort_inference import OnnxModelSession
+from mobius.components._qwen3_vl_vision import Qwen3VLVisionAttention
 from mobius.models.qwen_vl import Qwen3VLCausalLMModel
 from mobius.rewrite_rules import packed_attention_rules
 from mobius.rewrite_rules._testing_utils import (
     count_ops,
 )
+from mobius.tasks._base import _make_graph, _make_model
+
+
+@pytest.mark.parametrize(
+    "dtype", [ir.DataType.FLOAT, ir.DataType.FLOAT16, ir.DataType.BFLOAT16]
+)
+def test_standard_vision_rotary_attention_keeps_packed_segments_isolated(dtype):
+    rng = np.random.default_rng(42)
+    numpy_dtype = ml_dtypes.bfloat16 if dtype == ir.DataType.BFLOAT16 else dtype.numpy()
+    angles = rng.normal(size=(5, 2)).astype(np.float32)
+    feeds = {
+        "hidden": rng.normal(size=(5, 8)).astype(numpy_dtype),
+        "cos": np.cos(angles),
+        "sin": np.sin(angles),
+        "cu_seqlens": np.array([0, 2, 5], dtype=np.int64),
+    }
+    module = Qwen3VLVisionAttention(8, 2)
+    _cast_module_dtype(module, dtype)
+    with build_context(ep_registry.require("onnx-standard"), dtype):
+        graph, builder = _make_graph()
+        values = {
+            name: create_test_input(
+                builder, name, [None, *array.shape[1:]], ir.tensor(array).dtype
+            )
+            for name, array in feeds.items()
+        }
+        output = module(
+            builder.op, values["hidden"], values["cu_seqlens"], (values["cos"], values["sin"])
+        )
+        output.type = ir.TensorType(dtype)
+        output.shape = ir.Shape([None, 8])
+        graph.outputs.append(output)
+        model = _make_model(graph)
+    for weight in graph.initializers.values():
+        if weight.const_value is None:
+            weight.const_value = ir.tensor(
+                rng.normal(0, 0.2, tuple(weight.shape)).astype(numpy_dtype)
+            )
+    serialized = ir.serde.serialize_model(model)
+    onnx.checker.check_model(serialized)
+    restored = ir.serde.deserialize_model(serialized)
+    assert not restored.functions
+    assert all(not node.domain for node in restored.graph)
+    ops = count_ops(restored)
+    assert ops["RotaryEmbedding"] == 2 and ops["Attention"] == 1
+    evaluator = ReferenceEvaluator(serialized)
+    (packed,) = evaluator.run(None, feeds)
+    for start, end in [(0, 2), (2, 5)]:
+        standalone = {name: feeds[name][start:end] for name in ("hidden", "cos", "sin")}
+        standalone["cu_seqlens"] = np.array([0, end - start], dtype=np.int64)
+        (expected,) = evaluator.run(None, standalone)
+        np.testing.assert_allclose(
+            packed[start:end].astype(np.float32),
+            expected.astype(np.float32),
+            rtol=1e-6,
+            atol=1e-7,
+        )
+    shifted = feeds["hidden"].copy()
+    shifted[2:] *= 19
+    (changed,) = evaluator.run(None, feeds | {"hidden": shifted})
+    np.testing.assert_array_equal(changed[:2], packed[:2])
+    assert np.any(changed[2:] != packed[2:])
+
+    rewrite(restored, pattern_rewrite_rules=packed_attention_rules())
+    assert any(
+        (node.domain, node.op_type) == ("com.microsoft", "PackedMultiHeadAttention")
+        for node in restored.graph
+    )
 
 
 def _make_tiny_qwen3_vl_config() -> ArchitectureConfig:
