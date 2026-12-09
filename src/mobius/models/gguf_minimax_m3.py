@@ -23,6 +23,7 @@ from mobius.components import Embedding, Linear
 
 @dataclasses.dataclass
 class MiniMaxM3GGUFConfig(ArchitectureConfig):
+    dtype: ir.DataType = ir.DataType.BFLOAT16
     partial_rotary_factor: float = 0.5
     rope_theta: float = 10000000.0
     msa_heads: int = 4
@@ -39,6 +40,7 @@ class _Norm(nn.Module):
     def __init__(self, width: int, eps: float):
         super().__init__()
         self.weight = nn.Parameter([width], dtype=ir.DataType.FLOAT)
+        self.weight._keep_float32 = True  # type: ignore[attr-defined]
         self.eps = eps
 
     def forward(self, op, x):
@@ -55,9 +57,19 @@ class _Norm(nn.Module):
 def _swiglu(op, gate, up):
     gate = op.Min(gate, op.CastLike(7.0, gate))
     up = op.Clip(up, op.CastLike(-7.0, up), op.CastLike(7.0, up))
+    scaled = op.CastLike(op.Mul(op.Cast(gate, to=ir.DataType.FLOAT), 1.702), gate)
+    sigmoid = op.CastLike(op.Sigmoid(op.Cast(scaled, to=ir.DataType.FLOAT)), gate)
     return op.Mul(
-        op.Mul(gate, op.Sigmoid(op.Mul(gate, op.CastLike(1.702, gate)))),
+        op.Mul(gate, sigmoid),
         op.Add(up, op.CastLike(1.0, up)),
+    )
+
+
+def _main_scores(op, query, transposed_key, head_dim: int):
+    scores = op.MatMul(query, transposed_key)
+    # Match the upstream weak FP32 scalar multiply, then round before softmax.
+    return op.CastLike(
+        op.Mul(op.Cast(scores, to=ir.DataType.FLOAT), float(head_dim**-0.5)), query
     )
 
 
@@ -77,11 +89,19 @@ class _Bank(nn.Module):
         super().__init__()
         self.weight = nn.Parameter([experts, out_width, in_width])
         self.scale = nn.Parameter([experts], dtype=ir.DataType.FLOAT) if scaled else None
+        if self.scale is not None:
+            self.scale._keep_float32 = True  # type: ignore[attr-defined]
 
     def forward(self, op, x, ids):
         y = op.GroupedMatMul(x, self.weight, ids, transB=1)
         if self.scale is not None:
-            y = op.Mul(y, op.CastLike(op.Unsqueeze(op.Gather(self.scale, ids), [-1]), y))
+            y = op.CastLike(
+                op.Mul(
+                    op.Cast(y, to=ir.DataType.FLOAT),
+                    op.Unsqueeze(op.Gather(self.scale, ids), [-1]),
+                ),
+                y,
+            )
         return y
 
 
@@ -93,6 +113,7 @@ class _MoE(nn.Module):
         assert experts is not None and width is not None
         self.gate = Linear(config.hidden_size, experts, bias=False)
         self.correction_bias = nn.Parameter([experts], dtype=ir.DataType.FLOAT)
+        self.correction_bias._keep_float32 = True  # type: ignore[attr-defined]
 
         def scaled(projection):
             return f"blk.{layer}.ffn_{projection}_exps.scale" in config.expert_scale_names
@@ -107,6 +128,7 @@ class _MoE(nn.Module):
 
     def forward(self, op, x):
         c = self.config
+        assert c.num_experts_per_tok is not None
         flat = op.Reshape(x, [-1, c.hidden_size])
         probabilities = op.Sigmoid(op.Cast(self.gate(op, flat), to=ir.DataType.FLOAT))
         _, ids = op.TopK(
@@ -115,6 +137,8 @@ class _MoE(nn.Module):
             sorted=0,
             _outputs=2,
         )
+        # Upstream visits experts in index order; preserve BF16 index_add_ rounding.
+        ids, _ = op.TopK(ids, [c.num_experts_per_tok], largest=0, sorted=1, _outputs=2)
         weights = op.GatherElements(probabilities, ids, axis=-1)
         weights = op.Div(weights, op.ReduceSum(weights, [-1], keepdims=1))
         hidden = _swiglu(op, self.gate_exps(op, flat, ids), self.up_exps(op, flat, ids))
@@ -124,11 +148,15 @@ class _MoE(nn.Module):
             op.Reshape(ids, [-1, 1]),
         )
         projected = op.Reshape(projected, [-1, c.num_experts_per_tok, c.hidden_size])
-        routed = op.ReduceSum(
-            op.Mul(projected, op.CastLike(op.Unsqueeze(weights, [-1]), projected)),
-            [1],
-            keepdims=0,
+        # Upstream multiplies FP32 routing weights before rounding each expert
+        # contribution to the activation dtype for its index_add_ accumulation.
+        contributions = op.CastLike(
+            op.Mul(op.Cast(projected, to=ir.DataType.FLOAT), op.Unsqueeze(weights, [-1])),
+            projected,
         )
+        routed = op.Gather(contributions, 0, axis=1)
+        for index in range(1, c.num_experts_per_tok):
+            routed = op.Add(routed, op.Gather(contributions, index, axis=1))
         routed = op.Mul(routed, op.CastLike(c.routed_scaling_factor, routed))
         return op.Reshape(op.Add(routed, self.shared_expert(op, flat)), op.Shape(x))
 
@@ -307,27 +335,31 @@ class MiniMaxM3Attention(nn.Module):
                 ),
                 perm=[0, 1, 3, 2, 4],
             )
-            logits = op.Mul(
-                op.MatMul(
-                    op.Cast(queries, to=ir.DataType.FLOAT),
-                    op.Transpose(
-                        op.Cast(selected_k, to=ir.DataType.FLOAT), perm=[0, 1, 2, 4, 3]
-                    ),
-                ),
-                float(c.head_dim**-0.5),
+            logits = _main_scores(
+                op, queries, op.Transpose(selected_k, perm=[0, 1, 2, 4, 3]), c.head_dim
             )
             weights = op.Softmax(
-                op.Where(op.Unsqueeze(visible, [3]), logits, float("-inf")), axis=-1
+                op.Where(
+                    op.Unsqueeze(visible, [3]),
+                    op.Cast(logits, to=ir.DataType.FLOAT),
+                    float("-inf"),
+                ),
+                axis=-1,
             )
             output = op.MatMul(op.CastLike(weights, selected_v), selected_v)
             output = op.Transpose(output, perm=[0, 2, 1, 3, 4])
         else:
-            output = op.Attention(
-                q,
-                k,
-                v,
-                op.Where(visible, op.CastLike(0.0, q), op.CastLike(float("-inf"), q)),
+            # Older M3 dense layers use the same BF16 score/FP32 softmax boundary.
+            groups = c.num_attention_heads // c.num_key_value_heads
+            head_ids = np.repeat(np.arange(c.num_key_value_heads, dtype=np.int64), groups)
+            k_heads = op.Gather(k, op.Constant(value=ir.tensor(head_ids)), axis=1)
+            v_heads = op.Gather(v, op.Constant(value=ir.tensor(head_ids)), axis=1)
+            scores = _main_scores(op, q, op.Transpose(k_heads, perm=[0, 1, 3, 2]), c.head_dim)
+            weights = op.Softmax(
+                op.Where(visible, op.Cast(scores, to=ir.DataType.FLOAT), float("-inf")),
+                axis=-1,
             )
+            output = op.MatMul(op.CastLike(weights, v_heads), v_heads)
             output = op.Transpose(output, perm=[0, 2, 1, 3])
         output = op.Reshape(
             output, op.Concat(shape, [c.num_attention_heads * c.head_dim], axis=0)

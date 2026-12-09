@@ -46,5 +46,12 @@ The pinned header/native-block inventory is
 `tests/data/gguf_minimax_m3_headers.json.xz`. Reduced float/native-codec prefill,
 cached decode, and state fixtures are not full-checkpoint parity, generation,
 or production ORT/kernel/performance qualification. Construction is not gated on
-those unperformed qualifications. Activation dtype overrides are not qualified;
-the default computation is float32 with source-byte storage retained.
+those unperformed qualifications. BF16 is the model-specific default for compute,
+activations and all cache families; explicit `dtype="bf16"` and `dtype="f32"` are
+honored without changing source bytes. Effective GGUF norm weights, expert scale
+sidecars, routing correction/probabilities, normalization, sigmoid and softmax reductions,
+RoPE phase generation and sparse-index scores retain FP32 precision. Main attention
+scores and individual expert contributions retain upstream activation-rounding
+boundaries. Reduced upstream prefill/cached-state comparisons cover both dtypes;
+this is not full-checkpoint qualification. Installed-runtime BF16/opset-29 kernel
+availability is separate from faithful graph construction.

@@ -53,8 +53,8 @@ def _fixture(
         "attention.key_length": 8,
         "attention.value_length": 8,
         "rope.dimension_count": 4,
-        "expert_count": 3,
-        "expert_used_count": 2,
+        "expert_count": 5,
+        "expert_used_count": 4,
         "expert_feed_forward_length": width,
         "expert_shared_count": 1,
         "expert_gating_func": 2,
@@ -132,7 +132,7 @@ def _fixture(
             else:
                 add(
                     p + "ffn_" + proj + "_exps.weight",
-                    (3, values["embedding_length"], values["embedding_length"]),
+                    (5, values["embedding_length"], values["embedding_length"]),
                 )
                 add(
                     p + "ffn_" + proj + "_shexp.weight",
@@ -140,11 +140,11 @@ def _fixture(
                 )
                 if expert_scales:
                     name = p + "ffn_" + proj + "_exps.scale"
-                    tensors[name] = np.array([0.75, 1.25, 2.0], dtype=np.float32)
+                    tensors[name] = np.array([0.75, 1.25, 2.0, 0.9, 1.1], dtype=np.float32)
                     writer.add_tensor(name, tensors[name])
         if i:
-            add(p + "ffn_gate_inp.weight", (3, values["embedding_length"]))
-            add(p + "exp_probs_b.bias", (3,))
+            add(p + "ffn_gate_inp.weight", (5, values["embedding_length"]))
+            add(p + "exp_probs_b.bias", (5,))
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
@@ -159,6 +159,7 @@ def _build(path, monkeypatch, **kwargs):
     from mobius._flags import flags
 
     monkeypatch.setattr(flags, "experimental_opset29", True)
+    kwargs.setdefault("dtype", "f32")
     return build_from_gguf(path, execution_provider="onnx-standard", **kwargs)
 
 
@@ -185,8 +186,8 @@ def _reference(tensors, sparse=(True, True)):
         num_attention_heads=4,
         num_key_value_heads=2,
         head_dim=8,
-        num_local_experts=3,
-        num_experts_per_tok=2,
+        num_local_experts=5,
+        num_experts_per_tok=4,
         rotary_dim=4,
         bos_token_id=1,
         eos_token_id=2,
@@ -248,22 +249,61 @@ def _reference(tensors, sparse=(True, True)):
 
 @pytest.mark.parametrize("quantized", [False, True])
 @pytest.mark.parametrize("sparse", [(True, True), (False, True)])
-def test_original_byte_prefill_and_cache(sources, monkeypatch, quantized, sparse):
+@pytest.mark.parametrize("dtype", [None, "bf16", "f32"])
+def test_original_byte_prefill_and_cache(sources, monkeypatch, quantized, sparse, dtype):
     import onnx
     from onnx.reference import ReferenceEvaluator
 
     path, tensors = sources[(quantized, sparse)]
     tmp_path = path.parent
     reference = _reference(tensors, sparse)
+    is_bf16 = dtype != "f32"
+    if is_bf16:
+        # GGUF stores effective norms and routing correction in FP32, even when
+        # projection/activation/cache compute is BF16. Retain those source values.
+        precise = {
+            name: value.detach().clone()
+            for name, value in reference.named_parameters()
+            if "norm.weight" in name
+        }
+        precise.update(
+            {
+                name: value.detach().clone()
+                for name, value in reference.named_buffers()
+                if "e_score_correction_bias" in name
+            }
+        )
+        reference = reference.to(torch.bfloat16)
+        for name, value in precise.items():
+            parent, _, attribute = name.rpartition(".")
+            current = reference.get_submodule(parent)
+            if attribute in current._parameters:
+                setattr(current, attribute, torch.nn.Parameter(value))
+            else:
+                setattr(current, attribute, value)
+    np_dtype = ir.DataType.BFLOAT16.numpy() if is_bf16 else np.float32
+    tolerance = 0.01 if is_bf16 else 2e-5
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    pkg = _build(path, monkeypatch)
+    if dtype is None:
+        from mobius import build_from_gguf
+        from mobius._flags import flags
+
+        monkeypatch.setattr(flags, "experimental_opset29", True)
+        pkg = build_from_gguf(path, execution_provider="onnx-standard")
+    else:
+        pkg = _build(path, monkeypatch, dtype=dtype)
     model = pkg["model"]
+    expected_dtype = ir.DataType.BFLOAT16 if is_bf16 else ir.DataType.FLOAT
+    assert pkg.config.dtype == expected_dtype
+    assert all(value.dtype == expected_dtype for value in model.graph.inputs[3:])
+    assert all(value.dtype == expected_dtype for value in model.graph.outputs)
     assert sum(n.op_type == "GroupedMatMul" for n in model.graph) == 3
     assert not any(n.domain in ("com.microsoft", "pkg.nxrt") for n in model.graph)
     pkg.save(tmp_path)
     from mobius import ModelPackage
 
     restored = ModelPackage.load(tmp_path)
+    assert all(value.dtype == expected_dtype for value in restored["model"].graph.outputs)
     assert restored["model"].metadata_props["mobius.gguf.original_external_data"] == "1"
     assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
     external = [
@@ -278,10 +318,10 @@ def test_original_byte_prefill_and_cache(sources, monkeypatch, quantized, sparse
     evaluator = ReferenceEvaluator(serialized)
     state = {}
     for i, is_sparse in enumerate(sparse):
-        state[f"past_key_values.{i}.key"] = np.empty((1, 2, 0, 8), np.float32)
-        state[f"past_key_values.{i}.value"] = np.empty((1, 2, 0, 8), np.float32)
+        state[f"past_key_values.{i}.key"] = np.empty((1, 2, 0, 8), np_dtype)
+        state[f"past_key_values.{i}.value"] = np.empty((1, 2, 0, 8), np_dtype)
         if is_sparse:
-            state[f"past_key_values.{i}.index_key"] = np.empty((1, 1, 0, 8), np.float32)
+            state[f"past_key_values.{i}.index_key"] = np.empty((1, 1, 0, 8), np_dtype)
     past = None
     offset = 0
     for tokens in ([1, 2, 3, 4, 5, 6, 7], [8], [9, 10]):
@@ -293,6 +333,7 @@ def test_original_byte_prefill_and_cache(sources, monkeypatch, quantized, sparse
             {"input_ids": ids, "position_ids": positions, "attention_mask": mask, **state},
         )
         results = dict(zip(evaluator.output_names, outputs))
+        assert all(value.dtype == np.dtype(np_dtype) for value in results.values())
         with torch.no_grad():
             expected = reference(
                 input_ids=torch.from_numpy(ids),
@@ -302,20 +343,26 @@ def test_original_byte_prefill_and_cache(sources, monkeypatch, quantized, sparse
                 use_cache=True,
             )
         np.testing.assert_allclose(
-            results["logits"], expected.logits.numpy(), atol=2e-5, rtol=2e-5
+            results["logits"].astype(np.float32),
+            expected.logits.float().numpy(),
+            atol=tolerance,
+            rtol=tolerance,
         )
         past = expected.past_key_values
         for i, layer in enumerate(past.layers):
             for name, value in (("key", layer.keys), ("value", layer.values)):
                 np.testing.assert_allclose(
-                    results[f"present.{i}.{name}"], value.numpy(), atol=2e-5, rtol=2e-5
+                    results[f"present.{i}.{name}"].astype(np.float32),
+                    value.float().numpy(),
+                    atol=tolerance,
+                    rtol=tolerance,
                 )
             if sparse[i]:
                 np.testing.assert_allclose(
-                    results[f"present.{i}.index_key"],
-                    layer.idx_keys.numpy(),
-                    atol=2e-5,
-                    rtol=2e-5,
+                    results[f"present.{i}.index_key"].astype(np.float32),
+                    layer.idx_keys.float().numpy(),
+                    atol=tolerance,
+                    rtol=tolerance,
                 )
         state = {
             name.replace("present.", "past_key_values."): value

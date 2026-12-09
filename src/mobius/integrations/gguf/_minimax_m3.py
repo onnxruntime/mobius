@@ -8,6 +8,8 @@ from __future__ import annotations
 import dataclasses
 import math
 
+import onnx_ir as ir
+
 from mobius.models.gguf_minimax_m3 import MiniMaxM3GGUFConfig
 
 
@@ -85,6 +87,7 @@ def minimax_m3_postprocess(config, metadata, model):
     fields = dataclasses.asdict(config)
     fields.update(
         model_type="minimax_m3_gguf",
+        dtype=ir.DataType.BFLOAT16,
         hidden_act="silu",
         num_hidden_layers=layers,
         num_attention_heads=heads,
