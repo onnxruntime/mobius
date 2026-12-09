@@ -10,7 +10,7 @@ import pytest
 from _test_configs import lfm3_audio_config
 
 from mobius import build_from_module
-from mobius._configs import Lfm2Config
+from mobius._configs import Lfm2Config, Lfm3AudioConfig
 from mobius._testing import create_test_builder, create_test_input
 from mobius.models.lfm3_audio import Lfm3AudioEncoder, Lfm3AudioForConditionalGeneration
 
@@ -30,6 +30,36 @@ def _config(**kwargs):
         max_position_embeddings=128,
         **kwargs,
     )
+
+
+@pytest.mark.parametrize("conv_kind", ["conv", "linear_attention"])
+def test_audio_config_normalizes_encoder_convolution(conv_kind):
+    backbone = {
+        "model_type": "lfm2",
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "vocab_size": 125_100,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "num_hidden_layers": 2,
+        "layer_types": [conv_kind, "full_attention"],
+    }
+    config = Lfm3AudioConfig.from_transformers(
+        {
+            "text_config": {**backbone, "model_type": "lfm3"},
+            "audio_encoder_config": {
+                "text_config": {
+                    **backbone,
+                    "rope_parameters": {"rope_type": "default", "rope_theta": 10_000.0},
+                },
+            },
+            "depth_config": {**backbone, "model_type": "lfm3"},
+        }
+    )
+    assert config.encoder_config is not None
+    assert config.encoder_config.layer_types == ["conv", "full_attention"]
+    assert backbone["layer_types"] == [conv_kind, "full_attention"]
+    Lfm3AudioEncoder(config.encoder_config, conv_channels=4)
 
 
 @pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16, ir.DataType.BFLOAT16])

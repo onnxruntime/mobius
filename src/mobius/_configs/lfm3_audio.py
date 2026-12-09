@@ -90,6 +90,15 @@ class Lfm3AudioConfig(Lfm3Config):
                 "LFM3 Audio config is missing its encoder or depth decoder; "
                 "load the composite checkpoint config, not its text sub-config."
             )
+        encoder_config = Lfm2Config.from_transformers(
+            _namespace(_field(encoder, "text_config", "lfm"))
+        )
+        if encoder_config.layer_types is not None:
+            # Transformers may label the encoder's gated short convolutions as linear attention.
+            encoder_config.layer_types = [
+                "conv" if kind == "linear_attention" else kind
+                for kind in encoder_config.layer_types
+            ]
         fields = _shallow_fields(Lfm3Config.from_transformers(text))
         codebooks = _field(source, "num_codebooks", "codebooks", 12)
         vocab = _field(source, "codebook_size", "audio_vocab_size", 2017)
@@ -104,9 +113,7 @@ class Lfm3AudioConfig(Lfm3Config):
             schedule[-1] += codebooks - sum(schedule)
         fields.update(
             model_type="lfm3_audio",
-            encoder_config=Lfm2Config.from_transformers(
-                _namespace(_field(encoder, "text_config", "lfm"))
-            ),
+            encoder_config=encoder_config,
             depth_config=Lfm3Config.from_transformers(depth),
             num_mel_bins=_field(encoder, "num_mel_bins", "dim_in", 128),
             conv_channels=_field(encoder, "conv_channels", "dim_conv", 256),
