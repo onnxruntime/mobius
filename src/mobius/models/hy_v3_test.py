@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import numpy as np
+import onnx
 import onnx_ir as ir
 import pytest
 import torch
@@ -225,6 +226,10 @@ def test_hy_v3_router_matches_selection_biased_sigmoid_reference() -> None:
             )
 
 
+@pytest.mark.opset29
+@pytest.mark.skipif(
+    not onnx.defs.has("GroupedMatMul", 29), reason="Requires GroupedMatMul-29 schemas."
+)
 @pytest.mark.parametrize(
     "dtype",
     [ir.DataType.FLOAT16, ir.DataType.BFLOAT16],
