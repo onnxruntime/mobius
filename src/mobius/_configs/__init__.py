@@ -111,6 +111,7 @@ from mobius._configs._sub_configs import (
     TTSConfig,
     VisionConfig,
 )
+from mobius._configs._weathernext import WeatherNextConfig
 from mobius._configs._world_model import WorldModelConfig
 from mobius._configs.lfm3 import Lfm3Config
 from mobius._configs.vibevoice import (
@@ -198,6 +199,7 @@ __all__ = [
     "VibeVoiceStreamingTokenizerConfig",
     "VibeVoiceTokenizerConfig",
     "WhisperConfig",
+    "WeatherNextConfig",
     "XverseConfig",
     "WorldModelConfig",
     "YolosConfig",
