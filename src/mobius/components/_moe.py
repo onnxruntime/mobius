@@ -792,11 +792,31 @@ class MoELayer(nn.Module):
         assert experts is not None
         routing_weights, selected_experts = self.gate(op, hidden_states, *gate_args)
         slots = grouped_expert_slots(op, experts, hidden_states, selected_experts, self.top_k)
-        return mix_expert_slots(
+        return self._combine_experts(
             op,
             slots,
             routing_weights,
+            selected_experts,
             hidden_states,
+            fp32_weighting=fp32_weighting,
+        )
+
+    def _combine_experts(
+        self,
+        op: OpBuilder,
+        projected: ir.Value,
+        routing: ir.Value,
+        ids: ir.Value,
+        hidden: ir.Value,
+        *,
+        fp32_weighting: bool = False,
+    ) -> ir.Value:
+        """Retain the source weighting policy unless a model overrides combination."""
+        return mix_expert_slots(
+            op,
+            projected,
+            routing,
+            hidden,
             self.top_k,
             fp32_weighting=fp32_weighting,
         )
