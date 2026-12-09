@@ -101,56 +101,8 @@ for state/precision limitations. Full-checkpoint runtime inference is not qualif
 
 ## Kimi K3.1 Pro text
 
-`kimi-k31` is a distinct DSA architecture, not an alias for K3. Use the original-byte
-opset-29 path above and `execution_provider="onnx-standard"`. Omitted `dtype`
-selects **BF16**; explicit `dtype="f32"` is retained.
-Retain every shard of exactly one variant together and save beside those sources.
-No replacement, requantization, or export-time dense weight expansion is performed.
-
-The bounded source inventory is
-[`KarLexAI/Kimi-K3.1-Pro-GGUF@0f362b9a0f7072f21571972189142a9ad219811b`](https://huggingface.co/KarLexAI/Kimi-K3.1-Pro-GGUF/tree/0f362b9a0f7072f21571972189142a9ad219811b):
-
-| Variant | Original text shards | Observed tensor codecs |
-|---|---:|---|
-| KLX-IQ1_S | 14 | IQ1_S, IQ2_XXS, Q6_K, Q8_0, F32, BF16 |
-| KLX-IQ1_M | 15 | IQ1_S, IQ2_XXS, IQ2_S, IQ2_XS, Q5_K, Q6_K, Q8_0, F32, BF16 |
-| KLX-IQ2_XXS | 17 | IQ1_S, IQ2_XXS, IQ2_S, IQ2_XS, Q2_K, Q5_K, Q6_K, Q8_0, F32, BF16 |
-
-Each split set has 2,693 tensors. The variant label is not a tensor codec:
-the IQ1_M-labeled set contains no IQ1_M-coded tensors. Official
-`moonshotai/Kimi-K3.1-Pro@80aff651e9b2d2f5b9f70f92a0a7a77054418e16` and
-`unsloth/Kimi-K3.1-Pro@ceb6b52cd3286b9cf2dce27042e6f8b34ae1bce9`
-contain native compressed-MXFP4 safetensors, not GGUF. No Unsloth GGUF artifact
-was verified. The [native MXFP4, vision, and released DSpark paths](build.md#kimi-k31-pro)
-use the original safetensors instead.
-
-The graph follows
-[`llama.cpp@98c7da3730c48714ded9bb79cc74da276cebf0a0`](https://github.com/ggml-org/llama.cpp/blob/98c7da3730c48714ded9bb79cc74da276cebf0a0/src/models/kimi-k31.cpp).
-KDA layers retain three convolution histories and an f32 recurrent matrix.
-Each DSA layer instead has growing, cell-aligned `latent` and `index_key` states
-with shapes `[batch, past, kv_rank + extra_dim]` and `[batch, past, index_dim]`.
-Initialize these with the actual batch size; provide the full-prefix padding mask.
-Rollback or reorder every layer's entire state together. Static caches,
-indexer-sharing schedules and alternate indexer types are rejected.
-
-SiTU routing scores the original hidden state; only selected latent experts
-execute the three `GroupedMatMul` projections. `DequantizePacked` can still
-require full-bank workspace at runtime. DSA uses a sparse additive selection
-mask with standard attention; this is not a sparse-attention throughput claim.
-GGUF's negative KDA decay is consumed directly, without a log/exp round trip.
-
-This GGUF route remains a **text graph** contract; the two published GGUF
-mmproj auxiliaries are not mapped. Native safetensors supply the dedicated
-MoonViT3d pipeline. `output_layer_indices=[76, 80, 84, 88, 92]` also exports
-the target's pre-normalization next-consumer mixtures and shared `embedding` /
-`lm_head` bridges for the released native DSpark drafter. Rejected verification
-suffixes require replay from the saved complete target state, not truncation
-of a recurrent matrix. A generic ORT GenAI adapter is not supplied. Reduced source-layout and
-prefill/decode/state regressions do not establish full-checkpoint parity,
-generation quality, native SGLang quantized-index-cache equivalence, or runtime
-kernel availability. f16 computation is rejected. BF16 cache tensors retain
-source precision; recurrence, router correction, and specified accumulations
-remain FP32.
+`kimi-k31` exports original-byte text GGUF using **BF16 by default** (explicit F32 supported).
+See [K3.1 contracts and verified KarLex variants](build.md#kimi-k31-pro) for native MXFP4, vision, DSpark, state and runtime boundaries.
 
 ## Signature
 

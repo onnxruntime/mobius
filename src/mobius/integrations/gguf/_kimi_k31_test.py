@@ -17,6 +17,7 @@ from onnx.reference import ReferenceEvaluator
 
 from mobius import ModelPackage, build_from_gguf
 from mobius._flags import override_flags
+from mobius._moe_policy import SparseMoEExportError
 from mobius.integrations.gguf._kimi_k3_test import (
     TestKimiK3GGUFBuild as _K3Fixture,
 )
@@ -285,6 +286,8 @@ def test_gguf_capture_bridges_keep_original_packed_target_weights(packed_sources
             source, output_layer_indices=[0, 1], execution_provider="onnx-standard"
         )
     assert set(package) == {"model", "embedding", "lm_head"}
+    for role in ("embedding", "lm_head"):
+        assert not any("_exps." in name for name in package[role].graph.initializers)
     for model in package.values():
         assert all(
             value.const_value is not None for value in model.graph.initializers.values()
@@ -313,21 +316,26 @@ def test_incomplete_or_unsupported_dsa_contract_fails_closed(
 
 
 @pytest.mark.parametrize(
-    "enabled, options, message",
+    "enabled, options, error, message",
     [
-        (False, {}, "original-byte opset-29"),
-        (True, {"execution_provider": "default"}, "original-byte opset-29"),
-        (True, {"keep_quantized": False}, "original-byte opset-29"),
-        (True, {"static_cache": True}, "does not support static cache"),
-        (True, {"task": "text-generation"}, "dedicated"),
+        (False, {}, SparseMoEExportError, "no native packed QMoE binding"),
+        (True, {"execution_provider": "default"}, ValueError, "original-byte opset-29"),
+        (
+            True,
+            {"keep_quantized": False},
+            SparseMoEExportError,
+            "no native packed QMoE binding",
+        ),
+        (True, {"static_cache": True}, ValueError, "does not support static cache"),
+        (True, {"task": "text-generation"}, ValueError, "dedicated"),
     ],
 )
 def test_public_import_never_falls_back_to_repacking_or_generic_state(
-    packed_sources, enabled, options, message
+    packed_sources, enabled, options, error, message
 ) -> None:
     kwargs = {"execution_provider": "onnx-standard", **options}
     with (
         override_flags(experimental_opset29=enabled),
-        pytest.raises(ValueError, match=message),
+        pytest.raises(error, match=message),
     ):
         build_from_gguf(packed_sources["KLX-IQ1_S"], **kwargs)

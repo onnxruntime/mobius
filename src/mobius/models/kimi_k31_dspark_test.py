@@ -57,6 +57,13 @@ def _raw_config():
     }
 
 
+def test_dspark_rejects_unqualified_float16() -> None:
+    config = KimiK31DSparkConfig.from_transformers(types.SimpleNamespace(**_raw_config()))
+    config.dtype = ir.DataType.FLOAT16
+    with pytest.raises(ValueError, match="only float32 and bfloat16"):
+        KimiK31DSparkModel(config)
+
+
 def _reference(noise, target, positions, query, mask, weights, dtype):
     def linear(x, root):
         return functional.linear(x, weights[root + ".weight"].to(dtype))

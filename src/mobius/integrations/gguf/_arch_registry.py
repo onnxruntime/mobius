@@ -1268,10 +1268,9 @@ _SPECS: tuple[GGUFArchitectureSpec, ...] = (
         ),
         runtime=Support.DEFERRED,
         reason=(
-            "Kimi K3.1 text-only original-byte GGUF requires opset 29, onnx-standard "
-            "and f32 compute. Full per-layer NoPE DSA uses cell-aligned latent and "
-            "index-key caches; latent SiTU uses selected-expert GroupedMatMul. "
-            "No image encoder, draft head or generic ORT GenAI state adapter is exported."
+            "Original-byte GGUF requires opset 29 and onnx-standard; BF16 default, "
+            "explicit F32 supported. Native safetensors provide separate MXFP4/vision/DSpark "
+            "paths; no GGUF mmproj mapping or full-checkpoint runtime qualification."
         ),
     ),
     GGUFArchitectureSpec(

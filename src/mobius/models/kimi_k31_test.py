@@ -187,6 +187,18 @@ def test_dsa_prefill_decode_and_index_cache_match_pinned_equations() -> None:
         past = total
 
 
+def test_situ_requires_standard_grouped_opset() -> None:
+    from mobius._moe_policy import SparseMoEExportError
+
+    with override_flags(experimental_opset29=False):
+        _, builder = _make_graph()
+        module = KimiK31RoutedMoE(_config())
+        route = builder.input("route", dtype=ir.DataType.FLOAT, shape=[1, 1, 32])
+        latent = builder.input("latent", dtype=ir.DataType.FLOAT, shape=[1, 1, 16])
+        with pytest.raises(SparseMoEExportError, match="No exact native route"):
+            module(builder.op, route, latent)
+
+
 def test_grouped_situ_routes_on_full_input_without_executing_unselected_experts() -> None:
     config = _config(num_local_experts=4, num_experts_per_tok=2, routed_scaling_factor=1.7)
     with (

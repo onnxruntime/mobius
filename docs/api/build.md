@@ -139,6 +139,42 @@ full-checkpoint generation quality, quantized SGLang index-cache parity or
 production EP/kernel availability. The alternative DFlash2 preview is not
 silently treated as DSpark.
 
+#### Original GGUF text sources
+
+The bounded source inventory is
+[`KarLexAI/Kimi-K3.1-Pro-GGUF@0f362b9a0f7072f21571972189142a9ad219811b`](https://huggingface.co/KarLexAI/Kimi-K3.1-Pro-GGUF/tree/0f362b9a0f7072f21571972189142a9ad219811b):
+
+| Variant | Original text shards | Observed tensor codecs |
+|---|---:|---|
+| KLX-IQ1_S | 14 | IQ1_S, IQ2_XXS, Q6_K, Q8_0, F32, BF16 |
+| KLX-IQ1_M | 15 | IQ1_S, IQ2_XXS, IQ2_S, IQ2_XS, Q5_K, Q6_K, Q8_0, F32, BF16 |
+| KLX-IQ2_XXS | 17 | IQ1_S, IQ2_XXS, IQ2_S, IQ2_XS, Q2_K, Q5_K, Q6_K, Q8_0, F32, BF16 |
+
+Each split set has 2,693 tensors. The variant label is not a tensor codec:
+the IQ1_M-labeled set contains no IQ1_M-coded tensors. The pinned official and
+Unsloth sources above contain native compressed-MXFP4 safetensors, not GGUF;
+no Unsloth GGUF artifact was verified. Retain every shard of exactly one
+variant and save beside the sources. No replacement, requantization or
+export-time dense weight expansion is performed.
+
+The text graph follows
+[`llama.cpp@98c7da3730c48714ded9bb79cc74da276cebf0a0`](https://github.com/ggml-org/llama.cpp/blob/98c7da3730c48714ded9bb79cc74da276cebf0a0/src/models/kimi-k31.cpp).
+KDA layers retain three convolution histories and an FP32 recurrent matrix.
+Each DSA layer has growing, cell-aligned `latent` and `index_key` states shaped
+`[batch, past, kv_rank + extra_dim]` and `[batch, past, index_dim]`. Initialize
+with the actual batch size and supply the full-prefix padding mask.
+Rollback or reorder every layer's complete state together. Static caches,
+indexer-sharing schedules and alternate indexer types are rejected.
+
+SiTU routing scores the original hidden state; only selected latent experts
+execute the three `GroupedMatMul` projections. `DequantizePacked` can still
+require full-bank workspace. DSA uses a sparse additive selection mask with
+standard attention, not a sparse-attention throughput guarantee. GGUF's
+negative KDA decay is consumed directly, without a log/exp round trip.
+The two published GGUF mmproj auxiliaries are not mapped; vision uses native
+safetensors. BF16 caches retain source precision while recurrence, routing
+correction and specified accumulations remain FP32.
+
 Reusable source helpers are in `integrations._original_safetensors` and
 `integrations._original_safetensors_weights`; the explicitly pinned decode
 adapter is `integrations.compressed_tensors._mxfp4.decode_sglang_mxfp4`.

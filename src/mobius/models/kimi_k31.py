@@ -16,6 +16,7 @@ import onnx_ir as ir
 from onnxscript import OpBuilder, nn
 
 from mobius._configs import ArchitectureConfig, KimiK31Config
+from mobius._moe_policy import require_grouped_moe
 from mobius.components import (
     GroupedMoELayer,
     LayerNorm,
@@ -201,6 +202,7 @@ class KimiK31RoutedMoE(GroupedMoELayer):
         )
 
     def forward(self, op: OpBuilder, routing_input: ir.Value, latent: ir.Value):
+        require_grouped_moe()
         assert self.experts is not None
         routing, selected = self.gate(op, routing_input)
         banks: dict[str, list] = {name: [] for name in ("gate_proj", "up_proj", "down_proj")}

@@ -929,10 +929,12 @@ def _bind_packed_model(
     model.graph.extend(layout.nodes)
     model.graph.sort()
     _restore_expert_banks(model)
-    _validate_grouped_packed_banks(model, routed_packed)
-    _select_packed_rows(model)
     from onnxscript import optimizer
 
+    # Bridge components bind only a subset of the checkpoint's source expressions.
+    optimizer.remove_unused_nodes(model)
+    _validate_grouped_packed_banks(model, routed_packed.intersection(model.graph.initializers))
+    _select_packed_rows(model)
     optimizer.remove_unused_nodes(model)
     model.metadata_props["mobius.gguf.original_external_data"] = "1"
     model.metadata_props["mobius.gguf.sources"] = json.dumps(

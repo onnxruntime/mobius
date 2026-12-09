@@ -170,6 +170,8 @@ class KimiK31DSparkModel(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.config = config
+        if config.dtype not in {ir.DataType.FLOAT, ir.DataType.BFLOAT16}:
+            raise ValueError("Kimi K3.1 DSpark supports only float32 and bfloat16")
         if (
             not config.target_layer_ids
             or config.block_size <= 0
