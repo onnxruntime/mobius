@@ -112,6 +112,8 @@ def test_cuda_graph_uses_lfm2_fusions():
 
 
 def test_lfm2moe_fp16_keeps_selection_bias_and_scores_in_float32():
+    from mobius._flags import override_flags
+
     config = Lfm2MoeConfig(
         hidden_size=64,
         intermediate_size=128,
@@ -131,11 +133,13 @@ def test_lfm2moe_fp16_keeps_selection_bias_and_scores_in_float32():
         rope_theta=10_000.0,
         dtype=ir.DataType.FLOAT16,
     )
-    model = build_from_module(
-        Lfm2MoECausalLMModel(config),
-        config,
-        task="hybrid-text-generation",
-    )["model"]
+    with override_flags(experimental_opset29=True):
+        model = build_from_module(
+            Lfm2MoECausalLMModel(config),
+            config,
+            task="hybrid-text-generation",
+            execution_provider="onnx-standard",
+        )["model"]
     SymbolicShapeInferencePass()(model)
 
     bias_name = "model.layers.1.feed_forward.expert_bias"

@@ -25,6 +25,7 @@ from onnx_ir import tensor_adapters
 
 from mobius._component_quantization import configure_component_quantization
 from mobius._configs import QuantizationConfig, QuantizationOverride, VisionConfig
+from mobius._flags import override_flags
 from mobius._model_package import ModelPackage
 from mobius._testing import make_config
 from mobius.components import QuantizedEmbedding, QuantizedLinear
@@ -82,10 +83,12 @@ def _text_config(
 
 
 def _affine_tied_quantization() -> QuantizationConfig:
+    # Keep the head/embedding affine layout and qualify routed experts as INT4 QMoE.
     return QuantizationConfig(
         bits=4,
         group_size=_BLK,
-        quant_method="gguf",
+        quant_method="olive",
+        quantize_moe=True,
         sym=False,
         quantize_embeddings=True,
         quantize_lm_head=True,
@@ -115,7 +118,10 @@ class TestQwen35TiedHeadRebinding:
 
         assert module.lm_head.weight is module.model.embed_tokens.weight
 
-        model = build_from_module(module, config, task=module.default_task)["model"]
+        with override_flags(experimental_opset29=True):
+            model = build_from_module(
+                module, config, task=module.default_task, execution_provider="onnx-standard"
+            )["model"]
         assert "model.embed_tokens.weight" in model.graph.initializers
         assert not any(name.startswith("lm_head.") for name in model.graph.initializers)
 

@@ -30,7 +30,11 @@ import onnx_ir as ir
 import pytest
 import torch
 
+from mobius._build_context import build_context
 from mobius._builder import build_from_module
+from mobius._execution_providers import ep_registry
+from mobius._flags import override_flags
+from mobius._optimizations import optimize_model
 from mobius._testing import count_op_type, make_config
 from mobius.models.deepseek import DeepSeekV3CausalLMModel
 from mobius.models.glm_moe_dsa import GlmMoeDsaCausalLMModel
@@ -119,8 +123,13 @@ def _deepseek_config(**overrides):
     return make_config(**defaults)
 
 
+@override_flags(experimental_opset29=True)
 def _build(model, config):
-    return build_from_module(model, config, task=CausalLMTask(paged_cache=True))
+    # PagedAttention is custom; only the routed experts use the standard ABI.
+    with build_context(ep_registry.require("onnx-standard"), config.dtype):
+        package = CausalLMTask(paged_cache=True).build(model, config)
+    optimize_model(package["model"], dtype=config.dtype)
+    return package
 
 
 def _paged_nodes(graph):
@@ -133,11 +142,14 @@ def _paged_nodes(graph):
 
 
 class TestFeatureOff:
+    @override_flags(experimental_opset29=True)
     def test_no_paged_nodes_and_dense_attention(self):
         """Feature-off GLM full-attention stays the current dense-MLA graph."""
         config = _glm_full_attention_config(export_paged_attention=False)
         model = GlmMoeDsaCausalLMModel(config)
-        graph = build_from_module(model, config, task="glm-moe-dsa")["model"].graph
+        graph = build_from_module(
+            model, config, task="glm-moe-dsa", execution_provider="onnx-standard"
+        )["model"].graph
         assert count_op_type(graph, "PagedAttention") == 0
         assert count_op_type(graph, "IndexShare") == 0
         dense = (
@@ -147,6 +159,7 @@ class TestFeatureOff:
         )
         assert dense > 0
 
+    @override_flags(experimental_opset29=True)
     def test_flag_off_is_byte_identical_to_flag_absent(self):
         """Presence of the (off) flag must not perturb the serialized graph."""
         base = _glm_full_attention_config()  # export_paged_attention defaults False
@@ -155,7 +168,9 @@ class TestFeatureOff:
 
         def _bytes(config):
             model = GlmMoeDsaCausalLMModel(config)
-            pkg = build_from_module(model, config, task="glm-moe-dsa")
+            pkg = build_from_module(
+                model, config, task="glm-moe-dsa", execution_provider="onnx-standard"
+            )
             return ir.to_proto(pkg["model"]).SerializeToString()
 
         assert _bytes(base) == _bytes(explicit_off)

@@ -36,6 +36,7 @@ from mobius._configs import (
     QuantizedWeightFormat,
 )
 from mobius._model_package import ModelPackage
+from mobius._moe_policy import SparseMoEExportError
 from mobius._testing import make_config
 from mobius.models.moe import MoECausalLMModel, _rename_moe_expert_weights
 
@@ -687,7 +688,10 @@ class TestMixedWidthQMoEExport:
             r"re:model\.layers\.\d+\.mlp\.experts\.gate_up_proj",
         ],
     )
-    def test_exact_and_regex_fc1_override_emit_mixed_qmoe(self, pattern):
+    @pytest.mark.parametrize("provider", ["default", "cpu", "cuda"])
+    def test_exact_and_regex_fc1_override_reject_unqualified_mixed_qmoe(
+        self, pattern, provider
+    ):
         config = _moe_config(_mixed_quantization(pattern=pattern))
         model = MoECausalLMModel(config)
         block = model.model.layers[0].mlp
@@ -698,12 +702,8 @@ class TestMixedWidthQMoEExport:
 
         from mobius._builder import build_from_module
 
-        graph = build_from_module(model, config)["model"].graph
-        qmoe = next(node for node in graph if node.op_type == "QMoE")
-        assert qmoe.attributes["expert_weight_bits"].value == 4
-        assert qmoe.attributes["fc1_expert_weight_bits"].value == 2
-        assert qmoe.attributes["fc2_expert_weight_bits"].value == 4
-        assert qmoe.attributes["fc3_expert_weight_bits"].value == 2
+        with pytest.raises(SparseMoEExportError, match="no qualified packed bit-width ABI"):
+            build_from_module(model, config, execution_provider=provider)
 
     @pytest.mark.parametrize("exact_first", [True, False])
     def test_plain_parent_override_does_not_shadow_exact_regex(self, exact_first):
@@ -747,7 +747,9 @@ class TestMixedWidthQMoEExport:
         )
 
     @pytest.mark.parametrize("mixed_layer", [0, 1])
-    def test_mixed_and_legacy_uniform_layers_bind_with_per_layer_layouts(self, mixed_layer):
+    def test_mixed_and_legacy_uniform_layers_preprocess_with_per_layer_layouts(
+        self, mixed_layer
+    ):
         from mobius._builder import build_from_module
 
         quantization = _mixed_quantization(
@@ -755,7 +757,6 @@ class TestMixedWidthQMoEExport:
         )
         config = _moe_config(quantization, num_hidden_layers=2)
         model = MoECausalLMModel(config)
-        package = build_from_module(model, config)
         raw = {}
         for layer_index in range(2):
             raw.update(
@@ -767,46 +768,9 @@ class TestMixedWidthQMoEExport:
 
         out = model.preprocess_weights(raw)
 
-        def _fc1_initializer_name(qmoe: ir.Node) -> str:
-            pending = [qmoe.inputs[2]]
-            visited = set()
-            while pending:
-                value = pending.pop()
-                if value is None or id(value) in visited:
-                    continue
-                visited.add(id(value))
-                if value.is_initializer() and value.name.endswith("fc1_experts_weights"):
-                    return value.name
-                if producer := value.producer():
-                    pending.extend(producer.inputs)
-            raise AssertionError(f"QMoE node {qmoe.name!r} has no FC1 initializer input")
-
-        qmoe_by_fc1 = {
-            _fc1_initializer_name(node): node
-            for node in package["model"].graph
-            if node.op_type == "QMoE"
-        }
-        assert set(qmoe_by_fc1) == {
-            f"model.layers.{layer_index}.mlp.fc1_experts_weights" for layer_index in range(2)
-        }
         for layer_index in range(2):
             source = f"model.layers.{layer_index}.mlp.experts."
             target = f"model.layers.{layer_index}.mlp."
-            qmoe = qmoe_by_fc1[target + "fc1_experts_weights"]
-            assert qmoe.attributes["expert_weight_bits"].value == 4
-            projection_attrs = {
-                name: attribute.value
-                for name, attribute in qmoe.attributes.items()
-                if name.startswith("fc") and name.endswith("_expert_weight_bits")
-            }
-            if layer_index == mixed_layer:
-                assert projection_attrs == {
-                    "fc1_expert_weight_bits": 2,
-                    "fc2_expert_weight_bits": 4,
-                    "fc3_expert_weight_bits": 2,
-                }
-            else:
-                assert projection_attrs == {}
             torch.testing.assert_close(
                 out[target + "fc1_experts_weights"],
                 raw[source + "gate_up_proj_qweight"],
@@ -820,18 +784,8 @@ class TestMixedWidthQMoEExport:
                 atol=0,
             )
 
-        package.apply_weights(out, fold_constants=False)
-        for layer_index in range(2):
-            source = f"model.layers.{layer_index}.mlp.experts."
-            target = f"model.layers.{layer_index}.mlp."
-            expected = {
-                target + "fc1_experts_weights": raw[source + "gate_up_proj_qweight"],
-                target + "fc2_experts_weights": raw[source + "down_proj_qweight"],
-            }
-            for name, tensor in expected.items():
-                initializer = package["model"].graph.initializers[name]
-                assert initializer.const_value is not None
-                assert initializer.const_value.numpy().tobytes() == tensor.numpy().tobytes()
+        with pytest.raises(SparseMoEExportError, match="no qualified packed bit-width ABI"):
+            build_from_module(model, config)
 
     @pytest.mark.parametrize(
         ("mutation", "message"),
@@ -1168,13 +1122,13 @@ class TestMixedWidthQMoEExport:
         with pytest.raises(ValueError, match="routed expert exclusions"):
             MoECausalLMModel(_moe_config(quantization))
 
-    def test_model_package_roundtrip_preserves_mixed_attrs_and_bytes(self, tmp_path):
+    def test_model_package_roundtrip_preserves_qualified_int4_bytes(self, tmp_path):
         from mobius._builder import build_from_module
 
-        config = _moe_config(_mixed_quantization())
+        config = _moe_config(_quantization())
         module = MoECausalLMModel(config)
         package = build_from_module(module, config)
-        processed = module.preprocess_weights(_mixed_expert_state_dict())
+        processed = module.preprocess_weights(_mixed_expert_state_dict(fc1_bits=4))
         package.apply_weights(processed, fold_constants=False)
         names = (
             f"{_LAYER}mlp.fc1_experts_weights",
@@ -1189,9 +1143,11 @@ class TestMixedWidthQMoEExport:
         reloaded = ModelPackage.load(str(tmp_path))["model"]
         qmoe = next(node for node in reloaded.graph if node.op_type == "QMoE")
 
-        assert qmoe.attributes["fc1_expert_weight_bits"].value == 2
-        assert qmoe.attributes["fc2_expert_weight_bits"].value == 4
-        assert qmoe.attributes["fc3_expert_weight_bits"].value == 2
+        assert qmoe.attributes["expert_weight_bits"].value == 4
+        assert not any(
+            name.startswith("fc") and name.endswith("_expert_weight_bits")
+            for name in qmoe.attributes
+        )
         for name, payload in expected.items():
             assert reloaded.graph.initializers[name].const_value.numpy().tobytes() == payload
 
