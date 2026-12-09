@@ -300,13 +300,18 @@ def test_hy_v3_exact_contract_rejects_noncontiguous_dense_schedule() -> None:
         validate_hy_v3_tensor_contract(model)
 
 
+@pytest.mark.opset29
 @pytest.mark.parametrize("fused_experts", [False, True])
 def test_hy_v3_gguf_builds_trunk_and_independent_mtp(
     tmp_path: Path, fused_experts: bool
 ) -> None:
+    import onnx
+
     from mobius._flags import override_flags
     from mobius.integrations.gguf import build_from_gguf
 
+    if not onnx.defs.has("GroupedMatMul", 29):
+        pytest.skip("Requires GroupedMatMul-29.")
     path = tmp_path / "tiny-hy-v3.gguf"
     _write_hy_v3(path, fused_experts=fused_experts)
     with override_flags(experimental_opset29=True):
@@ -367,10 +372,15 @@ def test_hy_v3_original_packed_mtp_experts(tmp_path: Path) -> None:
         assert use.node.op_type == "GroupedMatMul" and use.idx == 1
 
 
+@pytest.mark.opset29
 def test_hy_v3_target_only_split_builds_without_sidecar(tmp_path: Path) -> None:
+    import onnx
+
     from mobius._flags import override_flags
     from mobius.integrations.gguf import build_from_gguf
 
+    if not onnx.defs.has("GroupedMatMul", 29):
+        pytest.skip("Requires GroupedMatMul-29.")
     path = tmp_path / "tiny-hy-v3-target.gguf"
     _write_hy_v3(path, include_mtp=False, qkv_bias=True)
     with override_flags(experimental_opset29=True):
