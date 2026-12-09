@@ -3,12 +3,8 @@
 Build an ONNX `ModelPackage` directly from GGUF metadata and tensors without
 tracing PyTorch.
 
-GGUF support is capability-specific: metadata parsing, tensor mapping, graph
-construction, quantized storage, tokenizer materialization, and runtime validation
-have independent verdicts. A successful graph import does not by itself mean that
-runtime packaging is validated. See the
-[GGUF capability and evidence catalog](../gguf-capability-catalog.md) for exhaustive,
-generated verdicts and immutable evidence.
+Metadata parsing, graph export, tokenizer packaging, and runtime validation have
+independent verdicts. See the [GGUF capability and evidence catalog](../gguf-capability-catalog.md).
 
 ## Python usage
 
@@ -66,9 +62,14 @@ MTP retains its architecture-specific sharing contract, one physical prediction
 block and independent dynamic cache; speculative acceptance policy is not included.
 
 See [MoE lowering](../moe-lowering.md) for supported grouped and native routes.
-Flash-Next retains FP32 `Swish` and uses the `LinearAttention-29` value-head ABI;
-recurrence trajectories do not provide whole-model rollback. Schema checking
-and reference execution do not certify runtime kernels or fusion. See the
+Grouped dispatch uses selected expert IDs and standard `GroupedMatMul`.
+Decoding packed weights can still require full-bank workspace.
+Flash-Next uses `SwiGLU` in FP32 and rounds FP32 `Swish` back to the model
+dtype before reduced-precision multiplication.
+Flash-Next uses the merged `LinearAttention-29` value-head ABI (onnx/onnx#8693);
+optional recurrence trajectories do not provide whole-model state rollback.
+The flag does **not** add runtime kernels. Schema checking and reference execution
+do not certify runtime kernels or fusion. See the
 [opset-29 survey](../gguf-capability-catalog.md#lossless-opset-29-survey).
 
 Former lossy affine/requantization routes now raise actionable errors when the
@@ -162,8 +163,7 @@ Key options:
 | `--external-data {onnx,safetensors}`, `--max-shard-size SIZE` | Select and size external weight storage. |
 | `--release` | Strip build-only debug and provenance metadata. |
 
-See the [complete CLI reference](../cli_reference.md) for all options and
-compatibility constraints.
+See the [CLI reference](../cli_reference.md) for all options.
 
 ## Output and status behavior
 

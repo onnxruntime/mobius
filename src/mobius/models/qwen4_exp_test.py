@@ -19,6 +19,7 @@ import onnxruntime as ort
 import pytest
 import safetensors.torch
 import torch
+from onnx.reference import ReferenceEvaluator
 from onnxruntime.capi.onnxruntime_pybind11_state import (
     NotImplemented as OrtNotImplemented,
 )
@@ -50,11 +51,118 @@ from mobius.models.qwen4_exp import (
     Qwen4ExpCausalLMModel,
     Qwen4ExpExperts,
     Qwen4ExpForConditionalGeneration,
+    Qwen4ExpGroupedRMSNorm,
     Qwen4ExpQSAIndexer,
     Qwen4ExpVisionEncoderModel,
     Qwen4ExpVLDecoderModel,
+    _Qwen4ExpDepthwiseConv1d,
+    _Qwen4ExpPostGatedRMSNorm,
 )
-from mobius.tasks._qwen4_exp import Qwen4ExpVisionLanguageTask
+from mobius.tasks._base import _make_graph, _make_model
+from mobius.tasks._qwen4_exp import Qwen4ExpCausalLMTask, Qwen4ExpVisionLanguageTask
+
+
+def _component_graph(module, dtype, feeds, *, experimental=False):
+    _cast_module_dtype(module, dtype)
+    with (
+        override_flags(experimental_opset29=experimental),
+        build_context(ep_registry.require("onnx-standard"), dtype),
+    ):
+        graph, builder = _make_graph()
+        values = [
+            create_test_input(builder, name, list(x.shape), dtype) for name, x in feeds.items()
+        ]
+        result = module(builder.op, *values)
+        outputs = (result,) if isinstance(result, ir.Value) else result
+        for output, feed in zip(outputs, feeds.values()):
+            output.type = ir.TensorType(dtype)
+            output.shape = ir.Shape(list(feed.shape))
+            graph.outputs.append(output)
+        model = _make_model(graph)
+    return model
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize(
+    "dtype", [ir.DataType.FLOAT, ir.DataType.FLOAT16, ir.DataType.BFLOAT16]
+)
+def test_direct_qwen4_norm_preserves_rounding(grouped, dtype):
+    rng = np.random.default_rng(42)
+    np_dtype = dtype.numpy()
+    feeds = {"x": rng.normal(size=(2, 3, 8)).astype(np_dtype)}
+    if not grouped:
+        feeds["gate"] = rng.normal(size=(2, 3, 8)).astype(np_dtype)
+    module = (
+        Qwen4ExpGroupedRMSNorm(8, 4, 1e-6)
+        if grouped
+        else _Qwen4ExpPostGatedRMSNorm(8, 1e-6, "silu")
+    )
+    model = _component_graph(module, dtype, feeds)
+    weight = rng.uniform(-0.7, 0.8, size=8).astype(np_dtype)
+    model.graph.initializers["weight"].const_value = ir.tensor(weight)
+    serialized = ir.serde.serialize_model(model)
+    onnx.checker.check_model(serialized)
+    graph = ir.serde.deserialize_model(serialized)
+    assert not graph.functions
+    assert any((n.domain, n.op_type) == ("", "RMSNormalization") for n in graph.graph)
+    (actual,) = ReferenceEvaluator(serialized).run(None, feeds)
+    x = feeds["x"].astype(np.float32)
+    grouped_x = x.reshape(-1, 2, 4) if grouped else x
+    normalized = grouped_x / np.sqrt(
+        np.mean(grouped_x**2, axis=-1, keepdims=True) + np.float32(1e-6)
+    )
+    if grouped:
+        expected = (normalized * (1 + weight.astype(np.float32)).reshape(2, 4)).reshape(
+            x.shape
+        )
+    else:
+        gate = feeds["gate"].astype(np.float32)
+        expected = (normalized.astype(np_dtype) * weight).astype(np.float32)
+        expected *= gate / (1 + np.exp(-gate))
+    np.testing.assert_allclose(
+        actual.astype(np.float32), expected.astype(np_dtype).astype(np.float32), atol=2e-6
+    )
+
+
+@pytest.mark.opset29
+@pytest.mark.skipif(
+    not onnx.defs.has("CausalConvWithState", 29), reason="Requires ONNX opset 29"
+)
+def test_direct_qwen4_convolution_preserves_full_cache_across_decode():
+    rng = np.random.default_rng(42)
+    feeds = {
+        "x": rng.normal(size=(2, 3, 3)).astype(np.float32),
+        "state": rng.normal(size=(2, 3, 4)).astype(np.float32),
+    }
+    weight = rng.normal(size=(3, 1, 4)).astype(np.float32)
+
+    def evaluator(experimental, op_type):
+        model = _component_graph(
+            _Qwen4ExpDepthwiseConv1d(3, 4, "silu"),
+            ir.DataType.FLOAT,
+            feeds,
+            experimental=experimental,
+        )
+        model.graph.initializers["weight"].const_value = ir.tensor(weight)
+        serialized = ir.serde.serialize_model(model)
+        onnx.checker.check_model(serialized)
+        restored = ir.serde.deserialize_model(serialized)
+        assert not restored.functions
+        assert any((n.domain, n.op_type) == ("", op_type) for n in restored.graph)
+        return ReferenceEvaluator(serialized)
+
+    fused = evaluator(True, "CausalConvWithState")
+    fallback = evaluator(False, "Conv")
+    for x in (feeds["x"], feeds["x"][:, :, :1]):
+        chunk = feeds | {"x": x}
+        output, state = fused.run(None, chunk)
+        expected, fallback_state = fallback.run(None, chunk)
+        np.testing.assert_allclose(output, expected, atol=2e-6)
+        np.testing.assert_array_equal(state, fallback_state)
+        np.testing.assert_array_equal(
+            state, np.concatenate([feeds["state"], x], axis=2)[:, :, -4:]
+        )
+        feeds["state"] = state
 
 
 def _config(**overrides) -> Qwen4ExpConfig:
@@ -1173,22 +1281,32 @@ def test_qwen4_fails_closed_without_native_ep_or_opset29(ep):
 @pytest.mark.opset29
 def test_opset29_standard_moe_uses_exact_grouped_banks():
     model = _grouped_experts(_config(num_local_experts=8), [2, 3, 16])
+    model = ir.serde.deserialize_model(ir.serde.serialize_model(model))
+    assert not model.functions
     nodes = list(model.graph.all_nodes())
     grouped = [node for node in nodes if node.op_type == "GroupedMatMul"]
     assert len(grouped) == 2
     assert all(node.attributes["transB"].value == 1 for node in grouped)
     assert grouped[0].inputs[1].name == "gate_up_proj"
     assert grouped[1].inputs[1].name == "down_proj"
-    assert grouped[0].inputs[2].producer().op_type == "TopK"
+    assert grouped[0].inputs[1].shape == ir.Shape([8, 16, 16])
+    assert grouped[1].inputs[1].shape == ir.Shape([8, 16, 8])
+    selected = grouped[0].inputs[2]
+    assert selected is selected.producer().outputs[1]
+    assert selected.producer().op_type == "TopK"
+    down_indices = grouped[1].inputs[2].producer()
+    assert down_indices.op_type == "Reshape"
+    assert down_indices.inputs[0] is selected
     assert all(not node.domain for node in nodes)
-    assert sum(node.op_type == "Swish" for node in nodes) == 1
-    assert not any(node.op_type in {"Scan", "NonZero", "Exp"} for node in nodes)
+    assert sum(node.op_type == "SwiGLU" for node in nodes) == 1
+    assert not any(node.op_type in {"Scan", "NonZero", "Exp", "Swish"} for node in nodes)
 
 
 @pytest.mark.opset29
 @pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16, ir.DataType.BFLOAT16])
 def test_opset29_grouped_swiglu_preserves_float32_activation_opmath(dtype):
     model = _grouped_experts(_config(dtype=dtype), [2, 3, 16])
+    assert not any(node.op_type == "SwiGLU" for node in model.graph)
     swish = next(node for node in model.graph if node.op_type == "Swish")
     cast_in = swish.inputs[0].producer()
     assert cast_in.op_type == "Cast"
@@ -1205,8 +1323,6 @@ def test_opset29_grouped_swiglu_preserves_float32_activation_opmath(dtype):
     not onnx.defs.has("GroupedMatMul", 29), reason="Requires GroupedMatMul-29."
 )
 def test_opset29_grouped_moe_matches_existing_standard_dispatch(tmp_path):
-    from onnx.reference import ReferenceEvaluator
-
     config = _config(
         num_local_experts=4,
         num_experts_per_tok=2,
@@ -2884,9 +3000,15 @@ def _initial_states() -> dict[str, np.ndarray]:
     }
 
 
-def test_random_weight_prefill_matches_token_by_token_decode():
-    ep = "default"
-    _config_value, _module, model = _build(_config(num_experts_per_tok=2), ep=ep)
+@pytest.mark.parametrize("direct_task", [False, True])
+def test_random_weight_prefill_matches_token_by_token_decode(direct_task):
+    config = _config(num_experts_per_tok=2)
+    if direct_task:
+        module = Qwen4ExpCausalLMModel(config)
+        with build_context(ep_registry.require("default")):
+            model = Qwen4ExpCausalLMTask().build(module, config)["model"]
+    else:
+        _config_value, _module, model = _build(config, ep="default")
     rng = np.random.default_rng(0)
     for value in model.graph.initializers.values():
         if value.const_value is None:
@@ -2950,6 +3072,7 @@ def test_multimodal_decoder_matches_text_route_with_identical_positions():
     vl_decoder = Qwen4ExpVLDecoderModel(vl_config)
     with build_context(ep_registry.require(ep), vl_config.dtype):
         vl_model = Qwen4ExpVisionLanguageTask._build_decoder(vl_decoder, vl_config)
+    optimize_model(vl_model, ep=ep, dtype=vl_config.dtype)
 
     rng = np.random.default_rng(7)
     values: dict[str, np.ndarray] = {}

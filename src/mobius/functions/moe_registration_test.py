@@ -943,21 +943,20 @@ def test_qwen4_grouped_dispatch_softmaxes_logits_once():
     from mobius.models.qwen4_exp import Qwen4ExpExperts
     from mobius.models.qwen4_exp_test import _config
 
-    for enabled in (True,):
-        config = _config()
-        with (
-            override_flags(experimental_opset29=enabled),
-            build_context(ep_registry.require("onnx-standard")),
-        ):
-            graph, builder = _make_graph()
-            hidden = create_test_input(builder, "hidden", [2, 3, 16])
-            logits = create_test_input(builder, "logits", [2, 3, 2])
-            output = Qwen4ExpExperts(config)(builder.op, hidden, logits)
-            graph.outputs.append(output)
-        assert sum(node.op_type == "GroupedMatMul" for node in graph) == 2
-        assert not any(node.op_type == "Scan" for node in graph)
-        assert sum(node.op_type == "Softmax" for node in graph) == 1
-        assert not any(node.op_type in {"MoE", "QMoE"} for node in graph)
+    config = _config()
+    with (
+        override_flags(experimental_opset29=True),
+        build_context(ep_registry.require("onnx-standard")),
+    ):
+        graph, builder = _make_graph()
+        hidden = create_test_input(builder, "hidden", [2, 3, 16])
+        logits = create_test_input(builder, "logits", [2, 3, 2])
+        output = Qwen4ExpExperts(config)(builder.op, hidden, logits)
+        graph.outputs.append(output)
+    nodes = list(graph.all_nodes())
+    assert sum((node.domain, node.op_type) == ("", "GroupedMatMul") for node in nodes) == 2
+    assert sum((node.domain, node.op_type) == ("", "Softmax") for node in nodes) == 1
+    assert not any(node.op_type in {"Scan", "MoE", "QMoE"} for node in nodes)
 
 
 @pytest.mark.parametrize("model_type", ["plamo2", "kimi_linear", "kimi_k3"])
@@ -1012,8 +1011,9 @@ def test_cache_function_registration_uses_model_root_not_ambient_context(version
     # Outside a context the build opset is 24, including when model root is 29.
     assert get_build_opset_version() == 24
     _register_linear_attention_functions(model, config)
-    if version == 29 and layer_type == "conv":
-        assert not model.functions  # Short convolution emits standard ops at 29.
+    if layer_type == "conv" and version == 29:
+        # Short convolution emits native CausalConvWithState at opset 29.
+        assert not model.functions
         return
     assert model.functions
     assert all(fn.opset_imports[""] == version for fn in model.functions.values())

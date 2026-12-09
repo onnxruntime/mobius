@@ -233,18 +233,19 @@ def test_public_qwen4_gguf_original_bytes_and_mtp_roundtrip(tmp_path, fused, mix
     assert "unmixed-hyper-connection" in mtp_model.metadata_props["mobius.mtp_seed"]
     for model in (package["model"], mtp_model):
         assert all(v.const_value is not None for v in model.graph.initializers.values())
-        inlined = model.clone()
-        InlinePass()(inlined)
-        grouped = [node for node in inlined.graph if node.op_type == "GroupedMatMul"]
+        grouped = [
+            node
+            for node in model.graph
+            if (node.domain, node.op_type) == ("", "GroupedMatMul")
+        ]
         routed = [node for node in grouped if node.inputs[2].producer().op_type == "TopK"]
         assert routed
         for node in routed:
             (split,) = node.outputs[0].consumers()
-            (swish,) = split.outputs[0].consumers()
-            if swish.op_type == "Cast":
-                assert swish.attributes["to"].value == ir.DataType.FLOAT
-                (swish,) = swish.outputs[0].consumers()
-            assert not swish.domain and swish.op_type == "Swish"
+            (swiglu,) = split.outputs[0].consumers()
+            assert package.config.dtype == ir.DataType.FLOAT
+            assert (swiglu.domain, swiglu.op_type) == ("", "SwiGLU")
+            assert tuple(swiglu.inputs) == tuple(split.outputs)
     effective_mtp_scale = mtp_model.graph.initializers["gguf.source.blk.3.nextn.enorm.weight"]
     norm_scales = []
     for node in mtp_model.graph:
@@ -383,7 +384,6 @@ def test_public_qwen4_paired_vision_original_bytes(tmp_path):
 @pytest.mark.integration
 def test_fused_gguf_layout_prefill_and_cached_decode_against_upstream(tmp_path):
     import torch
-    from transformers import DynamicCache
 
     reference_module = pytest.importorskip(
         "transformers.models.qwen4_exp.modeling_qwen4_exp",
@@ -452,7 +452,7 @@ def test_fused_gguf_layout_prefill_and_cached_decode_against_upstream(tmp_path):
     hf.load_state_dict(state, strict=True)
     # Expand the standard opset-29 operators only in this tiny execution copy:
     # released ORT lacks their kernels. The saved production graphs retain them.
-    model = package["model"]
+    model = package["model"].clone()
     recurrence = linear_attention(
         q_num_heads=2,
         kv_num_heads=2,
@@ -469,8 +469,37 @@ def test_fused_gguf_layout_prefill_and_cached_decode_against_upstream(tmp_path):
             node.overload = recurrence.overload
             node.attributes.clear()
     InlinePass()(model)
+    for node in list(model.graph):
+        if (node.domain, node.op_type) != ("", "CausalConvWithState"):
+            continue
+        # The op consumes K-1 history samples. Keep the separate public cache output.
+        x, weight, bias, past = node.inputs
+        assert (
+            bias is None
+            and not node.outputs[1].uses()
+            and not node.outputs[1].is_graph_output()
+        )
+        assert weight is not None and weight.shape is not None
+        assert not node.attributes
+        joined = ir.Node(
+            "", "Concat", [past, x], attributes=[ir.AttrInt64("axis", 2)], num_outputs=1
+        )
+        conv = ir.Node(
+            "",
+            "Conv",
+            [joined.outputs[0], weight],
+            attributes=[ir.AttrInt64("group", int(weight.shape[0]))],
+            num_outputs=1,
+        )
+        ir.convenience.replace_nodes_and_values(
+            model.graph,
+            insertion_point=node,
+            old_nodes=[node],
+            new_nodes=[joined, conv],
+            old_values=node.outputs[:1],
+            new_values=conv.outputs,
+        )
     expand_grouped_matmul(model)
-    model.opset_imports[""] = 24
     feeds = {"past_position_ids": np.zeros((1, 0), dtype=np.int64)}
     for index in (0, 1):
         feeds[f"past_key_values.{index}.conv_state"] = np.zeros((1, 64, 2), dtype=np.float32)
@@ -485,12 +514,13 @@ def test_fused_gguf_layout_prefill_and_cached_decode_against_upstream(tmp_path):
         ("index_key", (1, 0, 8)),
     ):
         feeds[f"past_key_values.2.{role}"] = np.zeros(shape, dtype=np.float32)
-    cache = DynamicCache(config=hf.config)
     session = OnnxModelSession(model)
     total = 0
+    prefix_ids = []
     try:
         for tokens in ([2, 3, 4, 5, 6, 7, 8], [9], [10, 11]):
             ids = np.array([tokens], dtype=np.int64)
+            prefix_ids.extend(tokens)
             total += len(tokens)
             feeds.update(
                 input_ids=ids,
@@ -499,9 +529,14 @@ def test_fused_gguf_layout_prefill_and_cached_decode_against_upstream(tmp_path):
             )
             actual = session.run(feeds)
             with torch.no_grad():
-                expected = hf(
-                    torch.from_numpy(ids), cache=cache, use_cache=True
-                ).logits.numpy()
+                # The pinned reference's cached decode diverges on this fixture
+                # even on main. Recompute the prefix independently, while ORT
+                # still consumes the exported caches for each decode step.
+                expected = (
+                    hf(torch.tensor([prefix_ids]), use_cache=False)
+                    .logits[:, -len(tokens) :]
+                    .numpy()
+                )
             np.testing.assert_allclose(actual["logits"], expected, rtol=1e-3, atol=1e-3)
             for name, value in actual.items():
                 if name.startswith("present."):
