@@ -11,14 +11,12 @@ performance on ONNX Runtime.
 
 These rules are **not applied by default**.  Apply them post-export::
 
-    from onnx_ir.passes.common import InlinePass
     from onnxscript.rewriter import rewrite
 
     from mobius import build
     from mobius.rewrite_rules import packed_attention_rules
 
     model = build("Qwen/Qwen3-VL-2B-Instruct")["vision_encoder"]
-    InlinePass()(model)
     rewrite(model, pattern_rewrite_rules=packed_attention_rules())
 """
 

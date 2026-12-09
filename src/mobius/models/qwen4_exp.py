@@ -22,7 +22,7 @@ import onnx_ir as ir
 import torch
 from onnxscript import OpBuilder, nn
 
-from mobius._build_context import ep_capabilities
+from mobius._build_context import ep_capabilities, get_build_opset_version
 from mobius._configs import Qwen4ExpConfig
 from mobius._flags import flags
 from mobius._weight_utils import preprocess_quantized_weights
@@ -34,6 +34,7 @@ from mobius.components import (
     SoftmaxTopKGate,
     apply_rotary_pos_emb,
     create_attention_bias,
+    get_activation,
     initialize_rope,
 )
 from mobius.components._scan_utils import create_body_graph, rename_subgraph_values
@@ -234,6 +235,24 @@ def _qwen4_exp_ple_buffer_values(
     )
 
 
+def _offset_rms_norm(
+    op: OpBuilder,
+    hidden: ir.Value,
+    weight: ir.Value,
+    epsilon: float,
+    group_shape: tuple[int, int] | None = None,
+) -> ir.Value:
+    hidden_f32 = op.Cast(hidden, to=ir.DataType.FLOAT)
+    scale = op.Add(op.Cast(weight, to=ir.DataType.FLOAT), op.Constant(value_float=1.0))
+    if group_shape is not None:
+        hidden_f32 = op.Reshape(hidden_f32, [-1, *group_shape])
+        scale = op.Reshape(scale, list(group_shape))
+    result = op.RMSNormalization(hidden_f32, scale, epsilon=epsilon)
+    if group_shape is not None:
+        result = op.Reshape(result, op.Shape(hidden))
+    return op.CastLike(result, hidden)
+
+
 class Qwen4ExpOffsetRMSNorm(nn.Module):
     """Qwen4 offset RMSNorm with upstream float32 normalization/scaling."""
 
@@ -243,11 +262,7 @@ class Qwen4ExpOffsetRMSNorm(nn.Module):
         self._eps = eps
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value) -> ir.Value:
-        result = op.OffsetRMSNorm(
-            hidden_states, self.weight, epsilon=self._eps, _domain="com.microsoft"
-        )
-        result.type, result.shape = hidden_states.type, hidden_states.shape
-        return result
+        return _offset_rms_norm(op, hidden_states, self.weight, self._eps)
 
 
 class Qwen4ExpGroupedRMSNorm(nn.Module):
@@ -263,16 +278,9 @@ class Qwen4ExpGroupedRMSNorm(nn.Module):
         self.weight = nn.Parameter([hidden_size])
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value) -> ir.Value:
-        result = op.GroupedOffsetRMSNorm(
-            hidden_states,
-            self.weight,
-            epsilon=self._eps,
-            groups=self._groups,
-            group_size=self._group_size,
-            _domain="com.microsoft",
+        return _offset_rms_norm(
+            op, hidden_states, self.weight, self._eps, (self._groups, self._group_size)
         )
-        result.type, result.shape = hidden_states.type, hidden_states.shape
-        return result
 
 
 class Qwen4ExpGatedResidual(nn.Module):
@@ -297,17 +305,13 @@ class Qwen4ExpGatedResidual(nn.Module):
         normalized = self.hc_norm(op, hyper_input)
         read = self.input_mix_weight_down(op, normalized)
         read = op.Swish(op.Div(read, float(self._hc_count)))
-        read = self.input_mix_weight_up(op, read)
-        mixed = op.ResidualStreamRead(
-            read,
-            normalized,
-            streams=self._hc_count,
-            hidden_size=self._hidden_size,
-            _domain="com.microsoft",
+        read = op.Sigmoid(self.input_mix_weight_up(op, read))
+        streams = [0, 0, self._hc_count, self._hidden_size]
+        weighted = op.Mul(op.Reshape(read, streams), op.Reshape(normalized, streams))
+        mixed = op.CastLike(
+            op.ReduceMean(op.Cast(weighted, to=ir.DataType.FLOAT), [-2], keepdims=False),
+            weighted,
         )
-        mixed.type = normalized.type
-        if normalized.shape is not None:
-            mixed.shape = ir.Shape([*normalized.shape[:-1], self._hidden_size])
         if self.block_inject_weight is None:
             return mixed
         inject = self.block_inject_weight(op, normalized)
@@ -337,24 +341,23 @@ class _Qwen4ExpDepthwiseConv1d(nn.Module):
         self.weight = nn.Parameter([channels, 1, kernel_size])
         self._channels = channels
         self._kernel_size = kernel_size
-        self._activation = activation
+        self._activation = get_activation(activation)
 
     def forward(
         self, op: OpBuilder, input_val: ir.Value, conv_state: ir.Value
     ) -> tuple[ir.Value, ir.Value]:
-        output, present = op.FullCacheDepthwiseConv1d(
-            input_val,
-            conv_state,
-            self.weight,
-            channels=self._channels,
-            kernel_size=self._kernel_size,
-            activation=self._activation,
-            _domain="com.microsoft",
-            _outputs=2,
-        )
-        output.type, output.shape = input_val.type, input_val.shape
-        present.type, present.shape = conv_state.type, conv_state.shape
-        return output, present
+        # The public cache keeps K samples; the standard op consumes only K-1.
+        history = op.Concat(conv_state, input_val, axis=2)
+        if get_build_opset_version() >= 29:
+            past = op.Slice(conv_state, [1], [_INT64_MAX], [2])
+            output, _ = op.CausalConvWithState(input_val, self.weight, None, past, _outputs=2)
+        else:
+            conv_input = op.Slice(history, [1], [_INT64_MAX], [2])
+            output = op.Conv(
+                conv_input, self.weight, group=self._channels, kernel_shape=[self._kernel_size]
+            )
+        present = op.Slice(history, [-self._kernel_size], [_INT64_MAX], [2])
+        return self._activation(op, output), present
 
 
 class _Qwen4ExpPostGatedRMSNorm(nn.Module):
@@ -367,16 +370,18 @@ class _Qwen4ExpPostGatedRMSNorm(nn.Module):
         self._activation = activation
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value, gate: ir.Value) -> ir.Value:
-        result = op.PostGatedRMSNorm(
-            hidden_states,
-            self.weight,
-            gate,
-            epsilon=self._eps,
-            activation=self._activation,
-            _domain="com.microsoft",
+        hidden_f32 = op.Cast(hidden_states, to=ir.DataType.FLOAT)
+        unit_scale = op.Constant(value_float=1.0)
+        normalized = op.RMSNormalization(hidden_f32, unit_scale, epsilon=self._eps)
+        # Round before multiplying by the learned weight, not after gating.
+        weighted = op.Mul(op.CastLike(normalized, hidden_states), self.weight)
+        gate_f32 = op.Cast(gate, to=ir.DataType.FLOAT)
+        activated = (
+            op.Sigmoid(gate_f32) if self._activation == "sigmoid" else op.Swish(gate_f32)
         )
-        result.type, result.shape = hidden_states.type, hidden_states.shape
-        return result
+        return op.CastLike(
+            op.Mul(op.Cast(weighted, to=ir.DataType.FLOAT), activated), hidden_states
+        )
 
 
 class Qwen4ExpGatedDeltaNet(GatedDeltaNet):
@@ -1089,30 +1094,9 @@ class Qwen4ExpExperts(nn.Module):
             output = op.Mul(output, op.CastLike(self._routing_scale, output))
         return op.Reshape(output, original_shape)
 
-    def _grouped_dispatch(
-        self, op: OpBuilder, hidden: ir.Value, probabilities: ir.Value
-    ) -> ir.Value:
-        """Call a Möbius-local function over the existing packed expert banks."""
-        assert self._top_k is not None
-        result = op.GroupedExpertDispatch(
-            hidden,
-            probabilities,
-            self.gate_up_proj,
-            self.down_proj,
-            top_k=self._top_k,
-            normalize=int(self._normalize),
-            intermediate_size=self._intermediate_size,
-            hidden_size=self._hidden_size,
-            activation_dtype=int(self._dtype),
-            _domain="mobius",
-            _version=1,
-        )
-        result.type, result.shape = hidden.type, hidden.shape
-        return result
-
-    def _standard_dispatch(
-        self, op: OpBuilder, hidden: ir.Value, probabilities: ir.Value
-    ) -> ir.Value:
+    def _select_experts(
+        self, op: OpBuilder, probabilities: ir.Value
+    ) -> tuple[ir.Value, ir.Value]:
         assert self._top_k is not None
         weights, selected = op.TopK(
             op.Cast(probabilities, to=ir.DataType.FLOAT),
@@ -1122,7 +1106,37 @@ class Qwen4ExpExperts(nn.Module):
         )
         if self._normalize:
             weights = op.Div(weights, op.ReduceSum(weights, [-1], keepdims=1))
-        weights = op.Cast(weights, to=self._dtype)
+        return op.Cast(weights, to=self._dtype), selected
+
+    def _grouped_dispatch(
+        self, op: OpBuilder, hidden: ir.Value, probabilities: ir.Value
+    ) -> ir.Value:
+        """Emit sparse standard ONNX dispatch over the existing packed expert banks."""
+        assert self._top_k is not None
+        weights, selected = self._select_experts(op, probabilities)
+        # transB=1 consumes the existing [E, 2I, H] expert bank directly.
+        projected = op.GroupedMatMul(hidden, self.gate_up_proj, selected, transB=1)
+        gate, up = op.Split(projected, [self._intermediate_size] * 2, axis=-1, _outputs=2)
+        if self._dtype == ir.DataType.FLOAT:
+            activated = op.SwiGLU(gate, up)
+        else:
+            # Round the FP32 Swish before multiplying in the model dtype.
+            gate_f32 = op.Cast(gate, to=ir.DataType.FLOAT)
+            activated = op.Mul(op.Cast(op.Swish(gate_f32), to=self._dtype), up)
+        down = op.GroupedMatMul(
+            op.Reshape(activated, [-1, self._intermediate_size]),
+            self.down_proj,
+            op.Reshape(selected, [-1, 1]),
+            transB=1,
+        )
+        down = op.Reshape(down, [-1, self._top_k, self._hidden_size])
+        return op.ReduceSum(op.Mul(down, op.Unsqueeze(weights, [2])), [1], keepdims=0)
+
+    def _standard_dispatch(
+        self, op: OpBuilder, hidden: ir.Value, probabilities: ir.Value
+    ) -> ir.Value:
+        assert self._top_k is not None
+        weights, selected = self._select_experts(op, probabilities)
         # Resolve parameters in the parent module scope; bodies capture these banks,
         # rather than carrying or expanding expert weights through Scan.
         gate_up_bank = op.Identity(self.gate_up_proj)

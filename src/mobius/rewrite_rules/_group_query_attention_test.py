@@ -7,7 +7,6 @@ import dataclasses
 
 import onnx_ir as ir
 import pytest
-from onnx_ir.passes.common import InlinePass
 from onnxscript.rewriter import rewrite
 from onnxscript.rewriter._rewrite_rule import RewriteRuleSet
 
@@ -266,7 +265,6 @@ class TestGroupQueryAttentionRules:
         )
         # Vision model: no KV cache, Attention should remain untouched
         vision = pkg["vision_encoder"]
-        InlinePass()(vision)
         vision_attn_before = count_ops(vision).get("Attention", 0)
         assert vision_attn_before == 24
 

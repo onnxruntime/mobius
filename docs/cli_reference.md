@@ -164,7 +164,7 @@ optimization.
 | Rule | Description |
 |------|-------------|
 | `group_query_attention` | Fuse multi-head attention into GroupQueryAttention. |
-| `packed_attention` | Replace packed vision attention with `PackedMultiHeadAttention`, expanding the local vision attention function first if present. |
+| `packed_attention` | Pack Q/K/V projections into a single MatMul. |
 | `skip_norm` | Fuse skip connections with normalization. |
 | `skip_layer_norm` | Fuse skip connections with LayerNorm. |
 | `bias_gelu` | Fuse bias addition with GELU activation. |

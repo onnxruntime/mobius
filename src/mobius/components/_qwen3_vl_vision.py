@@ -28,6 +28,7 @@ from onnxscript import OpBuilder, nn
 from mobius._build_context import ep_capabilities, get_build_dtype
 from mobius.components._common import LayerNorm, Linear, build_packed_token_offset
 from mobius.components._mlp import FCMLP
+from mobius.components._rotary_embedding import apply_rotary_pos_emb
 from mobius.components._scan_utils import (
     compact_scan_output,
     create_body_graph,
@@ -168,41 +169,81 @@ class Qwen3VLVisionAttention(nn.Module):
         # cu_seqlens: (num_sub_seqs + 1,) — cumulative sequence lengths
         # position_embeddings: (cos, sin) each (total_seq, rotary_dim)
 
+        cos, sin = position_embeddings
         qkv = self.qkv(op, hidden_states)
+        q, k, v = op.Split(qkv, axis=-1, num_outputs=3, _outputs=3)
         if ep_capabilities().supports_packed_multi_head_attention:
-            attn_output = self._rotary_attention(
-                op,
-                qkv,
-                position_embeddings[0],
-                position_embeddings[1],
-                cu_seqlens,
-                hidden_states,
+            attn_output = self._packed_rotary_attention(
+                op, q, k, v, cos, sin, cu_seqlens, hidden_states
             )
         else:
-            attn_output = op.PackedVisionRotaryAttention(
-                qkv,
-                *position_embeddings,
-                cu_seqlens,
-                hidden_states,
-                num_heads=self.num_heads,
-                head_dim=self.head_dim,
-                _domain="com.microsoft",
+            attn_output = self._standard_rotary_attention(
+                op, q, k, v, cos, sin, cu_seqlens, hidden_states
             )
             attn_output.type, attn_output.shape = hidden_states.type, hidden_states.shape
         return self.proj(op, attn_output)
 
-    def _rotary_attention(
+    def _standard_rotary_attention(
         self,
         op: OpBuilder,
-        qkv: ir.Value,
+        q: ir.Value,
+        k: ir.Value,
+        v: ir.Value,
         cos: ir.Value,
         sin: ir.Value,
         cu_seqlens: ir.Value,
         hidden_states: ir.Value,
     ) -> ir.Value:
-        # Split into Q, K, V: each (total_seq, hidden_size)
-        q, k, v = op.Split(qkv, axis=-1, num_outputs=3, _outputs=3)
+        # Pre-gathered angles must match the dtype of the batched Q/K.
+        angles = (
+            op.Unsqueeze(op.CastLike(cos, q), [0]),
+            op.Unsqueeze(op.CastLike(sin, q), [0]),
+        )
+        query = apply_rotary_pos_emb(op, op.Unsqueeze(q, [0]), angles, self.num_heads)
+        key = apply_rotary_pos_emb(op, op.Unsqueeze(k, [0]), angles, self.num_heads)
+        total_seq = op.Squeeze(op.Shape(hidden_states, start=0, end=1))
+        positions = op.Range(op.Constant(value_int=0), total_seq, op.Constant(value_int=1))
+        # Assign each token to the last segment boundary at or before its index.
+        segments = op.Sub(
+            op.ReduceSum(
+                op.Cast(
+                    op.GreaterOrEqual(
+                        op.Unsqueeze(positions, [1]), op.Unsqueeze(cu_seqlens, [0])
+                    ),
+                    to=ir.DataType.INT64,
+                ),
+                [1],
+                keepdims=False,
+            ),
+            op.Constant(value_int=1),
+        )
+        same = op.Equal(op.Unsqueeze(segments, [1]), op.Unsqueeze(segments, [0]))
+        bias = op.Unsqueeze(
+            op.Where(same, op.CastLike(0.0, query), op.CastLike(-10000.0, query)), [0, 1]
+        )
+        output = op.Attention(
+            query,
+            key,
+            op.Unsqueeze(v, [0]),
+            bias,
+            kv_num_heads=self.num_heads,
+            q_num_heads=self.num_heads,
+            scale=self.scale,
+            _outputs=1,
+        )
+        return op.Squeeze(output, [0])
 
+    def _packed_rotary_attention(
+        self,
+        op: OpBuilder,
+        q: ir.Value,
+        k: ir.Value,
+        v: ir.Value,
+        cos: ir.Value,
+        sin: ir.Value,
+        cu_seqlens: ir.Value,
+        hidden_states: ir.Value,
+    ) -> ir.Value:
         # Reshape to (total_seq, num_heads, head_dim) for RoPE
         q = op.Reshape(q, [0, self.num_heads, self.head_dim])
         k = op.Reshape(k, [0, self.num_heads, self.head_dim])

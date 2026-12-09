@@ -18,7 +18,6 @@ import pytest
 import transformers
 
 from mobius.__main__ import build_parser, main
-from mobius._optimizations import validate_standard_onnx
 from mobius.integrations.ort_genai import write_ort_genai_config
 from mobius.integrations.transformers._builder import build_transformers_model
 
@@ -111,7 +110,8 @@ def test_tiny_standard_vlm_cli_routes(tmp_path: Path, runtime: str | None) -> No
     }
     _assert_abi(models["decoder"])
     for model in models.values():
-        validate_standard_onnx(model)
+        assert not model.functions
+        assert all(node.domain in {"", "ai.onnx"} for node in model.graph.all_nodes())
     assert models["vision_encoder"].graph.inputs[0].dtype == ir.DataType.FLOAT
     metadata = destination / "genai_config.json"
     assert metadata.exists() == bool(runtime)

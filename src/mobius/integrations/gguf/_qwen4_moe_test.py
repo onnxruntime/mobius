@@ -233,9 +233,11 @@ def test_public_qwen4_gguf_original_bytes_and_mtp_roundtrip(tmp_path, fused, mix
     assert "unmixed-hyper-connection" in mtp_model.metadata_props["mobius.mtp_seed"]
     for model in (package["model"], mtp_model):
         assert all(v.const_value is not None for v in model.graph.initializers.values())
-        inlined = model.clone()
-        InlinePass()(inlined)
-        grouped = [node for node in inlined.graph if node.op_type == "GroupedMatMul"]
+        grouped = [
+            node
+            for node in model.graph
+            if (node.domain, node.op_type) == ("", "GroupedMatMul")
+        ]
         routed = [node for node in grouped if node.inputs[2].producer().op_type == "TopK"]
         assert routed
         for node in routed:
@@ -491,8 +493,7 @@ def test_fused_gguf_layout_prefill_and_cached_decode_against_upstream(tmp_path):
     for node in list(model.graph):
         if (node.domain, node.op_type) != ("", "CausalConvWithState"):
             continue
-        # The full-cache wrapper already slices the K-1 history expected by
-        # CausalConvWithState. Its separate public state output remains intact.
+        # The op consumes K-1 history samples. Keep the separate public cache output.
         x, weight, bias, past = node.inputs
         assert (
             bias is None

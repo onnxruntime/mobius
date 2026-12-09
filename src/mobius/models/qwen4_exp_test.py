@@ -19,7 +19,7 @@ import onnxruntime as ort
 import pytest
 import safetensors.torch
 import torch
-from onnx_ir.passes import common
+from onnx.reference import ReferenceEvaluator
 from onnxruntime.capi.onnxruntime_pybind11_state import (
     NotImplemented as OrtNotImplemented,
 )
@@ -37,7 +37,6 @@ from mobius._testing.ort_inference import (
     _numpy_to_ort_value,
     _ort_value_to_numpy,
 )
-from mobius.functions import register_function_bodies
 from mobius.integrations._block_quant import BlockQuantScheme
 from mobius.integrations._weight_loading import (
     apply_weights,
@@ -49,11 +48,118 @@ from mobius.models.qwen4_exp import (
     Qwen4ExpCausalLMModel,
     Qwen4ExpExperts,
     Qwen4ExpForConditionalGeneration,
+    Qwen4ExpGroupedRMSNorm,
     Qwen4ExpQSAIndexer,
     Qwen4ExpVisionEncoderModel,
     Qwen4ExpVLDecoderModel,
+    _Qwen4ExpDepthwiseConv1d,
+    _Qwen4ExpPostGatedRMSNorm,
 )
+from mobius.tasks._base import _make_graph, _make_model
 from mobius.tasks._qwen4_exp import Qwen4ExpCausalLMTask, Qwen4ExpVisionLanguageTask
+
+
+def _component_graph(module, dtype, feeds, *, experimental=False):
+    _cast_module_dtype(module, dtype)
+    with (
+        override_flags(experimental_opset29=experimental),
+        build_context(ep_registry.require("onnx-standard"), dtype),
+    ):
+        graph, builder = _make_graph()
+        values = [
+            create_test_input(builder, name, list(x.shape), dtype) for name, x in feeds.items()
+        ]
+        result = module(builder.op, *values)
+        outputs = (result,) if isinstance(result, ir.Value) else result
+        for output, feed in zip(outputs, feeds.values()):
+            output.type = ir.TensorType(dtype)
+            output.shape = ir.Shape(list(feed.shape))
+            graph.outputs.append(output)
+        model = _make_model(graph)
+    return model
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize(
+    "dtype", [ir.DataType.FLOAT, ir.DataType.FLOAT16, ir.DataType.BFLOAT16]
+)
+def test_direct_qwen4_norm_preserves_rounding(grouped, dtype):
+    rng = np.random.default_rng(42)
+    np_dtype = dtype.numpy()
+    feeds = {"x": rng.normal(size=(2, 3, 8)).astype(np_dtype)}
+    if not grouped:
+        feeds["gate"] = rng.normal(size=(2, 3, 8)).astype(np_dtype)
+    module = (
+        Qwen4ExpGroupedRMSNorm(8, 4, 1e-6)
+        if grouped
+        else _Qwen4ExpPostGatedRMSNorm(8, 1e-6, "silu")
+    )
+    model = _component_graph(module, dtype, feeds)
+    weight = rng.uniform(-0.7, 0.8, size=8).astype(np_dtype)
+    model.graph.initializers["weight"].const_value = ir.tensor(weight)
+    serialized = ir.serde.serialize_model(model)
+    onnx.checker.check_model(serialized)
+    graph = ir.serde.deserialize_model(serialized)
+    assert not graph.functions
+    assert any((n.domain, n.op_type) == ("", "RMSNormalization") for n in graph.graph)
+    (actual,) = ReferenceEvaluator(serialized).run(None, feeds)
+    x = feeds["x"].astype(np.float32)
+    grouped_x = x.reshape(-1, 2, 4) if grouped else x
+    normalized = grouped_x / np.sqrt(
+        np.mean(grouped_x**2, axis=-1, keepdims=True) + np.float32(1e-6)
+    )
+    if grouped:
+        expected = (normalized * (1 + weight.astype(np.float32)).reshape(2, 4)).reshape(
+            x.shape
+        )
+    else:
+        gate = feeds["gate"].astype(np.float32)
+        expected = (normalized.astype(np_dtype) * weight).astype(np.float32)
+        expected *= gate / (1 + np.exp(-gate))
+    np.testing.assert_allclose(
+        actual.astype(np.float32), expected.astype(np_dtype).astype(np.float32), atol=2e-6
+    )
+
+
+@pytest.mark.opset29
+@pytest.mark.skipif(
+    not onnx.defs.has("CausalConvWithState", 29), reason="Requires ONNX opset 29"
+)
+def test_direct_qwen4_convolution_preserves_full_cache_across_decode():
+    rng = np.random.default_rng(42)
+    feeds = {
+        "x": rng.normal(size=(2, 3, 3)).astype(np.float32),
+        "state": rng.normal(size=(2, 3, 4)).astype(np.float32),
+    }
+    weight = rng.normal(size=(3, 1, 4)).astype(np.float32)
+
+    def evaluator(experimental, op_type):
+        model = _component_graph(
+            _Qwen4ExpDepthwiseConv1d(3, 4, "silu"),
+            ir.DataType.FLOAT,
+            feeds,
+            experimental=experimental,
+        )
+        model.graph.initializers["weight"].const_value = ir.tensor(weight)
+        serialized = ir.serde.serialize_model(model)
+        onnx.checker.check_model(serialized)
+        restored = ir.serde.deserialize_model(serialized)
+        assert not restored.functions
+        assert any((n.domain, n.op_type) == ("", op_type) for n in restored.graph)
+        return ReferenceEvaluator(serialized)
+
+    fused = evaluator(True, "CausalConvWithState")
+    fallback = evaluator(False, "Conv")
+    for x in (feeds["x"], feeds["x"][:, :, :1]):
+        chunk = feeds | {"x": x}
+        output, state = fused.run(None, chunk)
+        expected, fallback_state = fallback.run(None, chunk)
+        np.testing.assert_allclose(output, expected, atol=2e-6)
+        np.testing.assert_array_equal(state, fallback_state)
+        np.testing.assert_array_equal(
+            state, np.concatenate([feeds["state"], x], axis=2)[:, :, -4:]
+        )
+        feeds["state"] = state
 
 
 def _config(**overrides) -> Qwen4ExpConfig:
@@ -1065,8 +1171,6 @@ def _grouped_experts(config, shape):
     with override_flags(experimental_opset29=True):
         model = _standard_experts(config, shape)
     model.graph.opset_imports[""] = 29
-    model.graph.opset_imports["mobius"] = 1
-    register_function_bodies(model)
     return model
 
 
@@ -1074,11 +1178,8 @@ def _grouped_experts(config, shape):
 def test_opset29_standard_moe_uses_exact_grouped_banks():
     with override_flags(allow_dense_moe_experts=False):
         model = _grouped_experts(_config(num_local_experts=8), [2, 3, 16])
-    (call,) = [node for node in model.graph if node.op_type == "GroupedExpertDispatch"]
-    assert call.domain == "mobius"
-    assert not onnx.defs.has(call.op_type, 29, "")
-    assert call.op_identifier() in model.functions
-    common.InlinePass()(model)
+    model = ir.serde.deserialize_model(ir.serde.serialize_model(model))
+    assert not model.functions
     nodes = list(model.graph.all_nodes())
     grouped = [node for node in nodes if node.op_type == "GroupedMatMul"]
     assert len(grouped) == 2
@@ -1102,7 +1203,6 @@ def test_opset29_standard_moe_uses_exact_grouped_banks():
 @pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16, ir.DataType.BFLOAT16])
 def test_opset29_grouped_swiglu_preserves_float32_activation_opmath(dtype):
     model = _grouped_experts(_config(dtype=dtype), [2, 3, 16])
-    common.InlinePass()(model)
     assert not any(node.op_type == "SwiGLU" for node in model.graph)
     swish = next(node for node in model.graph if node.op_type == "Swish")
     cast_in = swish.inputs[0].producer()
@@ -1310,8 +1410,7 @@ def test_standard_all_components_before_after_weights(multimodal, dtype):
     )
     for name, model in package.items():
         validate_standard_onnx(model, component=name)
-        if name != "embedding":
-            assert model.functions
+        assert not model.functions
         # Unbound parameters have no payload yet; checking the serialized graph
         # uses tiny synthetic payloads, never checkpoint downloads.
         for value in model.graph.initializers.values():

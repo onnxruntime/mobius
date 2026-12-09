@@ -190,16 +190,12 @@ def _make_graph(
     Returns:
         ``(graph, builder)`` — call ``builder.op`` to get the op handle.
     """
-    opset_version = get_build_opset_version()
-    imports = {"": opset_version, "com.microsoft": 1}
-    if opset_version >= 29:
-        imports["mobius"] = 1
     graph = ir.Graph(
         [],
         [],
         nodes=[],
         name=name,
-        opset_imports=imports,
+        opset_imports={"": get_build_opset_version(), "com.microsoft": 1},
     )
     return graph, GraphBuilder(graph)
 

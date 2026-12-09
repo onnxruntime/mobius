@@ -12,7 +12,6 @@ from onnxscript import nn
 
 from mobius._configs import Qwen4ExpConfig
 from mobius._model_package import ModelPackage
-from mobius.functions._component_functions import register_component_bodies
 from mobius.tasks._base import (
     ModelTask,
     _make_graph,
@@ -152,19 +151,8 @@ def _register_qwen4_outputs(
     present_position_ids: ir.Value,
 ) -> None:
     """Register the complete heterogeneous state ABI without dropping roles."""
-    batch = ir.SymbolicDim("batch")
-    total_seq_len = ir.SymbolicDim("past_sequence_len + sequence_len")
-
-    def add_typed_output(value: ir.Value, name: str, shape: ir.Shape) -> None:
-        # Compact component calls may not be visible to symbolic shape inference.
-        if value.type is None:
-            value.type = ir.TensorType(config.dtype)
-        if value.shape is None:
-            value.shape = shape
-        builder.add_output(value, name)
-
     layer_types = _require_layer_types(config)
-    add_typed_output(logits, "logits", ir.Shape([batch, "sequence_len", config.vocab_size]))
+    builder.add_output(logits, "logits")
     builder.add_output(present_position_ids, "present_position_ids")
     for layer_idx, (layer_type, present) in enumerate(zip(layer_types, presents)):
         if layer_type == "linear_attention":
@@ -174,16 +162,9 @@ def _register_qwen4_outputs(
                 builder.add_output(present[2], f"present.{layer_idx}.ple_conv_state")
                 builder.add_output(present[3], f"present.{layer_idx}.ple_context")
         else:
-            kv_shape = ir.Shape(
-                [batch, config.num_key_value_heads, total_seq_len, config.head_dim]
-            )
-            add_typed_output(present[0], f"present.{layer_idx}.key", kv_shape)
-            add_typed_output(present[1], f"present.{layer_idx}.value", kv_shape.copy())
-            add_typed_output(
-                present[2],
-                f"present.{layer_idx}.index_key",
-                ir.Shape([batch, total_seq_len, config.indexer_head_dim]),
-            )
+            builder.add_output(present[0], f"present.{layer_idx}.key")
+            builder.add_output(present[1], f"present.{layer_idx}.value")
+            builder.add_output(present[2], f"present.{layer_idx}.index_key")
 
 
 def _finalize_qwen4_decoder(
@@ -194,7 +175,6 @@ def _finalize_qwen4_decoder(
 ) -> ir.Model:
     model = _make_model(graph)
     _register_linear_attention_functions(model, config)
-    register_component_bodies(model)
     model.metadata_props["mobius.cache_abi"] = (
         "qwen4-exp:position_ids;"
         "linear=conv_state,recurrent_state[,ple_conv_state,ple_context];"
