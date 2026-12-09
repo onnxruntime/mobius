@@ -31,7 +31,6 @@ from mobius._configs import BaseModelConfig
 from mobius._execution_providers import ep_registry
 from mobius._flags import flags
 from mobius._model_package import ModelPackage
-from mobius._moe_policy import reject_dense_moe_opt_in
 from mobius._optimizations import optimize_model, validate_standard_onnx
 from mobius.tasks import ModelTask, get_task
 
@@ -183,7 +182,6 @@ def build_from_module(
         and getattr(config, "model_type", None) in DENSE_PAGED_MODEL_TYPES
     ):
         raise ValueError("Dense PagedAttention cannot use prune_prefill_prefix.")
-    reject_dense_moe_opt_in()
     dtype = getattr(config, "dtype", ir.DataType.FLOAT)
     if prune_prefill_prefix:
         task = _enable_prefill_prefix_pruning_task(task)

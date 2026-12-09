@@ -13,13 +13,13 @@ from mobius._build_context import build_context
 from mobius._configs import QuantizationConfig
 from mobius._execution_providers import ep_registry
 from mobius._flags import override_flags
-from mobius._moe_policy import SparseMoEExportError, reject_dense_moe_opt_in
+from mobius._moe_policy import SparseMoEExportError
 from mobius._optimizations import optimize_model
 from mobius._testing import create_test_builder, create_test_input, make_config
 from mobius.components import MoELayer
 from mobius.functions import register_function_bodies
 from mobius.integrations._weight_loading import apply_weights
-from mobius.integrations.gguf._builder import _reject_packed_routed_experts, build_from_gguf
+from mobius.integrations.gguf._builder import _reject_packed_routed_experts
 
 
 @pytest.mark.parametrize("ep", ["default", "onnx-standard"])
@@ -102,13 +102,3 @@ def test_gguf_blocks_mtp_expert_storage_using_headers_only():
     )
     with pytest.raises(SparseMoEExportError, match=r"blk\.4\.ffn_down_exps\.weight.*Q4_K"):
         _reject_packed_routed_experts(source)
-
-
-def test_obsolete_options_fail_before_opening_checkpoint():
-    with pytest.raises(SparseMoEExportError, match="opt-in was removed"):
-        build_from_gguf("nonexistent.gguf", allow_dense_moe=True)
-    with (
-        override_flags(allow_dense_moe_experts=True),
-        pytest.raises(SparseMoEExportError, match="MOBIUS_ALLOW_DENSE_MOE_EXPERTS"),
-    ):
-        reject_dense_moe_opt_in()

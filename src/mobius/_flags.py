@@ -216,11 +216,6 @@ class _Flags:
     native dispatch for non-CUDA providers.
     """
 
-    allow_dense_moe_experts: bool = dataclasses.field(
-        default_factory=lambda: _env_bool("MOBIUS_ALLOW_DENSE_MOE_EXPERTS", False)
-    )
-    """Obsolete compatibility sentinel: builds reject it when enabled."""
-
 
 # Global singleton — import and use this directly.
 flags = _Flags()

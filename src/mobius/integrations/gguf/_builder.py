@@ -41,7 +41,7 @@ from huggingface_hub import (
 from huggingface_hub.utils import build_hf_headers
 
 from mobius._model_package import ModelPackage
-from mobius._moe_policy import reject_dense_moe_opt_in, unsupported_moe
+from mobius._moe_policy import unsupported_moe
 from mobius.integrations.gguf._arch_registry import (
     MMPROJ_ARCHITECTURE,
     arch_names_with,
@@ -6619,7 +6619,6 @@ def build_from_gguf(
     image_token_id: int | None = None,
     static_cache: bool = False,
     max_seq_len: int | None = None,
-    allow_dense_moe: bool | None = None,
     reuse_gguf_weights: bool = False,
     target_config: str | Path | Mapping[str, object] | None = None,
     output_layer_indices: Sequence[int] | None = None,
@@ -6688,7 +6687,6 @@ def build_from_gguf(
         max_seq_len: Maximum sequence length for the static cache buffers.
             Only used when ``static_cache=True``. Defaults to the model's
             ``max_position_embeddings``.
-        allow_dense_moe: Obsolete. Passing ``True`` raises ``SparseMoEExportError``.
         reuse_gguf_weights: Reuse compatible tensor payloads directly from the
             original GGUF via ONNX external-data ranges. The GGUF must be a real
             file in the final flat output directory. Converted tensors are
@@ -6720,8 +6718,6 @@ def build_from_gguf(
     # build_from_gguf as the single public entry point (text-only or multimodal).
     from mobius._flags import flags
 
-    reject_dense_moe_opt_in(allow_dense_moe)
-    allow_dense_moe = False
     lossless_packed = flags.experimental_opset29 and keep_quantized
     if mmproj is not None:
         if reuse_gguf_weights:
@@ -6742,7 +6738,6 @@ def build_from_gguf(
                 dtype=dtype,
                 execution_provider=execution_provider,
                 image_token_id=image_token_id,
-                allow_dense_moe=allow_dense_moe,
                 text_source=_gguf_model,
             )
         else:
@@ -7428,7 +7423,6 @@ def build_from_gguf(
             execution_provider=execution_provider,
             on_preflight=combine_mtp_report,
             lossless_packed=lossless_packed,
-            allow_dense_moe=allow_dense_moe,
         )
         if not mtp_preflight_received:
             warning = quantization_report.warning_message()

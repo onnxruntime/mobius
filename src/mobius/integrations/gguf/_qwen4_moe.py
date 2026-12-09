@@ -228,17 +228,15 @@ def qwen4_backbone_mapper(config):
     return mapper
 
 
-def build_qwen4_mtp(source, config, *, execution_provider, allow_dense_moe):
+def build_qwen4_mtp(source, config, *, execution_provider):
     """Bind the physical Qwen4 MTP block to the original GGUF byte ranges."""
     from mobius._builder import build_from_module
-    from mobius._moe_policy import reject_dense_moe_opt_in
     from mobius.integrations.gguf._builder import _normalize_gguf_weights
     from mobius.integrations.gguf._packed import bind_packed_weights, use_original_gguf_norms
     from mobius.integrations.gguf._tensor_mapping import map_gguf_to_hf_names
     from mobius.models.qwen4_mtp import Qwen4MTPModel
     from mobius.tasks._qwen4_mtp import Qwen4MTPTask
 
-    reject_dense_moe_opt_in(allow_dense_moe)
     prefix = f"blk.{config.num_hidden_layers}."
     mtp_config = dataclasses.replace(
         config,
@@ -305,7 +303,6 @@ def build_qwen4_vlm(
     dtype,
     execution_provider,
     image_token_id,
-    allow_dense_moe,
     text_source=None,
 ):
     """Compose the verified Qwen4 image pipeline using ordinary packed bindings."""
@@ -339,7 +336,6 @@ def build_qwen4_vlm(
         text_path,
         dtype=dtype,
         execution_provider=execution_provider,
-        allow_dense_moe=allow_dense_moe,
         _gguf_model=text_source,
     )
     config = backbone.config
@@ -431,7 +427,6 @@ def build_qwen4_vlm(
             text_source,
             config,
             execution_provider=execution_provider,
-            allow_dense_moe=allow_dense_moe,
         )
         if backbone.mtp_head is not None
         else None

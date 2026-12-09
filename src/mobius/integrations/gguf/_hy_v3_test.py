@@ -367,20 +367,6 @@ def test_hy_v3_original_packed_mtp_experts(tmp_path: Path) -> None:
         assert use.node.op_type == "GroupedMatMul" and use.idx == 1
 
 
-@pytest.mark.opset29
-def test_hy_v3_mtp_has_no_dense_opt_in(tmp_path: Path) -> None:
-    from mobius._flags import override_flags
-    from mobius.integrations.gguf import SparseMoEExportError, build_from_gguf
-
-    path = tmp_path / "tiny-hy-v3.gguf"
-    _write_hy_v3(path, fused_experts=False)
-    with (
-        override_flags(experimental_opset29=True, allow_dense_moe_experts=False),
-        pytest.raises(SparseMoEExportError, match="opt-in was removed"),
-    ):
-        build_from_gguf(path, execution_provider="onnx-standard", allow_dense_moe=True)
-
-
 def test_hy_v3_target_only_split_builds_without_sidecar(tmp_path: Path) -> None:
     from mobius._flags import override_flags
     from mobius.integrations.gguf import build_from_gguf

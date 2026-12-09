@@ -1172,8 +1172,7 @@ def test_qwen4_fails_closed_without_native_ep_or_opset29(ep):
 
 @pytest.mark.opset29
 def test_opset29_standard_moe_uses_exact_grouped_banks():
-    with override_flags(allow_dense_moe_experts=False):
-        model = _grouped_experts(_config(num_local_experts=8), [2, 3, 16])
+    model = _grouped_experts(_config(num_local_experts=8), [2, 3, 16])
     nodes = list(model.graph.all_nodes())
     grouped = [node for node in nodes if node.op_type == "GroupedMatMul"]
     assert len(grouped) == 2

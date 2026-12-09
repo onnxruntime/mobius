@@ -511,10 +511,10 @@ _QWEN35MOE_087B_Q2_K_ORT_GENAI = GGUFRuntimeEvidence(
     runtime="ort-genai",
     runtime_version="0.15.2",
     limitations=(
-        "Explicit-float correctness route only: source quantization is dequantized, dense "
-        "MoE execution is opt-in, and the selected publisher marks this reduced checkpoint "
-        "as low quality. Same-value full-logit comparison uses atol=0.35 because small "
-        "backend differences can cross a routed-expert boundary; all greedy tokens match."
+        "Historical evidence for the retired eager-decode, all-expert export route, not "
+        "validation of the current packed grouped route. The publisher marks this reduced "
+        "checkpoint as low quality. The full-logit comparison used atol=0.35 because "
+        "small backend differences can cross a routed-expert boundary; all greedy tokens matched."
     ),
 )
 

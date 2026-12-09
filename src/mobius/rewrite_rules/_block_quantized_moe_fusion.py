@@ -4,7 +4,7 @@
 """Retired native-block MoE rewrite, retained for private ABI tests.
 
 The public entry point rejects export: ``pkg.nxrt::BlockQuantizedMoE`` is
-not an approved sparse route and the dense fallback opt-in was removed.
+not an approved sparse export route.
 """
 
 from __future__ import annotations
@@ -756,22 +756,16 @@ def _fail_closed(layer: _DenseMoELayer, reason: _UnfusableError) -> None:
     ) from reason
 
 
-def fuse_block_quantized_moe(
-    model: ir.Model,
-    *,
-    allow_dense_moe: bool | None = None,
-) -> int:
+def fuse_block_quantized_moe(model: ir.Model) -> int:
     """Reject the retired GGUF native-block MoE export path."""
-    from mobius._moe_policy import reject_dense_moe_opt_in, unsupported_moe
+    from mobius._moe_policy import unsupported_moe
 
-    reject_dense_moe_opt_in(allow_dense_moe)
     raise unsupported_moe("pkg.nxrt::BlockQuantizedMoE is not an export route.")
 
 
 def _fuse_block_quantized_moe_fixture(
     model: ir.Model,
     *,
-    allow_dense_moe: bool | None = None,
     _allow_perproj_v2_schema: bool = False,
 ) -> int:
     """Build test fixtures for the retired ``BlockQuantizedMoE`` ABI.
@@ -790,12 +784,11 @@ def _fuse_block_quantized_moe_fixture(
     storm that cannot be collapsed into one expert-major bank -- mixed native
     formats across experts, a per-expert bias, an incomplete/untraceable expert
     group, ragged packed shapes -- raises
-    :class:`~mobius.integrations.gguf.SparseMoEExportError` by default.
+    :class:`~mobius.integrations.gguf.SparseMoEExportError`.
     This low-level schema rewrite is not used by the production exporter.
 
     Args:
         model: The IR model to rewrite in place.
-        allow_dense_moe: Obsolete. Passing ``True`` raises ``SparseMoEExportError``.
         _allow_perproj_v2_schema: Private, test-only switch. A layer that mixes
             native formats across its fc1/fc2/fc3 banks (e.g. GLM-5.2 UD-IQ1 with
             an iq1 gate/up and a higher-bit down) can only be expressed with the
@@ -814,10 +807,6 @@ def _fuse_block_quantized_moe_fixture(
     Raises:
         SparseMoEExportError: The candidate cannot be fused.
     """
-    from mobius._moe_policy import reject_dense_moe_opt_in
-
-    reject_dense_moe_opt_in(allow_dense_moe)
-
     graph = model.graph
     selectors = _find_moe_selectors(graph)
 

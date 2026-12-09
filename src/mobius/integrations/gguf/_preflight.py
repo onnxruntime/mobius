@@ -314,8 +314,8 @@ def _assess_sparse_moe(
             "packer/kernel path. QMoE's separate router_probs/router_weights can "
             "represent correction-biased selection with unbiased sigmoid mixing; "
             "shared experts and optional latent projections can surround the fused op "
-            "and are not incompatibilities. Packed expert banks cannot be "
-            "decoded for standard ONNX export."
+            "and are not incompatibilities. This architecture has no compatible "
+            "standard grouped lowering."
         )
         return False, [blocker], []
 
@@ -327,9 +327,11 @@ def _assess_sparse_moe(
 
     advisory = (
         f"{_SPARSE_MOE_ADVISORY}{source} is a MoE architecture "
-        f"('{model_type}') with '{quantization}' storage. Routed expert banks "
-        "must be floating point; the GGUF exporter has no native QMoE binding "
-        "and cannot decode full packed expert banks."
+        f"('{model_type}') with '{quantization}' storage. If its routed experts "
+        "are packed, they require compatible DequantizePacked-29 and GroupedMatMul-29 "
+        "export with original bytes. GroupedMatMul computes only selected experts, "
+        "but unfused decoding can materialize the full weight bank. The builder "
+        "checks the actual codec, layout, and dispatch; eager decode is not supported."
     )
     return False, [], [advisory]
 
@@ -654,7 +656,7 @@ def preflight_gguf(
 
     When *cache_path* is given the report is read from / written to that JSON
     file without re-hitting the network. The sparse-MoE assessment is refreshed
-    using the current opset and dense fallback flags.
+    using the current export policy.
     """
     if cache_path is not None:
         cache_path = Path(cache_path)

@@ -315,9 +315,7 @@ def test_qwen4_tensor_contract_rejects_truncated_packed_expert_bank(tmp_path):
 
 @pytest.mark.opset29
 @requires_opset29
-@pytest.mark.parametrize("explicit,flag", [(None, False), (False, True), (True, False)])
-def test_public_qwen4_paired_vision_original_bytes(tmp_path, explicit, flag):
-    from mobius import SparseMoEExportError
+def test_public_qwen4_paired_vision_original_bytes(tmp_path):
     from mobius.integrations.gguf._qwen_glm_projector_test import _qwen3vl_sidecar
 
     text = _write_qwen4(tmp_path / "weights.gguf")
@@ -353,20 +351,11 @@ def test_public_qwen4_paired_vision_original_bytes(tmp_path, explicit, flag):
     writer.write_tensors_to_file()
     writer.close()
 
-    if flag or explicit:
-        with (
-            override_flags(experimental_opset29=True, allow_dense_moe_experts=flag),
-            pytest.raises(SparseMoEExportError, match="opt-in was removed"),
-        ):
-            build_from_gguf(text, mmproj=sidecar_path, allow_dense_moe=explicit)
-        return
-
     with override_flags(experimental_opset29=True):
         package = build_from_gguf(
             text,
             mmproj=sidecar_path,
             execution_provider="onnx-standard",
-            allow_dense_moe=explicit,
         )
     assert set(package) == {"decoder", "vision_encoder", "embedding"}
     assert package.mtp_head is not None

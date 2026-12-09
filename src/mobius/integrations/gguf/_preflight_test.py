@@ -329,37 +329,23 @@ def test_report_json_roundtrip_is_resumable(tmp_path):
     assert data["total_bytes"] == first.total_bytes
 
 
-@pytest.mark.parametrize(
-    ("initial", "current"),
-    [
-        ((False, True), (False, False)),
-        ((False, False), (False, True)),
-        ((False, False), (True, False)),
-        ((True, False), (False, False)),
-    ],
-)
-def test_cached_report_uses_current_moe_policy(tmp_path, monkeypatch, initial, current):
-    from mobius._flags import override_flags
+def test_cached_report_uses_current_moe_policy(tmp_path, monkeypatch):
     from mobius.integrations.gguf import _preflight
 
     source, *_ = _write_glm_moe_iq1_sharded_gguf(tmp_path, num_experts=8)
     cache = tmp_path / "pf.json"
 
-    def overrides(policy):
-        opset29, dense = policy
-        return override_flags(experimental_opset29=opset29, allow_dense_moe_experts=dense)
-
-    with overrides(initial):
-        preflight_gguf(source, cache_path=cache)
-    with overrides(current):
-        expected = preflight_local_gguf(source)
+    expected = preflight_gguf(source, cache_path=cache)
+    stale = json.loads(cache.read_text())
+    stale["blockers"].append("sparse-MoE fusion blocker: stale assessment")
+    stale["warnings"].clear()
+    cache.write_text(json.dumps(stale))
 
     def fail_if_reopened(*args, **kwargs):
         pytest.fail("Cached preflight must not reopen its source")
 
     monkeypatch.setattr(_preflight, "open_gguf_model", fail_if_reopened)
-    with overrides(current):
-        assert preflight_gguf(source, cache_path=cache).as_dict() == expected.as_dict()
+    assert preflight_gguf(source, cache_path=cache).as_dict() == expected.as_dict()
 
 
 # --------------------------------------------------------------------------- #
@@ -367,51 +353,18 @@ def test_cached_report_uses_current_moe_policy(tmp_path, monkeypatch, initial, c
 # --------------------------------------------------------------------------- #
 
 
-def test_assess_sparse_moe_blocks_legacy_iq1_moe_by_default():
-    ok, blockers, warnings = _assess_sparse_moe(
-        model_type="glm_moe_dsa",
-        num_experts=160,
-        quantization="IQ1_S",
-        source="unsloth/GLM-5.2-GGUF",
-    )
-    assert ok is False
-    assert len(blockers) == 1
-    assert "Dense fallback is disabled by default" in blockers[0]
-    assert warnings == []
-
-
-def test_assess_sparse_moe_warns_with_explicit_dense_opt_in():
-    from mobius._flags import override_flags
-
-    with override_flags(allow_dense_moe_experts=True):
-        ok, blockers, warnings = _assess_sparse_moe(
-            model_type="glm_moe_dsa",
-            num_experts=160,
-            quantization="IQ1_S",
-            source="synthetic.gguf",
-        )
-    assert ok is False
-    assert blockers == []
-    assert len(warnings) == 1
-    assert "dense-all-expert" in warnings[0]
-
-
 def test_assess_opset29_moe_does_not_classify_packed_banks_as_dense():
-    from mobius._flags import override_flags
-
-    with override_flags(experimental_opset29=True, allow_dense_moe_experts=False):
-        ok, blockers, warnings = _assess_sparse_moe(
-            architecture="qwen3moe",
-            model_type="qwen3_moe",
-            num_experts=8,
-            quantization="IQ1_S",
-            source="synthetic.gguf",
-        )
+    ok, blockers, warnings = _assess_sparse_moe(
+        architecture="qwen3moe",
+        model_type="qwen3_moe",
+        num_experts=8,
+        quantization="IQ1_S",
+        source="synthetic.gguf",
+    )
     assert ok is False  # Metadata alone cannot prove the final dispatch.
     assert blockers == []
     assert len(warnings) == 1
     assert "GroupedMatMul computes only selected experts" in warnings[0]
-    assert "remaining all-expert modules are rejected by default" in warnings[0]
     assert "materialize the full weight bank" in warnings[0]
 
 
@@ -455,7 +408,7 @@ def test_assess_sparse_moe_rejects_every_nemotron_h_quantized_route(quantization
     assert "no proven IQ2_XXS packer/kernel path" in blockers[0]
     assert "separate router_probs/router_weights can represent" in blockers[0]
     assert "are not incompatibilities" in blockers[0]
-    assert "keep_quantized=False" in blockers[0]
+    assert "no compatible standard grouped lowering" in blockers[0]
     assert warnings == []
 
 
@@ -582,8 +535,9 @@ def test_hf_preflight_metadata_only(monkeypatch):
     assert report.total_files == 6
     assert report.total_bytes == sum(sizes.values())
     assert all(f.sha256 for f in report.files)
-    assert not report.exportable
-    assert any("dense-all-expert" in blocker for blocker in report.blockers)
+    assert report.exportable  # Metadata cannot qualify or rule out the grouped route.
+    assert not report.sparse_moe_fusion_supported
+    assert any("GroupedMatMul-29" in warning for warning in report.warnings)
     # And nothing was downloaded.
     assert fake.downloaded == []
 
@@ -683,10 +637,7 @@ def test_budget_reflects_real_artifacts_only_no_second_copy(tmp_path):
     assert _json.loads(report.to_json())["output_bytes"] == report.output_bytes
 
 
-@pytest.mark.parametrize("opset29", [False, True])
-def test_sparse_iq1_moe_distinguishes_legacy_and_opset29_routes(tmp_path, opset29):
-    from mobius._flags import override_flags
-
+def test_sparse_iq1_moe_report_defers_route_validation(tmp_path):
     shards = _write_glm_moe_iq1_sharded_gguf(tmp_path, num_experts=8)
 
     # -- Preconditions, proved explicitly (not assumed) ----------------------
@@ -698,8 +649,7 @@ def test_sparse_iq1_moe_distinguishes_legacy_and_opset29_routes(tmp_path, opset2
     assert first_name.endswith(".gguf")
     assert _detect_quantization(first_name) == "IQ1_S"
 
-    with override_flags(experimental_opset29=opset29, allow_dense_moe_experts=False):
-        report = preflight_local_gguf(shards[0])
+    report = preflight_local_gguf(shards[0])
 
     # Sharded set + architecture resolves => neither is (or causes) a blocker.
     assert report.is_sharded is True
@@ -720,19 +670,9 @@ def test_sparse_iq1_moe_distinguishes_legacy_and_opset29_routes(tmp_path, opset2
     # Opset-29 dispatch is assessed from actual modules at build time; a full
     # packed-bank decode is not evidence that every expert executes.
     assert report.sparse_moe_fusion_supported is False
-    assert report.exportable is opset29
-    if opset29:
-        assert report.blockers == []
-        assert any(
-            "GroupedMatMul computes only selected experts" in w for w in report.warnings
-        )
-    else:
-        assert len(report.blockers) == 1
-        blocker = report.blockers[0]
-        assert "dense-all-expert" in blocker
-        assert "BlockQuantizedMoE" in blocker
-        assert "glm_moe_dsa" in blocker
-        assert "IQ1_S" in blocker
+    assert report.exportable
+    assert report.blockers == []
+    assert any("GroupedMatMul computes only selected experts" in w for w in report.warnings)
 
     # -- Sharding is explicitly NOT the blocker ------------------------------
     joined = " ".join(report.blockers).lower()

@@ -624,7 +624,6 @@ def build_mtp_head_from_gguf(
     execution_provider: str = "default",
     on_preflight: Callable[[GGUFQuantizationReport], None] | None = None,
     lossless_packed: bool = False,
-    allow_dense_moe: bool = False,
 ) -> ModelPackage | None:
     """Build the Qwen3.5/3.8 MTP head sidecar :class:`ModelPackage` from GGUF.
 
@@ -633,7 +632,6 @@ def build_mtp_head_from_gguf(
     subdirectory alongside the backbone.
     """
     from mobius._builder import build_from_module
-    from mobius._moe_policy import reject_dense_moe_opt_in
     from mobius.integrations.gguf._builder import (
         _is_native_block_weight,
         _is_quantized_weight,
@@ -652,7 +650,6 @@ def build_mtp_head_from_gguf(
     mtp_blocks = getattr(config, "_gguf_mtp_block_indices", None)
     if not mtp_blocks:
         return None
-    reject_dense_moe_opt_in(allow_dense_moe)
     if not lossless_packed:
         _reject_packed_routed_experts(
             gguf_model,
@@ -669,7 +666,6 @@ def build_mtp_head_from_gguf(
             gguf_model,
             config,
             execution_provider=execution_provider,
-            allow_dense_moe=allow_dense_moe,
         )
     validate_mtp_tensor_contract(gguf_model)
     if len(mtp_blocks) != 1:

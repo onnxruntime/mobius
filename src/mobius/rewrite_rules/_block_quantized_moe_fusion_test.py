@@ -19,6 +19,7 @@ import pytest
 
 from mobius._constants import OPSET_VERSION
 from mobius.integrations.gguf import SparseMoEExportError
+from mobius.rewrite_rules import fuse_block_quantized_moe as production_fuse
 from mobius.rewrite_rules._block_quantized_moe_fusion import _NATIVE_BLOCK_FORMATS
 from mobius.rewrite_rules._block_quantized_moe_fusion import (
     _fuse_block_quantized_moe_fixture as fuse_block_quantized_moe,
@@ -541,7 +542,7 @@ def test_mixed_format_sparse_requirement_rejects_v2() -> None:
     model, _ = _build_dense_graph(gate_fmt="iq1_s", up_fmt="iq1_s", down_fmt="iq4_xs")
     graph = model.graph
     with pytest.raises(SparseMoEExportError, match=r"block_layout_version=2"):
-        fuse_block_quantized_moe(model, allow_dense_moe=False)
+        fuse_block_quantized_moe(model)
     assert _count(graph, "BlockQuantizedMoE") == 0
     assert _count(graph, "Equal") == E  # dense graph left untouched
 
@@ -603,7 +604,7 @@ def test_mixed_format_across_experts_fails_closed() -> None:
     model, _ = _build_dense_graph(corrupt_expert_gate_fmt=(1, "iq1_m"))
     graph = model.graph
     with pytest.raises(SparseMoEExportError):
-        fuse_block_quantized_moe(model, allow_dense_moe=False)
+        fuse_block_quantized_moe(model)
     assert _count(graph, "BlockQuantizedMoE") == 0
     assert _count(graph, "Equal") == E  # dense graph left untouched
 
@@ -612,7 +613,7 @@ def test_biased_expert_fails_closed() -> None:
     model, _ = _build_dense_graph(bias_expert=2)
     graph = model.graph
     with pytest.raises(SparseMoEExportError):
-        fuse_block_quantized_moe(model, allow_dense_moe=False)
+        fuse_block_quantized_moe(model)
     assert _count(graph, "BlockQuantizedMoE") == 0
     assert _count(graph, "Equal") == E
 
@@ -622,7 +623,7 @@ def test_incomplete_expert_group_fails_closed() -> None:
     model, _ = _build_dense_graph(break_expert=2)
     graph = model.graph
     with pytest.raises(SparseMoEExportError):
-        fuse_block_quantized_moe(model, allow_dense_moe=False)
+        fuse_block_quantized_moe(model)
     assert _count(graph, "BlockQuantizedMoE") == 0
 
 
@@ -637,7 +638,7 @@ def test_dropped_trailing_expert_fails_closed() -> None:
     model, _ = _build_dense_graph(break_expert=E - 1)
     graph = model.graph
     with pytest.raises(SparseMoEExportError):
-        fuse_block_quantized_moe(model, allow_dense_moe=False)
+        fuse_block_quantized_moe(model)
     assert _count(graph, "BlockQuantizedMoE") == 0
     assert _count(graph, "Equal") == E  # dense graph left untouched
 
@@ -647,7 +648,7 @@ def test_alien_routing_weights_expert_fails_closed() -> None:
     model, _ = _build_dense_graph(alien_routing_expert=E - 1)
     graph = model.graph
     with pytest.raises(SparseMoEExportError):
-        fuse_block_quantized_moe(model, allow_dense_moe=False)
+        fuse_block_quantized_moe(model)
     assert _count(graph, "BlockQuantizedMoE") == 0
     assert _count(graph, "Equal") == E  # dense graph left untouched
 
@@ -660,13 +661,12 @@ def test_default_rejects_all_expert_dense_fallback() -> None:
     assert list(model.graph) == nodes_before
 
 
-def test_allow_dense_moe_cannot_bypass_rejection() -> None:
-    model, _ = _build_dense_graph(corrupt_expert_gate_fmt=(1, "iq1_m"))
-    graph = model.graph
-    nodes_before = list(graph)
-    with pytest.raises(SparseMoEExportError, match="opt-in was removed"):
-        fuse_block_quantized_moe(model, allow_dense_moe=True)
-    assert list(graph) == nodes_before
+def test_production_rejects_retired_native_block_export() -> None:
+    model, _ = _build_dense_graph()
+    nodes_before = list(model.graph)
+    with pytest.raises(SparseMoEExportError, match="not an export route"):
+        production_fuse(model)
+    assert list(model.graph) == nodes_before
 
 
 def test_no_moe_is_a_noop() -> None:

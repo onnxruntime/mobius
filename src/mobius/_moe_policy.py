@@ -44,13 +44,3 @@ def native_moe_available(caps: EpCapabilities, dtype: ir.DataType, *, packed: bo
     if caps.name == "cuda":
         return dtype in {ir.DataType.FLOAT16, ir.DataType.BFLOAT16}
     return packed and dtype == ir.DataType.FLOAT16
-
-
-def reject_dense_moe_opt_in(value: bool | None = None) -> None:
-    from mobius._flags import flags
-
-    if value or flags.allow_dense_moe_experts:
-        raise unsupported_moe(
-            "Remove allow_dense_moe=True or MOBIUS_ALLOW_DENSE_MOE_EXPERTS; "
-            "the dense fallback opt-in was removed."
-        )
