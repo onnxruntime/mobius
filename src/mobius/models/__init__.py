@@ -78,6 +78,7 @@ __all__ = [
     "GemmaCausalLMModel",
     "GemmaEmbeddingGGUFModel",
     "MiniMaxM2GGUFCausalLMModel",
+    "MiniMaxM3GGUFCausalLMModel",
     "Mistral4GGUFCausalLMModel",
     "Glm4CausalLMModel",
     "GlmAsrForConditionalGeneration",
@@ -366,6 +367,7 @@ from mobius.models.gguf_encoders import (
 )
 from mobius.models.gguf_legacy_decoders import ExactLegacyGGUFCausalLMModel
 from mobius.models.gguf_minimax_m2 import MiniMaxM2GGUFCausalLMModel
+from mobius.models.gguf_minimax_m3 import MiniMaxM3GGUFCausalLMModel
 from mobius.models.gguf_mistral4 import Mistral4GGUFCausalLMModel
 from mobius.models.gguf_plamo import PlamoGGUFCausalLMModel
 from mobius.models.glm import Glm4CausalLMModel, GlmCausalLMModel

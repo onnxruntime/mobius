@@ -237,6 +237,9 @@ _COVERAGE_SKIP: dict[str, str] = {
     "minimax_m2_gguf": "GGUF-only MiniMax-M2 route with dedicated config, tensor closure, "
     "full-vector Q/K norm, partial-RoPE, routing, and cache execution tests; the smallest "
     "immutable public GGUF is 46,514,882,176 bytes, above the 16 GiB evidence budget.",
+    "minimax_m3_gguf": "GGUF-only MSA decoder covered by _minimax_m3_test.py: public "
+    "variant headers, native codec blocks, independent reduced prefill/decode and state; "
+    "full-checkpoint/runtime qualification remains deferred.",
     "mistral4_gguf": "GGUF-only Mistral4 latent-cache route with dedicated config, tensor "
     "closure, and prefill/cached-decode execution tests; the smallest immutable public GGUF "
     "is 32,306,941,632 bytes, above the 16 GiB evidence budget.",

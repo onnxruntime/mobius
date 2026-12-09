@@ -79,6 +79,7 @@ __all__ = [
     "MllamaVisionLanguageTask",
     "MageVLTask",
     "Mistral4GGUFCausalLMTask",
+    "MiniMaxM3GGUFTask",
     "MiniCPMVLTask",
     "MuseGlimmerVLTask",
     "MaskedDiffusionTask",
@@ -188,6 +189,7 @@ from mobius.tasks._kimi_k3 import KimiK3CausalLMTask
 from mobius.tasks._kimi_linear import KimiLinearCausalLMTask
 from mobius.tasks._lfm3_audio import Lfm3AudioTask
 from mobius.tasks._masked_diffusion import MaskedDiffusionTask
+from mobius.tasks._minimax_m3_gguf import MiniMaxM3GGUFTask
 from mobius.tasks._minimax_music3 import (
     MiniMaxMusic3ConditionTask,
     MiniMaxMusic3DenoisingTask,
@@ -318,6 +320,7 @@ TASK_REGISTRY: dict[str, type[ModelTask]] = {
     "gemma4-assistant": Gemma4AssistantTask,
     "glm-moe-dsa": GlmMoeDsaTask,
     "mistral4-gguf-text-generation": Mistral4GGUFCausalLMTask,
+    "minimax-m3-gguf-text-generation": MiniMaxM3GGUFTask,
     "hunyuan-vl-mot": HunYuanVLMoTTask,
     "sensenova-u1": SenseNovaU1Task,
     "multimodal": MultiModalTask,

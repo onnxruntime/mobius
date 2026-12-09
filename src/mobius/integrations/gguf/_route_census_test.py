@@ -60,7 +60,7 @@ def test_every_route_has_one_actionable_classification() -> None:
         "mtp": 22,
     }
     assert Counter(item.category for item in items) == {
-        "dependency-or-mobius-abi-blocked": 98,
+        "dependency-or-mobius-abi-blocked": 97,
         "evidence-only": 152,
         "intentionally-rejected": 19,
         "artifact-unavailable": 5,
@@ -92,6 +92,7 @@ def test_known_route_boundaries_are_not_collapsed() -> None:
     assert by_id["architecture:bitnet"].category == "evidence-only"
     assert by_id["architecture:glm-dsa"].category == "evidence-only"
     assert by_id["architecture:minimax-m2"].category == "evidence-only"
+    assert by_id["architecture:minimax-m3"].category == "evidence-only"
     assert by_id["architecture:mistral4"].category == "evidence-only"
     assert by_id["architecture:deepseek4"].category == "dependency-or-mobius-abi-blocked"
     assert by_id["architecture:rwkv6"].category == "dependency-or-mobius-abi-blocked"

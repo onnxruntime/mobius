@@ -506,12 +506,6 @@ _FINAL_CENSUS_DEFERRED_REASONS = {
         "Q/K permutation, optional long/short RoPE tensors, and a conditional dense-or-MoE "
         "loader. The existing MiniCPM graph does not prove this complete GGUF contract."
     ),
-    "minimax-m3": (
-        "MiniMax-M3 adds F32 sparse-indexer tensors and a second index-key cache with "
-        "position/cell maps, block masks, rollback, and reorder semantics alongside main "
-        "K/V state. Mobius has no MSA cache task or sparse-index operators; dense fallback "
-        "would change the model."
-    ),
     "refact": (
         "Refact uses hard-coded ALiBi without RoPE, packed-KV and gate/up converter "
         "splits, optional projection/MLP biases, and a single KV head. Llama-like tensor "
@@ -1354,6 +1348,20 @@ _SPECS: tuple[GGUFArchitectureSpec, ...] = (
             "deferred; "
             "the smallest immutable public GGUF is 46,514,882,176 bytes, above the "
             "16 GiB evidence budget. Use keep_quantized=False."
+        ),
+    ),
+    GGUFArchitectureSpec(
+        gguf_arch="minimax-m3",
+        model_type="minimax_m3_gguf",
+        config_key_map="minimax_m2",
+        config_postprocessor="minimax_m3",
+        tensor_map_recipe=("minimax_m3",),
+        runtime=Support.DEFERRED,
+        reason=(
+            "Original-byte opset-29 text decoder with physical per-layer MSA indexers, "
+            "dynamic K/V/index-key caches and selected-expert GroupedMatMul. "
+            "Static/paged cache, multimodal insertion, DSpark and production runtime "
+            "qualification are not supported by this route."
         ),
     ),
     GGUFArchitectureSpec(
