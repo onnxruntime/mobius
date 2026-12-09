@@ -366,6 +366,20 @@ def test_lfm3_graph_derived_genai_metadata(tmp_path):
     assert decoder["head_size"] == 16
 
 
+def test_lfm3_trt_rtx_genai_config_has_no_sliding_window_block(tmp_path):
+    config = tiny_lfm3_config()
+    pkg = build_from_module(
+        Lfm3CausalLMModel(config),
+        config,
+        task="hybrid-text-generation",
+        execution_provider="trt-rtx",
+    )
+    write_ort_genai_config(pkg, str(tmp_path), ep="trt-rtx")
+    decoder = json.loads((tmp_path / "genai_config.json").read_text())["model"]["decoder"]
+    # Sliding layers keep full-length caches, so GenAI must not size them to the window.
+    assert "sliding_window" not in decoder
+
+
 @pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16, ir.DataType.BFLOAT16])
 def test_lfm3_rejects_unverified_reduced_precision(dtype):
     with pytest.raises(ValueError, match="float32 compute only"):
