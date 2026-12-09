@@ -130,7 +130,7 @@ _TRANSFORM_EVIDENCE: dict[str, tuple[str, ...]] = {
     "embedding-and-output-aliases": (
         _test_ref(
             "src/mobius/integrations/gguf/_builder_core_test.py",
-            "test_tied_quantized_embedding_is_shared_with_output_head",
+            "test_tied_quantized_embedding_drives_matmulnbits_head",
         ),
         _test_ref(
             "src/mobius/integrations/gguf/_builder_architectures_test.py",
