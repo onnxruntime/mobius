@@ -61,7 +61,7 @@ def test_every_route_has_one_actionable_classification() -> None:
     }
     assert Counter(item.category for item in items) == {
         "dependency-or-mobius-abi-blocked": 97,
-        "evidence-only": 152,
+        "evidence-only": 153,
         "intentionally-rejected": 19,
         "artifact-unavailable": 5,
     }
