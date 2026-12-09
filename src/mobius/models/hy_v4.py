@@ -118,6 +118,17 @@ class Hy4Layer(nn.Module):
             self.ffn_gate_shexp = nn.Parameter([shared, h])
             self.ffn_up_shexp = nn.Parameter([shared, h])
             self.ffn_down_shexp = nn.Parameter([h, shared])
+        # Match upstream's explicitly fp32 modules, not the storage codec.
+        for name, parameter in self.named_parameters():
+            if name.startswith("hc_") or name in {
+                "attn_sinks",
+                "indexer_k_norm",
+                "indexer_k_norm_bias",
+                "indexer_proj",
+                "ffn_gate_inp",
+                "exp_probs_b",
+            }:
+                parameter._keep_float32 = True  # type: ignore[attr-defined]
 
     def _hc_pre(self, op, streams, block):
         c = self.config
@@ -260,15 +271,15 @@ class Hy4Layer(nn.Module):
         )
         key = op.Concat(key_pass, key_rot, axis=-1)
         value = op.Einsum(latent, self.attn_v_b, equation="btr,hvr->bhtv")
-        scores = op.Mul(
-            op.MatMul(
-                op.Cast(query, to=ir.DataType.FLOAT),
-                op.Transpose(op.Cast(key, to=ir.DataType.FLOAT), perm=[0, 1, 3, 2]),
-            ),
-            (nope + rope) ** -0.5,
+        raw_scores = op.MatMul(query, op.Transpose(key, perm=[0, 1, 3, 2]))
+        scores = op.CastLike(
+            op.Mul(op.Cast(raw_scores, to=ir.DataType.FLOAT), (nope + rope) ** -0.5),
+            raw_scores,
         )
         sparse_bias = op.Where(op.Unsqueeze(selection, [1]), bias, float("-inf"))
-        scores = op.Add(scores, sparse_bias)
+        scores = op.Cast(
+            op.Add(scores, op.CastLike(sparse_bias, scores)), to=ir.DataType.FLOAT
+        )
         sinks = op.Expand(
             op.Reshape(self.attn_sinks, [1, heads, 1, 1]),
             op.Concat(op.Shape(scores, start=0, end=3), [1], axis=0),
@@ -317,7 +328,19 @@ class Hy4Layer(nn.Module):
         routed = op.CastLike(
             op.Mul(op.Cast(routed, to=ir.DataType.FLOAT), op.Unsqueeze(weights, [-1])), x
         )
-        routed = op.Reshape(op.ReduceSum(routed, [1], keepdims=0), op.Shape(x))
+        if c.dtype == ir.DataType.BFLOAT16:
+            # Upstream index_add visits experts in ascending ID order and
+            # rounds each weighted contribution/addition to the residual dtype.
+            _, order = op.TopK(ids, [c.num_experts_per_tok], axis=1, largest=0, _outputs=2)
+            routed = op.GatherElements(
+                routed, op.Expand(op.Unsqueeze(order, [-1]), op.Shape(routed)), axis=1
+            )
+            total = op.Gather(routed, 0, axis=1)
+            for i in range(1, c.num_experts_per_tok):
+                total = op.Add(total, op.Gather(routed, i, axis=1))
+        else:
+            total = op.ReduceSum(routed, [1], keepdims=0)
+        routed = op.Reshape(total, op.Shape(x))
         shared = _linear(
             op,
             op.Mul(
@@ -355,6 +378,13 @@ class Hy4GGUFModel(nn.Module):
         self.output_hc_fn = nn.Parameter([config.hc_mult, config.hc_mult * config.hidden_size])
         self.output_hc_base = nn.Parameter([config.hc_mult])
         self.output_hc_scale = nn.Parameter([1])
+        for parameter in (
+            self.output,
+            self.output_hc_fn,
+            self.output_hc_base,
+            self.output_hc_scale,
+        ):
+            parameter._keep_float32 = True  # type: ignore[attr-defined]
         self.layers = nn.ModuleList(
             [Hy4Layer(config, i, magnitude=magnitude) for i in range(config.num_hidden_layers)]
         )

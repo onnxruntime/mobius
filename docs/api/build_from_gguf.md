@@ -98,8 +98,9 @@ package = build_from_gguf(
 package.save("weights")  # Keep the original file beside the saved package.
 ```
 
-Only float32 **compute** is currently implemented; original typed and quantized
-weight storage remains unchanged. Selected experts use `GroupedMatMul-29`, never
+Float32 and BF16 **compute** are supported; original typed and quantized
+weight storage remains unchanged. Routing, indexer reductions, iHC, sinks, and
+the LM head retain upstream FP32 precision. Selected experts use `GroupedMatMul-29`, never
 dense all-expert evaluation. Packed expert decoding can still need full-bank
 workspace. Gated DSA uses standard score/mask operations, not a specialized sparse
 attention kernel.
@@ -111,12 +112,12 @@ layers, otherwise `[batch, 1, past, kv_rank]`; `.value` is the rotated positiona
 key `[batch, 1, past, rope_dim]`, **not** an ordinary value-head cache.
 Initialize with zero past length and feed each `present.N.*` back unchanged.
 Sparse selections are shared across layers within a call and recomputed on
-every call. Logits and state compute are float32.
+every call. Logits remain FP32; caches use the requested compute dtype.
 
 `Hy4-STQ1_0.gguf` requires the publisher's custom, nonstandard GGML type 44
 (STQ1_0); it is not aliased or transcoded. The separate
 `mmproj-HY4-VL-BF16.gguf` image encoder, image-token/position contract, and
-target-coupled DFly2 drafter are not implemented. Static caches, non-float32
+target-coupled DFly2 drafter are not implemented. Static caches, FP16
 compute, and dense weight export are explicitly unsupported.
 
 Reduced saved-package upstream prefill/cached-decode checks and bounded real

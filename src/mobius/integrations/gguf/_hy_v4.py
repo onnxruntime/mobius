@@ -169,14 +169,16 @@ def build_hy4_from_source(
         raise ValueError(
             "Hy4 original-byte import requires experimental opset 29 and ep=onnx-standard"
         )
-    if resolve_dtype(dtype) not in (None, ir.DataType.FLOAT):
+    compute_dtype = resolve_dtype(dtype) or ir.DataType.FLOAT
+    if compute_dtype not in (ir.DataType.FLOAT, ir.DataType.BFLOAT16):
         raise ValueError(
-            "Hy4 currently implements float32 compute; original stored weight dtypes are unchanged"
+            "Hy4 implements float32 or bfloat16 compute; original stored weight dtypes are unchanged"
         )
     if not source.is_little_endian:
         raise ValueError("Hy4 original-byte import requires little-endian GGUF storage")
     tokenizer_verdict = inspect_gguf_tokenizer(source.metadata, source=str(source_path))
     config, magnitude = hy4_config(source)
+    config.dtype = compute_dtype
     module = Hy4GGUFModel(config, magnitude=magnitude)
     expected = {}
     for name, param in module.named_parameters():

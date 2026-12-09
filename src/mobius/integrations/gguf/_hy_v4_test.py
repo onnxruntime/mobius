@@ -287,8 +287,7 @@ def test_native_tensor_contract_fails_before_binding(tiny_source, tmp_path, defe
     [
         (False, "onnx-standard", None, "experimental opset 29"),
         (True, "cuda", None, "ep=onnx-standard"),
-        (True, "onnx-standard", "f16", "float32 compute"),
-        (True, "onnx-standard", "bf16", "float32 compute"),
+        (True, "onnx-standard", "f16", "float32 or bfloat16 compute"),
     ],
 )
 def test_unsupported_compute_routes(tiny_source, tmp_path, flag, ep, dtype, message):
@@ -336,7 +335,7 @@ def _reference():
         indexer_types=["full", "full", "shared"],
         hc_mult=4,
         n_routed_experts=4,
-        num_experts_per_tok=2,
+        num_experts_per_tok=3,
         moe_intermediate_size=16,
         n_shared_experts=1,
         swiglu_limit=0.1,
@@ -507,10 +506,66 @@ def _write(path, reference, *, quantized=False):
     writer.close()
 
 
+def _bf16_reference_ops():
+    """CPU BF16 kernels for NumPy gaps; never widen graph edges or saved I/O."""
+    import ml_dtypes
+    from onnx.reference.op_run import OpRun
+
+    def tensor(array):
+        if array.dtype == ml_dtypes.bfloat16:
+            return torch.from_numpy(array.copy().view(np.uint16)).view(torch.bfloat16)
+        return torch.from_numpy(array.copy())
+
+    def array(value):
+        if value.dtype == torch.bfloat16:
+            return value.contiguous().view(torch.uint16).numpy().view(ml_dtypes.bfloat16)
+        return value.numpy()
+
+    class MatMul(OpRun):
+        op_domain = ""
+
+        def _run(self, a, b):
+            return (array(torch.matmul(tensor(a), tensor(b))),)
+
+    class Einsum(OpRun):
+        op_domain = ""
+
+        def _run(self, *values, equation=None):
+            return (array(torch.einsum(equation, *(tensor(v) for v in values))),)
+
+    class Swish(OpRun):
+        op_domain = ""
+
+        def _run(self, x, alpha=1.0):
+            value = tensor(x)
+            return (
+                array((value.float() * torch.sigmoid(value.float() * alpha)).to(value.dtype)),
+            )
+
+    class Sigmoid(OpRun):
+        op_domain = ""
+
+        def _run(self, x):
+            return (array(torch.sigmoid(tensor(x))),)
+
+    class GroupedMatMul(OpRun):
+        op_domain = ""
+
+        def _run(self, a, b, indices, **kwargs):
+            assert kwargs["transB"] == 1
+            selected = tensor(b)[tensor(indices)]
+            return (array(torch.einsum("td,tkod->tko", tensor(a), selected)),)
+
+    return [MatMul, Einsum, Swish, Sigmoid, GroupedMatMul]
+
+
+@pytest.mark.parametrize("compute_dtype", ["f32", "bf16"])
 @pytest.mark.parametrize("quantized", [False, True])
 @pytest.mark.parametrize("left_padding", [False, True])
 @requires_schemas
-def test_prefill_cached_decode_and_original_bytes(tmp_path, quantized, left_padding):
+def test_prefill_cached_decode_and_original_bytes(
+    tmp_path, quantized, left_padding, compute_dtype
+):
     from onnx.reference import ReferenceEvaluator
 
     reference = _reference()
@@ -532,6 +587,12 @@ def test_prefill_cached_decode_and_original_bytes(tmp_path, quantized, left_padd
                             gguf.dequantize(packed, gguf.GGMLQuantizationType.Q8_0)
                         )
                     )
+    if compute_dtype == "bf16":
+        from transformers.models.hy_v4.modeling_hy_v4 import HYV4ForCausalLM
+
+        oracle = HYV4ForCausalLM._from_config(reference.config, dtype=torch.bfloat16)
+        oracle.load_state_dict(reference.state_dict())
+        reference = oracle.eval()
     before = hashlib.sha256(path.read_bytes()).hexdigest()
     chunks = (
         np.array([[0 if left_padding else 1, 3, 5], [2, 4, 6]]),
@@ -539,6 +600,7 @@ def test_prefill_cached_decode_and_original_bytes(tmp_path, quantized, left_padd
         np.array([[9, 10], [11, 12]]),
     )
     expected_logits = []
+    expected_states = []
 
     def inputs(total, length):
         mask = np.ones((2, total + length), dtype=np.int64)
@@ -562,6 +624,16 @@ def test_prefill_cached_decode_and_original_bytes(tmp_path, quantized, left_padd
             )
         cache = expected.past_key_values
         expected_logits.append(expected.logits.numpy())
+        expected_states.append(
+            [
+                (
+                    layer.keys.float().numpy().copy(),
+                    layer.values.float().numpy().copy(),
+                    layer.compressed_states.get("indexer", None),
+                )
+                for layer in cache.layers
+            ]
+        )
         total += ids.shape[1]
     if os.name == "nt":
         # Windows background scanners may update new-file NTFS ChangeTime.
@@ -580,16 +652,23 @@ def test_prefill_cached_decode_and_original_bytes(tmp_path, quantized, left_padd
             if time.monotonic() > deadline:
                 pytest.fail("Windows fixture metadata did not become quiescent")
     with override_flags(experimental_opset29=True):
-        package = build_from_gguf(path, execution_provider="onnx-standard")
+        package = build_from_gguf(
+            path, dtype=compute_dtype, execution_provider="onnx-standard"
+        )
     directory = tmp_path
     package.save(directory)
     restored = ModelPackage.load(directory)
     manifest = json.loads((directory / "gguf-packed.json").read_text())
     model_path = directory / manifest["models"][0]["file"]
     onnx.checker.check_model(str(model_path), full_check=True)
-    evaluator = ReferenceEvaluator(str(model_path))
+    evaluator = ReferenceEvaluator(
+        str(model_path), new_ops=_bf16_reference_ops() if compute_dtype == "bf16" else None
+    )
+    import ml_dtypes
+
+    cache_dtype = ml_dtypes.bfloat16 if compute_dtype == "bf16" else np.float32
     state = {
-        f"past_key_values.{i}.{kind}": np.zeros((2, 1, 0, width), np.float32)
+        f"past_key_values.{i}.{kind}": np.zeros((2, 1, 0, width), cache_dtype)
         for i, indexer in enumerate(reference.config.indexer_types)
         for kind, width in (
             ("key", 8 + (8 if indexer == "full" else 0)),
@@ -597,14 +676,35 @@ def test_prefill_cached_decode_and_original_bytes(tmp_path, quantized, left_padd
         )
     }
     total = 0
-    for ids, expected in zip(chunks, expected_logits, strict=True):
+    for ids, expected, cache_reference in zip(
+        chunks, expected_logits, expected_states, strict=True
+    ):
         mask, positions = inputs(total, ids.shape[1])
         outputs = evaluator.run(
             None,
             {"input_ids": ids, "attention_mask": mask, "position_ids": positions, **state},
         )
-        np.testing.assert_allclose(outputs[0], expected, atol=1e-5, rtol=1e-4)
+        np.testing.assert_allclose(
+            outputs[0], expected, atol=1e-2 if compute_dtype == "bf16" else 1e-5, rtol=1e-4
+        )
+        assert outputs[0].dtype == np.float32
+        assert all(output.dtype == cache_dtype for output in outputs[1:])
         state = dict(zip(state, outputs[1:], strict=True))
+        for i, (latent, rotated, indexed) in enumerate(cache_reference):
+            key = state[f"past_key_values.{i}.key"].astype(np.float32)
+            value = state[f"past_key_values.{i}.value"].astype(np.float32)
+            tolerance = 1e-2 if compute_dtype == "bf16" else 1e-5
+            np.testing.assert_allclose(key[..., :8], latent, atol=tolerance, rtol=1e-3)
+            np.testing.assert_allclose(value, rotated, atol=tolerance, rtol=1e-3)
+            if indexed is not None:
+                for row in range(2):
+                    valid = mask[row].astype(bool)
+                    np.testing.assert_allclose(
+                        key[row, 0, valid, 8:],
+                        indexed[row, : valid.sum()].float().numpy(),
+                        atol=tolerance,
+                        rtol=1e-3,
+                    )
         total += ids.shape[1]
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before
     assert (
@@ -616,3 +716,6 @@ def test_prefill_cached_decode_and_original_bytes(tmp_path, quantized, left_padd
     assert all(
         value.const_value is not None for value in package["model"].graph.initializers.values()
     )
+    for value in restored["model"].graph.inputs:
+        if value.name.startswith("past_key_values."):
+            assert value.dtype.numpy() == cache_dtype
