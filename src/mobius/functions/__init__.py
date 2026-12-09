@@ -38,6 +38,7 @@ from mobius.functions.causal_conv import (
     causal_conv1d_with_state,
     causal_conv_nd_with_state,
 )
+from mobius.functions.glm_sparse_attention import glm_sparse_attention
 from mobius.functions.linear_attention import (
     linear_attention,
 )
@@ -75,6 +76,7 @@ _MATMUL_NBITS_DEFAULT_ZERO_POINTS_ID = (_DOMAIN, "MatMulNBits", "default_zero_po
 # (kernel_size, channels, num_heads are baked into the function body) and are
 # registered per-model by ``tasks._base._register_linear_attention_functions``.
 _FUNCTION_BUILDERS: dict[ir.OperatorIdentifier, Callable[..., ir.Function]] = {
+    ("mobius", "GlmSparseAttention", ""): glm_sparse_attention,
     (
         _DOMAIN,
         "MatMulBlockQuantizedFp4Weight",

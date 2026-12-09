@@ -115,10 +115,11 @@ _PINNED_MTP_CAPABILITIES = MappingProxyType(
             "the MTP block carries hyper-connections, compressed state, and routed experts",
         ),
         "glm-dsa": MtpArchitectureCapability(
-            Support.REJECTED,
+            Support.SUPPORTED,
             "executed-sidecar",
-            "routed-dsa-mla",
-            "the MTP block carries GLM DSA/MLA and routed-expert semantics",
+            "routed-dense-mla",
+            "the observed GLM-5.3 NextN block uses dense MLA with independent KV "
+            "and routed/shared experts; requires opset 29 original GGUF external weights",
         ),
         "hy_v3": _HY_V3_MTP,
         "mimo2": MtpArchitectureCapability(
@@ -301,6 +302,11 @@ def mtp_architecture_capabilities() -> MappingProxyType[str, MtpArchitectureCapa
 def validate_mtp_tensor_contract(gguf_model) -> None:
     """Reject unsupported or incomplete MTP metadata/tensors before graph construction."""
     architecture = gguf_model.architecture
+    if architecture == "glm-dsa" and gguf_model.metadata.get("glm-dsa.nextn_predict_layers"):
+        from mobius.integrations.gguf._glm_dsa_mtp import validate_glm_dsa_mtp
+
+        validate_glm_dsa_mtp(gguf_model)
+        return
     if architecture == "qwen4exp":
         # Qwen4's grouped hidden norm and head mixer are not the Qwen3.5 NextN ABI.
         # Its architecture validator checks the complete physical tensor closure.
@@ -658,6 +664,15 @@ def build_mtp_head_from_gguf(
                 for name in gguf_model.tensor_names
                 if any(name.startswith(f"blk.{index}.") for index in mtp_blocks)
             ),
+        )
+    if gguf_model.architecture == "glm-dsa":
+        from mobius.integrations.gguf._glm_dsa_mtp import build_glm_dsa_mtp
+
+        return build_glm_dsa_mtp(
+            gguf_model,
+            config,
+            execution_provider=execution_provider,
+            lossless_packed=lossless_packed,
         )
     if gguf_model.architecture == "qwen4exp" and lossless_packed:
         from mobius.integrations.gguf._qwen4_moe import build_qwen4_mtp

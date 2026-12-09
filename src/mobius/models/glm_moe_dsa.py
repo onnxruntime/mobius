@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""GLM-5.2 (``glm_moe_dsa``) MLA + DeepSeek Sparse Attention (DSA) + MoE.
+"""GLM-5.2/5.3 (``glm_moe_dsa``) MLA + DeepSeek Sparse Attention (DSA) + MoE.
 
 Reference: ``transformers.models.glm_moe_dsa`` (``GlmMoeDsaForCausalLM``),
 the authoritative ground truth for this architecture's config derivation
@@ -18,20 +18,18 @@ Two export paths are supported:
 - ``config.use_dsa=True`` (default): DSA is exported using the frozen
   ``pkg.nxrt::IndexShare`` custom op (see
   ``docs/architecture/INDEXSHARE_DESIGN.md`` in onnx-genai), which gathers
-  only the indexer-selected key/value positions at runtime.
+  only the indexer-selected key/value positions at runtime. Experimental
+  opset 29 instead uses the registered standard-ONNX ``GlmSparseAttention``
+  function, retaining causal/padding masks after selected-key gathering.
 - ``config.use_dsa=False`` (the ``--glm-full-attention`` CLI feature):
   falls back to plain dense MLA -- literally ``DeepSeekV3TextModel``,
   unchanged -- which any ``Attention``-op-supporting runtime (including
   stock ORT) can already execute today.
 
-Multi-token-prediction (MTP) is intentionally **not** exported this cycle:
-the reference ``GlmMoeDsaForCausalLM`` implementation has no MTP module at
-all and explicitly ignores ``model.layers.<num_hidden_layers>.*`` (MTP)
-weights on load via ``_keys_to_ignore_on_load_unexpected``. This exporter
-follows the same precedent: MTP weights are dropped with a clear, logged
-capability message rather than shipping a from-scratch, unvalidated MTP
-graph. See ``mobius.models.qwen35_mtp`` for the generic standalone-MTP-head
-pattern a future slice should reuse to add GLM-5.2 MTP support.
+The reference ``GlmMoeDsaForCausalLM`` has no MTP module. Its load path
+excludes appended MTP weights from the backbone, as does this class.
+Original-byte GLM-5.3 GGUF import builds the observed dense-MLA NextN block
+separately using ``GlmDsaMtpModel``, with its own KV cache.
 """
 
 from __future__ import annotations
@@ -45,6 +43,7 @@ import torch
 from onnxscript import OpBuilder, nn
 
 from mobius._configs import ArchitectureConfig
+from mobius._flags import flags
 from mobius.components import (
     MLP,
     DeepSeekMLA,
@@ -333,6 +332,7 @@ class GlmMoeDsaAttention(DeepSeekMLA):
         value: ir.Value,
         main_past: tuple | None,
         topk_indices: ir.Value,
+        attention_bias: ir.Value,
     ) -> tuple[ir.Value, ir.Value, ir.Value]:
         """Device-resident selected-token attention via ``pkg.nxrt::IndexShare``.
 
@@ -370,6 +370,24 @@ class GlmMoeDsaAttention(DeepSeekMLA):
         if main_past is not None:
             present_key = op.Concat(main_past[0], cur_key, axis=2)
             present_value = op.Concat(main_past[1], cur_value, axis=2)
+
+        if flags.experimental_opset29:
+            op.builder.graph.opset_imports["mobius"] = 1
+            result = op.GlmSparseAttention(
+                op.Cast(q_bnsh, to=ir.DataType.FLOAT),
+                op.Cast(present_key, to=ir.DataType.FLOAT),
+                op.Cast(present_value, to=ir.DataType.FLOAT),
+                topk_indices,
+                op.Cast(attention_bias, to=ir.DataType.FLOAT),
+                op.Constant(value_float=self.scaling),
+                _domain="mobius",
+            )
+            result = op.Cast(result, to=self.dtype)
+            result = op.Reshape(
+                op.Transpose(result, perm=[0, 2, 1, 3]),
+                [0, 0, self.num_heads * self.v_head_dim],
+            )
+            return result, present_key, present_value
 
         value_pad = self.qk_head_dim - self.v_head_dim
         padded_value = present_value
@@ -497,7 +515,7 @@ class GlmMoeDsaAttention(DeepSeekMLA):
             )
 
         attn_output, present_key, present_value = self._index_share_attention(
-            op, q, key, value, main_past, topk_indices
+            op, q, key, value, main_past, topk_indices, attention_bias
         )
         attn_output = self.o_proj(op, attn_output)
         present = self._pack_present(op, (present_key, present_value), all_index_keys)
@@ -614,7 +632,8 @@ class GlmMoeDsaTextModel(nn.Module):
         presents = []
         past_kvs = past_key_values or [None] * len(self.layers)
         shared_topk_indices = None
-        for layer, past_kv in zip(self.layers, past_kvs):
+        captured = {}
+        for index, (layer, past_kv) in enumerate(zip(self.layers, past_kvs)):
             hidden_states, present, shared_topk_indices = layer(
                 op,
                 hidden_states,
@@ -624,13 +643,18 @@ class GlmMoeDsaTextModel(nn.Module):
                 shared_topk_indices,
             )
             presents.append(present)
+            if self.config.output_layer_indices and index in self.config.output_layer_indices:
+                captured[index] = hidden_states
 
         hidden_states = self.norm(op, hidden_states)
+        if self.config.output_layer_indices:
+            captures = [captured[index] for index in self.config.output_layer_indices]
+            return hidden_states, presents, captures
         return hidden_states, presents
 
 
 class GlmMoeDsaCausalLMModel(DeepSeekV3CausalLMModel):
-    """GLM-5.2 (``zai-org/GLM-5.2``) causal LM: MLA + DSA + MoE.
+    """GLM-5.2/5.3 causal LM matching ``GlmMoeDsaForCausalLM``: MLA + DSA + MoE.
 
     model_type: glm_moe_dsa
 
@@ -642,10 +666,9 @@ class GlmMoeDsaCausalLMModel(DeepSeekV3CausalLMModel):
     stock ORT -- can already execute. ``preprocess_weights`` drops every DSA
     indexer weight in that case since nothing in the dense graph consumes it.
 
-    Multi-token-prediction (MTP) is out of scope this cycle: see the module
-    docstring. ``preprocess_weights`` drops ``model.layers.N.*`` weights for
-    ``N >= num_hidden_layers`` (MTP) with a logged capability message rather
-    than silently or accidentally feeding them into the base decoder.
+    ``preprocess_weights`` excludes appended MTP weights from the backbone.
+    The GGUF importer handles its validated NextN block as a separate model;
+    this class alone does not export a speculative-decoding engine.
     """
 
     default_task: str = "text-generation"
@@ -715,11 +738,9 @@ class GlmMoeDsaCausalLMModel(DeepSeekV3CausalLMModel):
         if mtp_keys:
             logger.warning(
                 "Dropping %d GLM-5.2 multi-token-prediction (MTP) weight(s) "
-                "under model.layers.%d.* and above: MTP export is out of "
-                "scope this cycle. The reference transformers "
-                "GlmMoeDsaForCausalLM implementation has no MTP module "
-                "either and ignores these same keys on load "
-                "(_keys_to_ignore_on_load_unexpected).",
+                "under model.layers.%d.* and above from the backbone. "
+                "The reference transformers GlmMoeDsaForCausalLM has no MTP "
+                "module; GGUF NextN export is handled by a separate sidecar.",
                 len(mtp_keys),
                 self.config.num_hidden_layers,
             )

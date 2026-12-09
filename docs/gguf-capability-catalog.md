@@ -7,6 +7,10 @@ machine review; see [`build_from_gguf()`](api/build_from_gguf.md) for user instr
 The [model catalog](model-catalog.md) covers HuggingFace model registrations. It does not
 imply GGUF import or runtime support; those capability-specific claims live only here.
 
+For the newer pinned GLM-5.3 artifacts and original-byte NextN route, see
+[GLM-5.3 GGUF import](glm53-gguf.md); the historical census below is not
+full-checkpoint runtime qualification for that revision.
+
 ## Lossless opset-29 survey
 
 **Universe:** the pinned 148-architecture census and 25 active stored codecs, not every public checkpoint. Existing runtime evidence describes named legacy/float routes, not this new path.
