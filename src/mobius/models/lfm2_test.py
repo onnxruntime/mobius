@@ -6,7 +6,9 @@ from __future__ import annotations
 from collections import Counter
 from types import SimpleNamespace
 
+import onnx
 import onnx_ir as ir
+import pytest
 
 from mobius import build_from_module
 from mobius._configs import Lfm2Config, Lfm2MoeConfig
@@ -111,6 +113,10 @@ def test_cuda_graph_uses_lfm2_fusions():
     )
 
 
+@pytest.mark.opset29
+@pytest.mark.skipif(
+    not onnx.defs.has("GroupedMatMul", 29), reason="Requires GroupedMatMul-29 schemas."
+)
 def test_lfm2moe_fp16_keeps_selection_bias_and_scores_in_float32():
     from mobius._flags import override_flags
 

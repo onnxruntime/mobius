@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import dataclasses
 
+import onnx
 import onnx_ir as ir
 import pytest
 import torch
@@ -142,6 +143,10 @@ def _paged_nodes(graph):
 
 
 class TestFeatureOff:
+    @pytest.mark.opset29
+    @pytest.mark.skipif(
+        not onnx.defs.has("GroupedMatMul", 29), reason="Requires GroupedMatMul-29 schemas."
+    )
     @override_flags(experimental_opset29=True)
     def test_no_paged_nodes_and_dense_attention(self):
         """Feature-off GLM full-attention stays the current dense-MLA graph."""
@@ -159,6 +164,10 @@ class TestFeatureOff:
         )
         assert dense > 0
 
+    @pytest.mark.opset29
+    @pytest.mark.skipif(
+        not onnx.defs.has("GroupedMatMul", 29), reason="Requires GroupedMatMul-29 schemas."
+    )
     @override_flags(experimental_opset29=True)
     def test_flag_off_is_byte_identical_to_flag_absent(self):
         """Presence of the (off) flag must not perturb the serialized graph."""
