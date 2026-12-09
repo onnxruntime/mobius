@@ -629,6 +629,7 @@ class ModelPackage(UserDict[str, ir.Model]):
     ) -> None:
         super().__init__(models or {})
         self.config = config
+        self.original_safetensors_directory: str | None = None
         self.gguf_quantization_report: GGUFQuantizationReport | None = None
         self.gguf_architecture = ""
         self.gguf_artifact_identity: Any = None
@@ -811,6 +812,21 @@ class ModelPackage(UserDict[str, ir.Model]):
         )
         if max_workers <= 0:
             raise ValueError(f"max_workers must be positive, got {max_workers}.")
+        from mobius.integrations._original_safetensors import (
+            is_original_safetensors,
+            save_original_safetensors,
+        )
+
+        if is_original_safetensors(self):
+            if len(component_layout.components) != len(self):
+                raise ValueError("Original-safetensors save cannot filter components")
+            save_original_safetensors(
+                self,
+                directory,
+                external_data=external_data,
+                max_shard_size_bytes=max_shard_size_bytes,
+            )
+            return
         if getattr(self, "gguf_packed_sources", None) is not None or any(
             model.metadata_props.get("mobius.gguf.original_external_data") == "1"
             for model in self.values()
@@ -1414,6 +1430,12 @@ class ModelPackage(UserDict[str, ir.Model]):
 
     @classmethod
     def _load(cls, directory: str, ancestors: frozenset[str]) -> ModelPackage:
+        if os.path.lexists(
+            os.path.join(directory, "original-safetensors.json")
+        ) or os.path.exists(os.path.join(directory, ".original-safetensors.lock")):
+            from mobius.integrations._original_safetensors import load_original_safetensors
+
+            return load_original_safetensors(directory, cls)
         resolved_directory = os.path.realpath(directory)
         if resolved_directory in ancestors:
             raise ValueError("ModelPackage MTP sidecar manifests must not contain a cycle.")
