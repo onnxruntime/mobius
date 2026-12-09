@@ -957,7 +957,10 @@ def test_qwen4_probability_dispatch_is_not_replaced_or_softmaxed_again():
             probabilities = create_test_input(builder, "probabilities", [2, 3, 2])
             output = Qwen4ExpExperts(config)(builder.op, hidden, probabilities)
             graph.outputs.append(output)
-        assert any(node.op_type == ("GroupedMatMul" if enabled else "Scan") for node in graph)
+        assert any(
+            (node.domain, node.op_type) == ("", "GroupedMatMul" if enabled else "Scan")
+            for node in graph
+        )
         if enabled:
             assert sum(node.op_type == "GroupedMatMul" for node in graph) == 2
             assert not any(node.op_type == "Scan" for node in graph)
@@ -1013,6 +1016,7 @@ def test_cache_function_registration_uses_model_root_not_ambient_context(version
     assert get_build_opset_version() == 24
     _register_linear_attention_functions(model, config)
     if layer_type == "conv" and onnx.defs.has("CausalConvWithState", version):
+        # Native convolution needs no local function when its schema is available.
         assert not model.functions
         return
     assert model.functions
