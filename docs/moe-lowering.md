@@ -14,6 +14,8 @@ be exported. Unfused GGUF graphs can decode the whole bank, but their
 parity establish representation and semantics, not backend kernel fusion or
 memory use. Reject incompatible encodings, layouts, or routes rather than
 falling back to eager decode/repack or plain routed projections.
+The retired `pkg.nxrt::BlockQuantizedMoE` operator is rejected during
+optimization; compatible packed GGUF banks use the standard grouped path.
 
 ## Standard grouped dispatch (experimental opset 29)
 

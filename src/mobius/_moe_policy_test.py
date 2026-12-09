@@ -22,6 +22,29 @@ from mobius.integrations._weight_loading import apply_weights
 from mobius.integrations.gguf._builder import _reject_packed_routed_experts
 
 
+@pytest.mark.parametrize(("ep", "opset"), [("cpu", 24), ("onnx-standard", 29)])
+def test_optimize_rejects_retired_block_quantized_moe(ep, opset):
+    hidden = ir.Value(
+        name="hidden", shape=ir.Shape([2, 4]), type=ir.TensorType(ir.DataType.FLOAT)
+    )
+    retired = ir.node("BlockQuantizedMoE", inputs=[hidden], domain="pkg.nxrt")
+    graph = ir.Graph(
+        [hidden],
+        retired.outputs,
+        nodes=[retired],
+        opset_imports={"": opset, "pkg.nxrt": 1},
+    )
+    model = ir.Model(graph, ir_version=11)
+    with (
+        override_flags(experimental_opset29=opset == 29),
+        pytest.raises(
+            SparseMoEExportError, match=r"pkg\.nxrt::BlockQuantizedMoE is not an export route"
+        ),
+    ):
+        optimize_model(model, ep=ep)
+    assert list(graph) == [retired]
+
+
 @pytest.mark.parametrize("ep", ["default", "onnx-standard"])
 def test_plain_moe_rejects_before_expert_compute_without_opset29(ep):
     config = make_config(num_local_experts=4, num_experts_per_tok=2)
