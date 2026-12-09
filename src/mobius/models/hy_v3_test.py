@@ -12,7 +12,10 @@ import torch
 from onnxscript import nn
 
 from mobius import build_from_module
+from mobius._build_context import build_context
 from mobius._configs import HyV3Config, HyV3MtpConfig
+from mobius._execution_providers import ep_registry
+from mobius._flags import override_flags
 from mobius._optimizations import SymbolicShapeInferencePass
 from mobius._testing import create_test_builder, create_test_input
 from mobius._testing.ort_inference import OnnxModelSession
@@ -63,11 +66,23 @@ def _config(config_class=HyV3Config, **overrides):
 
 def test_hy_v3_builds_dense_prefix_and_full_attention_graph() -> None:
     config = _config()
-    package = CausalLMTask().build(HyV3CausalLMModel(config), config)
+    with (
+        override_flags(experimental_opset29=True),
+        build_context(ep_registry.require("onnx-standard")),
+    ):
+        package = CausalLMTask().build(HyV3CausalLMModel(config), config)
     model = package["model"]
     names = set(model.graph.initializers)
 
     assert sum(node.op_type == "Attention" for node in model.graph) == 2
+    grouped = [node for node in model.graph if node.op_type == "GroupedMatMul"]
+    assert len(grouped) == 3
+    gate_ids, up_ids, down_ids = (node.inputs[2] for node in grouped)
+    assert gate_ids is not None and gate_ids is up_ids
+    assert down_ids is not None
+    reshape = down_ids.producer()
+    assert reshape is not None and reshape.op_type == "Reshape"
+    assert reshape.inputs[0] is gate_ids
     assert "model.layers.0.mlp.gate_proj.weight" in names
     assert "model.layers.1.mlp.gate.weight" in names
     assert "model.layers.1.mlp.e_score_correction_bias" in names
@@ -137,7 +152,11 @@ def test_hy_v3_mtp_uses_exactly_one_independent_cache_layer() -> None:
         use_dedicated_embeddings=False,
         use_dedicated_lm_head=False,
     )
-    package = HyV3MtpTask().build(HyV3MtpModel(config), config)
+    with (
+        override_flags(experimental_opset29=True),
+        build_context(ep_registry.require("onnx-standard")),
+    ):
+        package = HyV3MtpTask().build(HyV3MtpModel(config), config)
     model = package["model"]
 
     assert [value.name for value in model.graph.inputs if "past_key_values" in value.name] == [
@@ -233,7 +252,10 @@ def test_hy_v3_reduced_precision_keeps_selection_bias_in_float32(
         overrides.update(use_dedicated_embeddings=False, use_dedicated_lm_head=False)
     config = _config(config_class, **overrides)
     module = HyV3CausalLMModel(config) if config_class is HyV3Config else HyV3MtpModel(config)
-    model = build_from_module(module, config, task=task)["model"]
+    with override_flags(experimental_opset29=True):
+        model = build_from_module(
+            module, config, task=task, execution_provider="onnx-standard"
+        )["model"]
     SymbolicShapeInferencePass()(model)
 
     bias_name = (

@@ -13,13 +13,117 @@ from typing import ClassVar
 import onnx_ir as ir
 from onnxscript import OpBuilder, nn
 
+from mobius._build_context import ep_capabilities, get_build_dtype, get_build_opset_version
 from mobius._configs import ArchitectureConfig, QuantizationConfig
+from mobius._moe_policy import require_grouped_moe, supports_native_moe, unsupported_moe
 from mobius._weight_utils import (
     QMoEQuantizationLayout,
     resolve_qmoe_quantization,
     supported_qmoe_quantization,
 )
-from mobius.components._mlp import MLP
+from mobius.components._common import Linear
+from mobius.components._mlp import FCMLP, MLP
+
+
+def grouped_linear(
+    op: OpBuilder,
+    experts: nn.ModuleList,
+    rows: ir.Value,
+    ids: ir.Value,
+    projection: str | None = None,
+) -> ir.Value:
+    """Project [tokens, input] into [tokens, routes, output] using selected IDs."""
+    require_grouped_moe()
+    linears: list[Linear] = []
+    for expert in experts:
+        linear = expert if projection is None else getattr(expert, projection, None)
+        if type(linear) is not Linear:
+            raise unsupported_moe(
+                "Grouped dispatch requires ordinary unquantized Linear projections."
+            )
+        linears.append(linear)
+    if not linears:
+        raise unsupported_moe("Grouped dispatch requires at least one expert.")
+    if len({linear.bias is not None for linear in linears}) != 1:
+        raise unsupported_moe(
+            f"Inconsistent bias presence in grouped {projection or 'Linear'}."
+        )
+    weights = []
+    biases = []
+    for expert, linear in zip(experts, linears, strict=True):
+        op.builder.push_module(expert.name or "expert", type(expert).__qualname__)
+        try:
+            if projection is not None:
+                op.builder.push_module(linear.name or projection, type(linear).__qualname__)
+            try:
+                for parameter in linear.parameters(recurse=False):
+                    parameter._realize(op.builder)  # pylint: disable=protected-access
+            finally:
+                if projection is not None:
+                    op.builder.pop_module()
+            weights.append(op.Unsqueeze(linear.weight, [0]))
+            if linear.bias is not None:
+                biases.append(op.Unsqueeze(linear.bias, [0]))
+        finally:
+            op.builder.pop_module()
+    output = op.GroupedMatMul(rows, op.Concat(*weights, axis=0), ids, transB=1)
+    if biases:
+        output = op.Add(output, op.Gather(op.Concat(*biases, axis=0), ids, axis=0))
+    return output
+
+
+def grouped_expert_slots(
+    op: OpBuilder,
+    experts: nn.ModuleList,
+    hidden: ir.Value,
+    selected: ir.Value,
+    top_k: int,
+) -> ir.Value:
+    """Evaluate only selected MLPs and return their outputs in router slot order."""
+    require_grouped_moe()
+    if not experts or any(type(expert) is not type(experts[0]) for expert in experts):
+        raise unsupported_moe("Grouped dispatch requires a uniform expert bank.")
+    expert = experts[0]
+    gated_activation = getattr(expert, "grouped_activation", None)
+    if type(expert) not in {MLP, FCMLP} and gated_activation is None:
+        raise unsupported_moe("The expert has no grouped activation implementation.")
+    rows = op.Reshape(hidden, op.Concat([-1], op.Shape(hidden, start=-1), axis=0))
+    ids = op.Reshape(selected, [-1, top_k])
+    if type(expert) is FCMLP:
+        activated = expert.act_fn(op, grouped_linear(op, experts, rows, ids, "up_proj"))
+    else:
+        gate = grouped_linear(op, experts, rows, ids, "gate_proj")
+        up = grouped_linear(op, experts, rows, ids, "up_proj")
+        if type(expert) is MLP:
+            activated = op.Mul(expert.act_fn(op, gate), up)
+        else:
+            assert gated_activation is not None
+            activated = gated_activation(op, gate, up)
+    # The down projection sees the same expert ID for each flattened route.
+    flat = op.Reshape(activated, op.Concat([-1], op.Shape(activated, start=-1), axis=0))
+    result = grouped_linear(op, experts, flat, op.Reshape(ids, [-1, 1]), "down_proj")
+    return op.Reshape(result, op.Concat([-1, top_k], op.Shape(result, start=-1), axis=0))
+
+
+def mix_expert_slots(
+    op: OpBuilder,
+    slots: ir.Value,
+    weights: ir.Value,
+    hidden: ir.Value,
+    top_k: int,
+    *,
+    fp32_weighting: bool = False,
+) -> ir.Value:
+    """Reduce routed slots and restore the input batch/sequence geometry."""
+    routing = op.Reshape(weights, [-1, top_k, 1])
+    weighted = (
+        op.CastLike(op.Mul(op.Cast(slots, to=ir.DataType.FLOAT), routing), slots)
+        if fp32_weighting
+        else op.Mul(slots, op.CastLike(routing, slots))
+    )
+    return op.Reshape(
+        op.ReduceSum(weighted, [1], keepdims=False), op.Shape(hidden), allowzero=1
+    )
 
 
 def _supported_qmoe_quantization(
@@ -432,19 +536,14 @@ class MoELayer(nn.Module):
 
     Two dispatch paths are selected at construction time:
 
-    - Loop-over-experts (default): each expert ``MLP`` processes all
-      tokens, then results are masked and weighted. Used when the model
-      is unquantized or the gate has no ``qmoe_routing`` hook.
+    - Standard `GroupedMatMul-29`: projects only the router's selected
+      experts, keeping their output in route-slot order until reduction.
     - Fused ``com.microsoft::QMoE`` (``experts=None``): used when the
       quantization config matches the native QMoE ABI
       (:func:`_supported_qmoe_quantization`) and the gate implements
       ``qmoe_routing``. Expert weights are packed into quantized
       ``fc1``/``fc2`` parameters instead of per-expert ``MLP`` modules.
 
-    The loop-over-experts path is the portable dense fallback representation:
-    it uses only standard ONNX operators, evaluates every expert for every
-    token, then masks and weights each contribution. It is a correctness oracle
-    and compatibility path, not the grouped-expert performance representation.
     """
 
     _qmoe_activation_type: ClassVar[str] = "swiglu"
@@ -503,14 +602,8 @@ class MoELayer(nn.Module):
             self.experts = None
             self._init_qmoe_parameters(expert_config)
         else:
-            # ``linear_class`` also drives the dense loop-over-experts
-            # fallback (e.g. when the quantization config doesn't match the
-            # native QMoE ABI). Without threading it here, this fallback
-            # path would silently lose quantization for every per-expert
-            # MLP even though the caller requested a quantized linear_class.
-            # ``expert_factory`` lets callers with a non-standard expert MLP
-            # (e.g. DeepSeek-V4's clipped-SwiGLU expert) reuse this dense
-            # fallback instead of duplicating the mask-and-sum loop below.
+            # Keep checkpoint parameter names and honor the requested layout.
+            # Grouped export explicitly rejects unsupported projection classes.
             factory = expert_factory or (lambda cfg, lc: MLP(cfg, linear_class=lc))
             self.experts = nn.ModuleList(
                 [factory(expert_config, linear_class) for _ in range(self.num_experts)]
@@ -574,9 +667,33 @@ class MoELayer(nn.Module):
     def _qmoe_forward(self, op: OpBuilder, hidden_states: ir.Value, *gate_args):
         quantization = self._qmoe_quantization
         assert quantization is not None
+        caps = ep_capabilities()
+        selected_qdq = caps.name == "onnx-standard" and get_build_opset_version() == 29
+        if not selected_qdq and (
+            quantization.has_int3 or not supports_native_moe(packed=True)
+        ):
+            raise unsupported_moe(
+                f"No qualified packed QMoE ABI on {caps.name!r}; "
+                "selected-expert INT4/INT3 QDQ requires experimental opset 29 on onnx-standard."
+            )
+        qualified_qdq = (
+            get_build_dtype() in {ir.DataType.FLOAT16, ir.DataType.BFLOAT16}
+            if quantization.has_int3
+            else quantization.fc1.bits == quantization.fc2.bits == 4
+            and get_build_dtype() in {ir.DataType.FLOAT, ir.DataType.FLOAT16}
+        )
+        if selected_qdq and (not qualified_qdq or self._qmoe_activation_type != "swiglu"):
+            raise unsupported_moe(
+                "Selected-expert SwiGLU QDQ requires affine INT4 (FLOAT/FLOAT16) or "
+                "a supported symmetric INT3 layout (FLOAT16/BFLOAT16)."
+            )
         router_probs, router_weights, normalize, output_scale = (
             _realize_gate_and_get_qmoe_routing(op, self.gate, hidden_states, *gate_args)
         )
+        if ep_capabilities().name == "cuda" and router_weights is not None:
+            if type(self.gate) is not SoftmaxTopKGate or not normalize:
+                raise unsupported_moe("CUDA QMoE does not honor explicit routing weights.")
+            router_weights = None
 
         router_probs = _flatten_to_2d(op, router_probs)
         if router_weights is not None:
@@ -586,7 +703,7 @@ class MoELayer(nn.Module):
         fc1_scales: ir.Value
         fc1_experts_zero_points: ir.Value | None
         if quantization.has_int3:
-            # The draft checkpoint adapter binds already-interleaved raw tensors.
+            # The INT3 checkpoint adapter binds already-interleaved raw tensors.
             fc1_experts_weights = self.fc1_experts_weights
             fc1_scales = self.fc1_scales
             fc1_experts_zero_points = self.fc1_experts_zero_points
@@ -658,15 +775,6 @@ class MoELayer(nn.Module):
             **activation_kwargs,
             **bit_width_kwargs,
         )
-        if quantization.has_int3:
-            node = result.producer()
-            assert node is not None
-            node.metadata_props["mobius.int3_qmoe.format"] = (
-                "draft-2026-10-08:row-local-lsb-first-uint8"
-            )
-            node.metadata_props["mobius.int3_qmoe.runtime_support"] = (
-                "unqualified; requires reviewed INT3 QMoE schema and kernels"
-            )
         if output_scale != 1.0:  # noqa: RUF069
             result = op.Mul(result, op.CastLike(output_scale, result))
         return result
@@ -674,103 +782,38 @@ class MoELayer(nn.Module):
     def forward(self, op: OpBuilder, hidden_states: ir.Value, *gate_args):
         if self.experts is None:
             return self._qmoe_forward(op, hidden_states, *gate_args)
+        return self._grouped_forward(op, hidden_states, *gate_args)
 
+    def _grouped_forward(
+        self, op: OpBuilder, hidden_states: ir.Value, *gate_args, fp32_weighting: bool = False
+    ):
+        require_grouped_moe()
+        experts = self.experts
+        assert experts is not None
         routing_weights, selected_experts = self.gate(op, hidden_states, *gate_args)
-
-        result = None
-        for expert_idx, expert in enumerate(self.experts):
-            expert_output = expert(op, hidden_states)
-            expert_id = op.Constant(value_int=expert_idx)
-            match = op.Equal(selected_experts, expert_id)
-            match_float = op.CastLike(match, routing_weights)
-            weighted = op.Mul(routing_weights, match_float)
-            weight = op.ReduceSum(weighted, [-1], keepdims=True)
-            contribution = op.Mul(expert_output, weight)
-            if result is None:
-                result = contribution
-            else:
-                result = op.Add(result, contribution)
-
-        return result
+        slots = grouped_expert_slots(op, experts, hidden_states, selected_experts, self.top_k)
+        return mix_expert_slots(
+            op,
+            slots,
+            routing_weights,
+            hidden_states,
+            self.top_k,
+            fp32_weighting=fp32_weighting,
+        )
 
 
 class GroupedMoELayer(MoELayer):
-    """Ordinary gated experts with unchanged routing and GroupedMatMul-29.
-
-    Keeps the loop representation's parameter names, but computes only selected
-    experts. Custom expert classes are rejected rather than approximated.
-    """
+    """Explicit grouped adapter retaining the source's qualified parameter names."""
 
     def __init__(self, source: MoELayer):
         nn.Module.__init__(self)
-        if source.experts is None or any(type(e) is not MLP for e in source.experts):
-            raise ValueError("GroupedMoELayer requires ordinary unquantized MLP experts.")
-        for name in ("gate_proj", "up_proj", "down_proj"):
-            bias_presence = {getattr(e, name).bias is not None for e in source.experts}
-            if len(bias_presence) != 1:
-                raise ValueError(
-                    f"GroupedMoELayer requires consistent {name} bias presence across experts."
-                )
         self.num_experts = source.num_experts
         self.top_k = source.top_k
         self.gate = source.gate
         self.experts = source.experts
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value, *gate_args):
-        routing_weights, selected_experts = self.gate(op, hidden_states, *gate_args)
-        # Calls realize each child in its original scope. Unused loop nodes are
-        # removed by the normal exporter; only these qualified weights survive.
-        experts = self.experts
-        if experts is None or not isinstance(experts[0], MLP):
-            raise ValueError("GroupedMoELayer requires ordinary MLP experts.")
-        banks: dict[str, list] = {name: [] for name in ("gate_proj", "up_proj", "down_proj")}
-        biases: dict[str, list] = {name: [] for name in banks}
-        for expert in experts:
-            op.builder.push_module(expert.name or "expert", type(expert).__qualname__)
-            try:
-                for name in banks:
-                    projection = getattr(expert, name)
-                    op.builder.push_module(
-                        projection.name or name, type(projection).__qualname__
-                    )
-                    try:
-                        for parameter in projection.parameters(recurse=False):
-                            parameter._realize(op.builder)  # pylint: disable=protected-access
-                    finally:
-                        op.builder.pop_module()
-                    banks[name].append(op.Unsqueeze(projection.weight, [0]))
-                    if projection.bias is not None:
-                        biases[name].append(op.Unsqueeze(projection.bias, [0]))
-            finally:
-                op.builder.pop_module()
-        weights = {name: op.Concat(*bank, axis=0) for name, bank in banks.items()}
-        bias_banks = {
-            name: op.Concat(*bank, axis=0) if bank else None for name, bank in biases.items()
-        }
-        width = op.Shape(hidden_states, start=-1)
-        flat = op.Reshape(hidden_states, op.Concat([-1], width, axis=0))
-        ids = op.Reshape(selected_experts, [-1, self.top_k])
-        gate = op.GroupedMatMul(flat, weights["gate_proj"], ids, transB=1)
-        up = op.GroupedMatMul(flat, weights["up_proj"], ids, transB=1)
-        if bias_banks["gate_proj"] is not None:
-            gate = op.Add(gate, op.Gather(bias_banks["gate_proj"], ids, axis=0))
-        if bias_banks["up_proj"] is not None:
-            up = op.Add(up, op.Gather(bias_banks["up_proj"], ids, axis=0))
-        activated = experts[0].act_fn(op, gate)
-        selected_hidden = op.Mul(activated, up)
-        expert_width = op.Shape(selected_hidden, start=-1)
-        selected_flat = op.Reshape(selected_hidden, op.Concat([-1], expert_width, axis=0))
-        projected = op.GroupedMatMul(
-            selected_flat, weights["down_proj"], op.Reshape(ids, [-1, 1]), transB=1
-        )
-        projected = op.Reshape(
-            projected, op.Concat([-1, self.top_k], width, axis=0)
-        )  # (tokens, top_k, hidden)
-        if bias_banks["down_proj"] is not None:
-            projected = op.Add(projected, op.Gather(bias_banks["down_proj"], ids, axis=0))
-        routing = op.Reshape(routing_weights, [-1, self.top_k, 1])
-        combined = op.ReduceSum(op.Mul(projected, routing), [1], keepdims=False)
-        return op.Reshape(combined, op.Shape(hidden_states))
+        return self._grouped_forward(op, hidden_states, *gate_args)
 
 
 class GroupedGatedSharedMoELayer(GroupedMoELayer):

@@ -30,12 +30,13 @@ HuggingFace reference: ``NemotronHForCausalLM``.
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING
 
+import onnx_ir as ir
 import torch
 from onnxscript import OpBuilder, nn
 
 from mobius._configs import NemotronHConfig
+from mobius._moe_policy import require_grouped_moe
 from mobius._weight_utils import tie_word_embeddings
 from mobius.components import (
     FCMLP,
@@ -45,10 +46,8 @@ from mobius.components import (
     Mamba2Block,
     RMSNorm,
     create_padding_mask,
+    grouped_expert_slots,
 )
-
-if TYPE_CHECKING:
-    import onnx_ir as ir
 
 # ---------------------------------------------------------------------------
 # Decoder layers
@@ -240,14 +239,14 @@ class NemotronHMoEGate(nn.Module):
         # in NemotronHTopkRouter.forward and never casts back.
         hidden_states = op.Cast(hidden_states, to=1)  # FLOAT32
 
-        weight_t = op.Transpose(self.weight, perm=[1, 0])
+        weight_t = op.Transpose(op.CastLike(self.weight, hidden_states), perm=[1, 0])
         router_logits = op.MatMul(hidden_states, weight_t)
 
         # Sigmoid probabilities (these become the final routing weights)
         probs = op.Sigmoid(router_logits)
 
         # Add correction bias for expert selection only
-        choice_scores = op.Add(probs, self.e_score_correction_bias)
+        choice_scores = op.Add(probs, op.CastLike(self.e_score_correction_bias, probs))
 
         # Select top-k experts based on biased scores
         k = op.Constant(value_ints=[self.top_k])
@@ -262,9 +261,7 @@ class NemotronHMoEGate(nn.Module):
         if self.routed_scaling_factor != 1.0:  # noqa: RUF069
             routing_weights = op.Mul(routing_weights, self.routed_scaling_factor)
 
-        # Keep routing_weights in float32 (matching HF which never casts back).
-        # The expert dispatch multiplies these with expert outputs, and ONNX
-        # type promotion handles the mixed-dtype matmul naturally.
+        # Keep routing weights in float32 for the expert accumulation.
         return routing_weights, selected_experts
 
 
@@ -354,41 +351,21 @@ class NemotronHMoEBlock(nn.Module):
             )
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value):
-        residual = hidden_states
-
-        # Gate routes on original hidden states
-        routing_weights, selected_experts = self.gate(op, hidden_states)
-
-        # Optional latent projection before expert dispatch
+        require_grouped_moe()
+        weights, selected = self.gate(op, hidden_states)
+        routed_input = (
+            self.fc1_latent_proj(op, hidden_states) if self._has_latent else hidden_states
+        )
+        top_k = self.gate.top_k
+        slots = grouped_expert_slots(op, self.experts, routed_input, selected, top_k)
+        weighted = op.Mul(
+            op.Cast(slots, to=ir.DataType.FLOAT), op.Reshape(weights, [-1, top_k, 1])
+        )
+        routed = op.CastLike(op.ReduceSum(weighted, [1], keepdims=False), routed_input)
+        routed = op.Reshape(routed, op.Shape(routed_input), allowzero=1)
         if self._has_latent:
-            hidden_states = self.fc1_latent_proj(op, hidden_states)
-
-        # Loop-over-experts dispatch: each expert processes all tokens,
-        # then results are masked and weighted by routing weights
-        result = None
-        for expert_idx, expert in enumerate(self.experts):
-            expert_output = expert(op, hidden_states)
-            expert_id = op.Constant(value_int=expert_idx)
-            # match: True where this expert was selected
-            match = op.Equal(selected_experts, expert_id)
-            match_float = op.CastLike(match, routing_weights)
-            weighted = op.Mul(routing_weights, match_float)
-            # Sum matched routing weights across top_k dim → per-token weight
-            weight = op.ReduceSum(weighted, [-1], keepdims=True)
-            contribution = op.Mul(expert_output, weight)
-            if result is None:
-                result = contribution
-            else:
-                result = op.Add(result, contribution)
-
-        # Optional latent projection back to hidden_size
-        if self._has_latent:
-            result = self.fc2_latent_proj(op, result)
-
-        # Add shared expert output (operates on original hidden states)
-        shared_output = self.shared_experts(op, residual)
-        result = op.Add(result, shared_output)
-        return result
+            routed = self.fc2_latent_proj(op, routed)
+        return op.Add(routed, self.shared_experts(op, hidden_states))
 
 
 class NemotronHMoELayer(nn.Module):

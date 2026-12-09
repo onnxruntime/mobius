@@ -37,7 +37,6 @@ from mobius.functions import (
     matmul_nbits,
     moe,
     packed_multi_head_attention,
-    qmoe,
     register_function_bodies,
     skip_layer_normalization,
     skip_simplified_layer_normalization,
@@ -149,15 +148,13 @@ def test_qnn_capabilities_select_experimental_build_opset(enabled):
         )
 
 
-def test_qnn_raw_int4_qmoe_registration_and_public_inlining():
-    # Construction only: this does not assert QNN runtime opset-29 support.
+def test_qnn_raw_int4_qmoe_is_rejected_without_decoding():
     caps = ep_registry.require("qnn")
     with build_context(caps):
         model = quantized_model(opset=get_build_opset_version())
-    optimize_model(model, ep="qnn")
-    assert model.graph.opset_imports[""] == 29
-    assert sum(node.op_type == "GroupedMatMul" for node in model.graph) == 2
-    assert not any(node.op_type in {"MoE", "QMoE"} for node in model.graph.all_nodes())
+    with pytest.raises(NotImplementedError, match="Selected-expert INT4/INT3 QDQ"):
+        optimize_model(model, ep="qnn")
+    assert next(iter(model.graph)).op_type == "QMoE"
     assert not any(fn.name in {"MoE", "QMoE"} for fn in model.functions.values())
 
 
@@ -175,7 +172,7 @@ def test_ordinary_registry_resolves_core_import_aliases(imports):
     assert dict(model.graph.opset_imports) == imports
 
 
-@pytest.mark.parametrize("make_model", [float_model, quantized_model])
+@pytest.mark.parametrize("make_model", [float_model])
 @pytest.mark.parametrize("scope", ["model", "function", "both", "matching"])
 def test_core_alias_roots_register_and_publicly_inline(make_model, scope):
     model = make_model()
@@ -206,7 +203,7 @@ def test_core_alias_roots_register_and_publicly_inline(make_model, scope):
     assert not any(node.op_type in {"MoE", "QMoE"} for node in target_graph)
 
 
-@pytest.mark.parametrize("make_model", [float_model, quantized_model])
+@pytest.mark.parametrize("make_model", [float_model])
 @pytest.mark.parametrize("matching", [False, True])
 def test_owned_specialization_accepts_core_alias_imports(make_model, matching):
     model = make_model()
@@ -227,7 +224,7 @@ def test_owned_specialization_accepts_core_alias_imports(make_model, matching):
     assert dict(function.opset_imports) == imports
 
 
-@pytest.mark.parametrize("make_model", [float_model, quantized_model])
+@pytest.mark.parametrize("make_model", [float_model])
 @pytest.mark.parametrize("scope", ["model", "function", "destination", "source"])
 @pytest.mark.parametrize("conflict", [False, True])
 def test_core_alias_conflicts_and_scope_mismatches_are_atomic(
@@ -335,7 +332,7 @@ def test_public_inliner_rejects_both_import_mismatch_directions(
         assert next(iter(graph)).domain == ""
 
 
-@pytest.mark.parametrize("make_model", [float_model, quantized_model])
+@pytest.mark.parametrize("make_model", [float_model])
 def test_24_target_rejection_is_atomic_without_schema_requirement(make_model):
     model = make_model(opset=24)
     node = next(iter(model.graph))
@@ -461,7 +458,6 @@ def test_inline_function_count_bound_allows_leaf_first_chains(depth):
     "make_model,validate,factory",
     [
         (float_model, validate_moe, moe),
-        (quantized_model, validate_qmoe, qmoe),
     ],
 )
 @pytest.mark.parametrize("dtype", [ir.DataType.FLOAT, ir.DataType.FLOAT16])
@@ -516,27 +512,33 @@ def test_silu_uses_standard_swish():
 def test_native_capable_optimizer_does_not_validate_restricted_fallback_abi(
     make_model, enabled
 ):
-    model = make_model(opset=24, dtype=ir.DataType.BFLOAT16)
+    model = make_model(opset=24, dtype=ir.DataType.FLOAT16)
     node = next(iter(model.graph))
     node.attributes["activation_type"] = ir.AttrString("activation_type", "geglu")
     if node.op_type == "QMoE":
         node.attributes["quant_type"] = ir.AttrString("quant_type", "fp4")
+        node.replace_input_with(14, None)
     inputs, attributes = tuple(node.inputs), dict(node.attributes)
     with override_flags(experimental_opset29=enabled):
-        optimize_model(model, ep="cpu")
+        optimize_model(model, ep="cuda", dtype=ir.DataType.FLOAT16)
     assert node.graph is model.graph and node.overload == ""
-    assert tuple(node.inputs) == inputs and dict(node.attributes) == attributes
+    assert tuple(node.inputs) == inputs[: len(node.inputs)]
+    assert all(value is None for value in inputs[len(node.inputs) :])
+    assert dict(node.attributes) == attributes
     assert model.graph.opset_imports[""] == 24
     assert not any(fn.name in {"MoE", "QMoE"} for fn in model.functions.values())
 
 
 @pytest.mark.parametrize("make_model", [float_model, quantized_model])
-def test_flag_off_fallback_ep_keeps_native_calls(make_model):
+def test_flag_off_unsupported_ep_rejects_native_calls(make_model):
     model = make_model(opset=24)
     node = next(iter(model.graph))
     inputs, attributes = tuple(node.inputs), dict(node.attributes)
     assert not ep_registry.require("qnn").supports_fused_moe
-    with override_flags(experimental_opset29=False):
+    with (
+        override_flags(experimental_opset29=False),
+        pytest.raises(NotImplementedError, match="cannot execute native"),
+    ):
         optimize_model(model, ep="qnn")
     assert node.graph is model.graph and node.overload == ""
     assert tuple(node.inputs) == inputs and dict(node.attributes) == attributes
@@ -544,7 +546,7 @@ def test_flag_off_fallback_ep_keeps_native_calls(make_model):
     assert not any(fn.name in {"MoE", "QMoE"} for fn in model.functions.values())
 
 
-@pytest.mark.parametrize("make_model", [float_model, quantized_model])
+@pytest.mark.parametrize("make_model", [float_model])
 @pytest.mark.parametrize(
     "failure,message",
     [
@@ -616,7 +618,6 @@ def test_all_targets_validated_before_schema_or_body_construction(
     "make_model,validate,factory,arity",
     [
         (float_model, validate_moe, moe, 8),
-        (quantized_model, validate_qmoe, qmoe, 15),
     ],
 )
 def test_factory_formals_and_complete_config_identity(make_model, validate, factory, arity):
@@ -645,7 +646,7 @@ def test_factory_formals_and_complete_config_identity(make_model, validate, fact
     )
 
 
-@pytest.mark.parametrize("make_model", [float_model, quantized_model])
+@pytest.mark.parametrize("make_model", [float_model])
 def test_mixed_configs_masks_and_ownership_collisions_are_atomic(make_model):
     model = make_model()
     first = next(iter(model.graph))
@@ -680,7 +681,7 @@ def test_mixed_configs_masks_and_ownership_collisions_are_atomic(make_model):
     assert first.overload == second.overload == ""
 
 
-@pytest.mark.parametrize("make_model", [float_model, quantized_model])
+@pytest.mark.parametrize("make_model", [float_model])
 def test_containing_function24_rejected_even_with_child29_hint(make_model):
     inner = make_model().graph
     inner.inputs.extend(inner.initializers.values())
@@ -861,7 +862,7 @@ def test_passthrough_shared_upstream_keeps_separate_output_boundaries():
         assert output.doc_string == f"docs{i}" and output.metadata_props["label"] == str(i)
 
 
-@pytest.mark.parametrize("make_model", [float_model, quantized_model])
+@pytest.mark.parametrize("make_model", [float_model])
 def test_registered_not_inlined_save_load_reregister_is_stable(make_model, tmp_path):
     model = make_model(clipped=True)
     register_function_bodies(model, moe_fallback=True)
@@ -921,9 +922,8 @@ def test_unnamed_call_output_documentation_survives_inline_boundary():
 @pytest.mark.parametrize(
     "gate_type", [TopKGate, SoftmaxTopKGate, SigmoidTopKGate, SparseMixerGate]
 )
-def test_generic_dense_gate_dispatch_is_unchanged_under_flag(gate_type):
-    signatures = []
-    for enabled in (False, True):
+def test_generic_gate_dispatch_uses_grouped_matmul(gate_type):
+    for enabled in (True,):
         config = make_config(
             hidden_size=16, intermediate_size=32, num_local_experts=3, num_experts_per_tok=2
         )
@@ -936,36 +936,27 @@ def test_generic_dense_gate_dispatch_is_unchanged_under_flag(gate_type):
             hidden = create_test_input(builder, "hidden", [2, 3, 16])
             output = MoELayer(config, gate=gate)(builder.op, hidden)
             graph.outputs.append(output)
-        signatures.append([node.op_identifier() for node in graph.all_nodes()])
-        assert not any(node.op_type in {"MoE", "QMoE", "GroupedMatMul"} for node in graph)
-    assert signatures[0] == signatures[1]
+        assert sum(node.op_type == "GroupedMatMul" for node in graph) == 3
 
 
-def test_qwen4_probability_dispatch_is_not_replaced_or_softmaxed_again():
+def test_qwen4_grouped_dispatch_softmaxes_logits_once():
     from mobius.models.qwen4_exp import Qwen4ExpExperts
     from mobius.models.qwen4_exp_test import _config
 
-    for enabled in (False, True):
-        config = _config()
-        with (
-            override_flags(experimental_opset29=enabled),
-            build_context(ep_registry.require("onnx-standard")),
-        ):
-            graph, builder = _make_graph()
-            hidden = create_test_input(builder, "hidden", [2, 3, 16])
-            probabilities = create_test_input(builder, "probabilities", [2, 3, 2])
-            output = Qwen4ExpExperts(config)(builder.op, hidden, probabilities)
-            graph.outputs.append(output)
-        assert any(
-            (node.domain, node.op_type) == ("", "GroupedMatMul" if enabled else "Scan")
-            for node in graph
-        )
-        if enabled:
-            assert sum(node.op_type == "GroupedMatMul" for node in graph) == 2
-            assert not any(node.op_type == "Scan" for node in graph)
-        assert not any(
-            node.op_type in {"MoE", "QMoE", "Softmax"} for node in graph.all_nodes()
-        )
+    config = _config()
+    with (
+        override_flags(experimental_opset29=True),
+        build_context(ep_registry.require("onnx-standard")),
+    ):
+        graph, builder = _make_graph()
+        hidden = create_test_input(builder, "hidden", [2, 3, 16])
+        logits = create_test_input(builder, "logits", [2, 3, 2])
+        output = Qwen4ExpExperts(config)(builder.op, hidden, logits)
+        graph.outputs.append(output)
+    nodes = list(graph.all_nodes())
+    assert sum((node.domain, node.op_type) == ("", "GroupedMatMul") for node in nodes) == 2
+    assert sum((node.domain, node.op_type) == ("", "Softmax") for node in nodes) == 1
+    assert not any(node.op_type in {"Scan", "MoE", "QMoE"} for node in nodes)
 
 
 @pytest.mark.parametrize("model_type", ["plamo2", "kimi_linear", "kimi_k3"])
@@ -984,6 +975,12 @@ def test_direct_task_registrations_construct29_bodies(model_type):
         from mobius.tasks import KimiK3CausalLMTask as Task
 
     config = _config()
+    if model_type == "kimi_linear":
+        config = dataclasses.replace(config, first_k_dense_replace=config.num_hidden_layers)
+    elif model_type == "kimi_k3":
+        config = dataclasses.replace(
+            config, num_hidden_layers=1, layer_types=["kimi_k3_attention"]
+        )
     with build_context(ep_registry.require("onnx-standard")):
         model = Task().build(Module(config), config)["model"]
     assert model.graph.opset_imports[""] == 29
@@ -1038,7 +1035,7 @@ def test_extended_qmoe_slots_are_rejected_even_when_empty():
         attributes=original.attributes,
     )
     model.graph.insert_before(original, extended)
-    with pytest.raises(ValueError, match="extended ABI"):
+    with pytest.raises(NotImplementedError, match="selected-expert QDQ registration"):
         register_function_bodies(model, moe_fallback=True)
     assert not model.functions
     assert original.overload == extended.overload == ""

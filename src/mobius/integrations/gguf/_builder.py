@@ -41,6 +41,7 @@ from huggingface_hub import (
 from huggingface_hub.utils import build_hf_headers
 
 from mobius._model_package import ModelPackage
+from mobius._moe_policy import unsupported_moe
 from mobius.integrations.gguf._arch_registry import (
     MMPROJ_ARCHITECTURE,
     arch_names_with,
@@ -270,195 +271,32 @@ def _raise_for_sharded_gguf(
     )
 
 
-class SparseMoEExportError(NotImplementedError):
-    """Routed MoE experts would execute an all-expert dense fallback.
-
-    This includes native ``pkg.nxrt::BlockQuantizedMatMul`` experts without
-    sparse fusion and modules without an exact standard grouped lowering.
-    Computing every expert for every token requires explicit opt-in; standard
-    ``GroupedMatMul`` selected-expert dispatch does not.
-    """
+def _is_routed_expert_weight(name: str, target: str = "") -> bool:
+    return name.endswith(".weight") and (
+        re.search(r"\.ffn_(gate_up|gate|up|down)_(exps|chexps)\.weight$", name) is not None
+        or ".experts." in target
+        or ".chunk_experts." in target
+    )
 
 
-def _routed_dense_block_expert_paths(module) -> list[str]:
-    """Return module paths of routed experts lowered as native block linears.
-
-    A routed expert is a :class:`BlockQuantizedLinear` whose qualified name
-    contains a ``.moe.experts.`` (or bare ``.experts.``) segment but is *not* a
-    ``shared_expert``. These are the modules that, absent a sparse top-k MoE
-    fusion, force a dense loop over all experts.
-    """
-    from mobius.components import BlockQuantizedLinear
-
-    paths: list[str] = []
-    for name, mod in module.named_modules():
-        if not isinstance(mod, BlockQuantizedLinear):
+def _reject_packed_routed_experts(source, *, tensor_names=None, name_mapper=None) -> None:
+    """Check storage descriptors before any GGUF expert bank is loaded."""
+    for name in source.tensor_names if tensor_names is None else tensor_names:
+        if not name.endswith(".weight"):
             continue
-        if "shared_expert" in name:
+        if not _is_routed_expert_weight(name) and (
+            name_mapper is None
+            or not _is_routed_expert_weight(name, name_mapper(name, source.architecture) or "")
+        ):
             continue
-        if ".experts." not in name:
-            continue
-        paths.append(name)
-    return paths
-
-
-def _assert_sparse_moe_capability(module, config, *, source: str, allow_dense: bool) -> None:
-    """Fail closed when routed IQ-block experts have no sparse MoE fusion.
-
-    The int4 ``MatMulNBits`` dense-fallback → ``com.microsoft::QMoE`` rewrite is
-    the only sparse MoE path today; native IQ/MXFP4 block experts stay as
-    per-expert ``BlockQuantizedMatMul`` nodes. Exporting those yields a graph
-    that evaluates every expert for every token. Warn when dense fallback is
-    allowed; reject by default.
-    """
-    num_experts = int(getattr(config, "num_local_experts", 0) or 0)
-    if num_experts <= 0:
-        return
-    dense_paths = _routed_dense_block_expert_paths(module)
-    if not dense_paths:
-        return
-
-    example = ", ".join(sorted(dense_paths)[:3])
-    detail = (
-        f"{len(dense_paths)} routed expert projections (e.g. {example}) in "
-        f"{source!r} lower to per-expert native BlockQuantizedMatMul nodes."
-    )
-    if allow_dense:
-        logger.warning(
-            "allow_dense_moe: exporting %d routed MoE expert(s) as independent "
-            "BlockQuantizedMatMul nodes for %s. This recomputes EVERY expert for "
-            "every token (dense-all-expert compute); it is NOT a performance path "
-            "and makes no throughput claim. %s",
-            len(dense_paths),
-            source,
-            detail,
-        )
-        return
-
-    raise SparseMoEExportError(
-        "Sparse-MoE export blocker: "
-        f"{detail} No sparse top-k BlockQuantizedMoE fusion exists for these "
-        "block formats — only int4 MatMulNBits experts are fused into "
-        "com.microsoft::QMoE. Exporting anyway would build a dense-all-expert "
-        "graph (every expert evaluated for every token) with no performance "
-        "guarantee, so the build fails closed by default. To allow the dense "
-        "fallback, re-run with allow_dense_moe=True (or set "
-        "MOBIUS_ALLOW_DENSE_MOE_EXPERTS=1); this makes no throughput claim. "
-        "The supported fix is a sparse IQ-block BlockQuantizedMoE fusion "
-        "(top-k gather over native-block expert weights)."
-    )
-
-
-def _assert_grouped_moe_capability(module, *, source: str, allow_dense: bool) -> None:
-    """Reject remaining all-expert modules, not selected-expert grouped dispatch."""
-    from onnxscript import nn
-
-    from mobius.components import GroupedMoELayer
-
-    dense_paths = [
-        name
-        for name, child in module.named_modules()
-        if not isinstance(child, GroupedMoELayer)
-        and isinstance(getattr(child, "experts", None), nn.ModuleList)
-    ]
-    if not dense_paths:
-        return
-    detail = (
-        f"GGUF {source!r} retains all-expert MoE execution at {dense_paths} after "
-        "opset-29 grouped replacement. These modules evaluate every expert for "
-        "every token; they are not GroupedMatMul selected-expert dispatch."
-    )
-    if allow_dense:
-        logger.warning("allow_dense_moe: %s No throughput claim is made.", detail)
-        return
-    raise SparseMoEExportError(
-        f"{detail} Add an exact grouped lowering, or explicitly opt in to the "
-        "inefficient fallback with allow_dense_moe=True for correctness study."
-    )
-
-
-def _fuse_native_block_moe(pkg, *, allow_dense: bool) -> int:
-    """Collapse routed native-block expert storms into sparse ``BlockQuantizedMoE``.
-
-    Runs on the final, fully-weighted graph so the fusion can stack each layer's
-    per-expert native blocks byte-for-byte into one expert-major bank. Every
-    candidate layer is validated before any node is emitted, so an unfusable
-    layer (per-expert bias, ragged/incomplete group, ...) raises
-    :class:`SparseMoEExportError` atomically with the graph untouched, unless
-    ``allow_dense`` downgrades it to a warning + dense keep.
-
-    A layer that mixes native formats across its fc1/fc2/fc3 banks (GLM-5.2
-    UD-IQ1) can only be expressed with the ``block_layout_version=2``
-    per-projection ABI, which no shipped onnx-genai runtime executes yet. The
-    production builder therefore never enables v2: such layers retain their
-    dense graph only with explicit opt-in, or typed-reject by default, rather
-    than emit an unrunnable node. There is no environment or CLI opt-in for v2;
-    it stays a schema-construction test path until a
-    real typed runtime-capability handshake exists.
-    """
-    # Imported lazily: the generic rewrite lives in the rewrite_rules package and
-    # must not be pulled into the GGUF import graph at module load time.
-    from mobius.rewrite_rules import fuse_block_quantized_moe
-
-    fused = 0
-    for model in pkg.values():
-        # No ``_allow_perproj_v2_schema`` argument: the production authority path
-        # never emits an unsupported mixed-format v2 node.
-        fused += fuse_block_quantized_moe(model, allow_dense_moe=allow_dense)
-    return fused
-
-
-def _routed_dense_block_matmul_nodes(model) -> list:
-    """Routed per-expert ``BlockQuantizedMatMul`` nodes surviving in a graph.
-
-    A routed expert projection is a ``pkg.nxrt::BlockQuantizedMatMul`` whose
-    packed-weight initializer path carries an ``.experts.`` segment and is not a
-    ``shared_expert``. After :func:`_fuse_native_block_moe` runs, any that remain
-    are an un-collapsed dense-all-expert storm.
-    """
-    hits = []
-    for node in model.graph:
-        if node.op_type != "BlockQuantizedMatMul":
-            continue
-        weight = node.inputs[1] if len(node.inputs) > 1 else None
-        name = getattr(weight, "name", None) or ""
-        if ".experts." in name and "shared_expert" not in name:
-            hits.append(node)
-    return hits
-
-
-def _assert_sparse_moe_graph(pkg, *, source: str, allow_dense: bool) -> None:
-    """Sparse-MoE honesty gate over the final (post-fusion) graph state.
-
-    :func:`_fuse_native_block_moe` already fails closed with a precise reason for
-    every routed native-block storm it recognises. This backstop catches any
-    routed per-expert ``BlockQuantizedMatMul`` storm that survived fusion (e.g. a
-    dispatch shape the rewrite did not recognise): shipping it silently would be
-    a dense-all-expert graph with no throughput guarantee. Warn even when the
-    fusion did not recognize the layer, or reject without explicit dense opt-in.
-    """
-    storm = [n for model in pkg.values() for n in _routed_dense_block_matmul_nodes(model)]
-    if not storm:
-        return
-    if allow_dense:
-        logger.warning(
-            "Retaining %d per-expert BlockQuantizedMatMul projections in %s after "
-            "sparse fusion. Every routed expert may run for every token; no "
-            "throughput claim is made. Inspect the final graph before deployment.",
-            len(storm),
-            source,
-        )
-        return
-    raise SparseMoEExportError(
-        "Sparse-MoE export blocker: "
-        f"{len(storm)} routed expert projection(s) in {source!r} remain as "
-        "per-expert pkg.nxrt::BlockQuantizedMatMul nodes after native-block MoE "
-        "fusion (no sparse top-k BlockQuantizedMoE was applied). Exporting anyway "
-        "would build a dense-all-expert graph (every expert evaluated for every "
-        "token) with no performance guarantee, so the build fails closed by default. "
-        "To allow the dense fallback, re-run with allow_dense_moe=True (or set "
-        "MOBIUS_ALLOW_DENSE_MOE_EXPERTS=1); this makes no throughput claim."
-    )
+        storage = source.get_tensor_type(name).name
+        if storage not in {"F32", "F16", "BF16", "F64"}:
+            raise unsupported_moe(
+                f"GGUF routed expert tensor {name!r} uses {storage}, which has no "
+                "native packed QMoE binding. Export original bytes with "
+                "keep_quantized=True, experimental_opset29=True, and "
+                "execution_provider='onnx-standard' for supported grouped layouts."
+            )
 
 
 def _preflight_hf_gguf(api: HfApi, repo_id: str, filename: str) -> None:
@@ -6781,7 +6619,6 @@ def build_from_gguf(
     image_token_id: int | None = None,
     static_cache: bool = False,
     max_seq_len: int | None = None,
-    allow_dense_moe: bool | None = None,
     reuse_gguf_weights: bool = False,
     target_config: str | Path | Mapping[str, object] | None = None,
     output_layer_indices: Sequence[int] | None = None,
@@ -6850,15 +6687,6 @@ def build_from_gguf(
         max_seq_len: Maximum sequence length for the static cache buffers.
             Only used when ``static_cache=True``. Defaults to the model's
             ``max_position_embeddings``.
-        allow_dense_moe: Opt in to exporting routed MoE experts that have no
-            sparse top-k fusion (they lower to per-expert native
-            ``BlockQuantizedMatMul`` nodes, i.e. dense-all-expert compute with
-            no performance guarantee). When ``None`` (default), the value of
-            the ``allow_dense_moe_experts`` flag is used, which defaults to
-            ``False``. An all-expert fallback requires explicit ``True`` and
-            emits a warning without a throughput claim. Standard opset-29
-            grouped top-k dispatch does not require this opt-in, even when
-            its packed weights are decoded as a full bank.
         reuse_gguf_weights: Reuse compatible tensor payloads directly from the
             original GGUF via ONNX external-data ranges. The GGUF must be a real
             file in the final flat output directory. Converted tensors are
@@ -6890,8 +6718,6 @@ def build_from_gguf(
     # build_from_gguf as the single public entry point (text-only or multimodal).
     from mobius._flags import flags
 
-    if allow_dense_moe is None:
-        allow_dense_moe = flags.allow_dense_moe_experts
     lossless_packed = flags.experimental_opset29 and keep_quantized
     if mmproj is not None:
         if reuse_gguf_weights:
@@ -6912,7 +6738,6 @@ def build_from_gguf(
                 dtype=dtype,
                 execution_provider=execution_provider,
                 image_token_id=image_token_id,
-                allow_dense_moe=allow_dense_moe,
                 text_source=_gguf_model,
             )
         else:
@@ -7068,6 +6893,8 @@ def build_from_gguf(
         source=str(gguf_path),
         keep_quantized=keep_quantized,
     )
+    if not lossless_packed:
+        _reject_packed_routed_experts(gguf_model)
     if lossless_packed:
         reuse_gguf_weights = False
     if reuse_gguf_weights and isinstance(gguf_model, GgufShardSet):
@@ -7546,12 +7373,6 @@ def build_from_gguf(
             dequantize_float_linear_types=float_linear_dequantization_types,
         )
         _replace_native_block_linears(module, gguf_model, gguf_arch)
-        # The sparse-MoE honesty gate runs post-export on the final graph state
-        # (see step 9b): routed native-block experts are first collapsed into a
-        # sparse top-k pkg.nxrt::BlockQuantizedMoE by fuse_block_quantized_moe,
-        # then the gate fails closed if any per-expert dense storm survives.
-        # Enforcing here (pre-export, module level) would reject the very layers
-        # the fusion can now collapse, so the authority moved to the graph.
     quantization_report = _preflight_quantization_report(
         gguf_model,
         gguf_arch,
@@ -7602,17 +7423,11 @@ def build_from_gguf(
             execution_provider=execution_provider,
             on_preflight=combine_mtp_report,
             lossless_packed=lossless_packed,
-            allow_dense_moe=allow_dense_moe,
         )
         if not mtp_preflight_received:
             warning = quantization_report.warning_message()
             if warning is not None:
                 logger.warning("%s", warning)
-    if lossless_packed:
-        _replace_grouped_moe_layers(module)
-        _assert_grouped_moe_capability(
-            module, source=str(gguf_path), allow_dense=allow_dense_moe
-        )
     effective_norms = False
     original_decay_paths: frozenset[str] = frozenset()
     if lossless_packed:
@@ -7643,6 +7458,17 @@ def build_from_gguf(
             from mobius.integrations.gguf._qwen4_moe import qwen4_backbone_mapper
 
             name_mapper = qwen4_backbone_mapper(config)
+        elif mtp_block_indices:
+            from mobius.integrations.gguf._tensor_mapping import map_gguf_to_hf_names
+
+            mtp_prefixes = tuple(f"blk.{index}." for index in mtp_block_indices)
+
+            def backbone_mapper(name: str, architecture: str) -> str | None:
+                if name.startswith(mtp_prefixes):
+                    return None
+                return map_gguf_to_hf_names(name, architecture)
+
+            name_mapper = backbone_mapper
         bind_packed_weights(
             pkg,
             gguf_model,
@@ -7746,16 +7572,6 @@ def build_from_gguf(
             if id(tensor) in reuse_candidates_by_id
         }
         attach_reused_initializers(pkg, gguf_path, final_candidates, gguf_model)
-
-    # 9b. Sparse-MoE fusion + honesty gate (final graph state).
-    # Now that every native block carries its real packed bytes, collapse the
-    # routed per-expert BlockQuantizedMatMul storm into one sparse top-k
-    # pkg.nxrt::BlockQuantizedMoE per layer (byte-for-byte, no requantization),
-    # then reject any dense fallback unless explicitly opted in. The lossless
-    # opset-29 route uses selected-expert GroupedMatMul, not these native ops.
-    if preserve_quantization:
-        _fuse_native_block_moe(pkg, allow_dense=allow_dense_moe)
-        _assert_sparse_moe_graph(pkg, source=str(gguf_path), allow_dense=allow_dense_moe)
 
     # 10. Build the trailing MTP / "nextn" self-speculative head sidecar from
     # the GGUF's ``blk.<nextn>.*`` tensors (dropped by the backbone build) and
@@ -8004,38 +7820,6 @@ def _replace_child_module(root, path: str, replacement) -> None:
     if hasattr(replacement, "_set_name") and hasattr(old, "name"):
         replacement._set_name(old.name)
     setattr(parent, child_name, replacement)
-
-
-def _replace_grouped_moe_layers(module) -> list[str]:
-    """Replace only exact, proven float MoE compositions with grouped dispatch."""
-    from mobius.components import (
-        MLP,
-        GroupedGatedSharedMoELayer,
-        GroupedMoELayer,
-        GroupedUngatedSharedMoELayer,
-        MoELayer,
-    )
-    from mobius.models.lfm2 import GroupedLfm2MoEFeedForward, Lfm2MoEFeedForward
-    from mobius.models.moe import Qwen2MoELayer, UngatedSharedMoELayer
-    from mobius.models.qwen35 import Qwen35MoEBlock
-
-    exact_replacements = {
-        MoELayer: GroupedMoELayer,
-        Qwen2MoELayer: GroupedGatedSharedMoELayer,
-        Qwen35MoEBlock: GroupedGatedSharedMoELayer,
-        UngatedSharedMoELayer: GroupedUngatedSharedMoELayer,
-        Lfm2MoEFeedForward: GroupedLfm2MoEFeedForward,
-    }
-    replaced: list[str] = []
-    for name, child in list(module.named_modules()):
-        replacement_type = exact_replacements.get(type(child))
-        if replacement_type is None or not child.experts:
-            continue
-        if any(type(expert) is not MLP for expert in child.experts):
-            continue
-        _replace_child_module(module, name, replacement_type(child))
-        replaced.append(name)
-    return replaced
 
 
 def _replace_native_block_linears(
@@ -9338,6 +9122,8 @@ def _load_dequantized_state_dict(
     if name_mapper is None:
         name_mapper = map_gguf_to_hf_names
 
+    _reject_packed_routed_experts(gguf_model, name_mapper=name_mapper)
+
     if gguf_arch in {"dflash", "eagle3"}:
         # d2t is an integer orchestration table, not an ONNX initializer. The
         # gguf package intentionally has no I64 "dequantizer", so exclude it
@@ -9440,6 +9226,8 @@ def _load_quantized_state_dict(
 
     if name_mapper is None:
         name_mapper = map_gguf_to_hf_names
+
+    _reject_packed_routed_experts(gguf_model, name_mapper=name_mapper)
 
     # Collect module paths that use QuantizedLinear so we know
     # which .weight parameters should receive repacked data.

@@ -26,6 +26,7 @@ from onnxscript import OpBuilder, nn
 
 from mobius._build_context import ep_capabilities, get_build_dtype
 from mobius._configs import ArchitectureConfig, QuantizedWeightFormat
+from mobius._moe_policy import unsupported_moe
 from mobius.components import (
     Embedding,
     Linear,
@@ -387,7 +388,7 @@ class _GptOssMoELayer(nn.Module):
         native_mxfp4 = _is_native_mxfp4(config)
         if native_mxfp4:
             if config.disable_qmoe:
-                raise ValueError(
+                raise unsupported_moe(
                     "Native GPT-OSS MXFP4 weights require com.microsoft::QMoE; "
                     "disable_qmoe=True has no lossless dense fallback."
                 )
@@ -453,7 +454,7 @@ class _GptOssMoELayer(nn.Module):
         """Emit the native op only for a CUDA FP4-QMoE FP16/BF16 build."""
         target_ep = ep_capabilities().name
         if target_ep != "cuda":
-            raise NotImplementedError(
+            raise unsupported_moe(
                 "Native GPT-OSS MXFP4 requires the CUDA FP4-QMoE runtime/build; "
                 f"got execution_provider={target_ep!r}. Export with "
                 "--execution-provider cuda and --dtype f16 (or bf16). "
@@ -467,7 +468,7 @@ class _GptOssMoELayer(nn.Module):
             ir.DataType.FLOAT16,
             ir.DataType.BFLOAT16,
         }:
-            raise ValueError(
+            raise unsupported_moe(
                 "Native GPT-OSS MXFP4 requires an FP16 or BF16 CUDA FP4-QMoE "
                 f"runtime/build, got build dtype {build_dtype}. Export with "
                 "--execution-provider cuda and --dtype f16 (or bf16). ORT must "
@@ -516,24 +517,7 @@ class _GptOssMoELayer(nn.Module):
         if self.experts is None:
             return self._native_mxfp4_forward(op, hidden_states)
 
-        routing_weights, selected_experts = self.gate(op, hidden_states)
-
-        # Loop over experts: mask-and-accumulate dispatch
-        result = None
-        for expert_idx, expert in enumerate(self.experts):
-            expert_output = expert(op, hidden_states)
-            expert_id = op.Constant(value_int=expert_idx)
-            match = op.Equal(selected_experts, expert_id)
-            match_float = op.Cast(match, to=1)  # FLOAT
-            weighted = op.Mul(routing_weights, match_float)
-            weight = op.ReduceSum(weighted, [-1], keepdims=True)
-            contribution = op.Mul(expert_output, weight)
-            if result is None:
-                result = contribution
-            else:
-                result = op.Add(result, contribution)
-
-        return result
+        raise unsupported_moe("GPT-OSS currently requires native CUDA MXFP4 QMoE.")
 
 
 class _GptOssAttention(nn.Module):
@@ -997,7 +981,6 @@ class GPTOSSCausalLMModel(CausalLMModel):
     def __init__(self, config: ArchitectureConfig):
         nn.Module.__init__(self)
         self.config = config
-        self._dequantize_mxfp4_checkpoint = False
         self.model = _GptOssTextModel(config)
         self.lm_head = Linear(config.hidden_size, config.vocab_size, bias=False)
 
@@ -1020,8 +1003,6 @@ class GPTOSSCausalLMModel(CausalLMModel):
         Native MXFP4 checkpoints keep expert ``_blocks`` and ``_scales`` packed:
         their E2M1 nibbles are losslessly rearranged for QMoE, while E8M0 scale
         bytes are reinterpreted as FLOAT8E8M0 without numerical conversion.
-        The Transformers builder may instead explicitly mark a dense module for
-        eager MXFP4 dequantization when ``keep_quantized=False``.
         """
         native_mxfp4 = _is_native_mxfp4(self.config)
         mxfp4_blocks = {
@@ -1035,19 +1016,14 @@ class GPTOSSCausalLMModel(CausalLMModel):
             if key.endswith("_scales") and ".mlp.experts." in key
         }
         mxfp4_bases = set(mxfp4_blocks) | set(mxfp4_scales)
-        if mxfp4_bases and not native_mxfp4 and not self._dequantize_mxfp4_checkpoint:
-            raise ValueError(
+        if mxfp4_bases and not native_mxfp4:
+            raise unsupported_moe(
                 "GPT-OSS MXFP4 expert blocks were found, but the model does not "
-                "declare native MXFP4 quantization and was not explicitly built "
-                "for dense MXFP4 dequantization. Rebuild through "
-                "build(..., keep_quantized=False) or `mobius build --dequantize` "
-                "so original-source classification can set the dense marker."
+                "declare native MXFP4 quantization. Rebuild with native CUDA FP4 QMoE."
             )
 
         specs = None
-        if native_mxfp4 or self._dequantize_mxfp4_checkpoint:
-            # Both paths share one fail-closed preflight. It runs before any
-            # source pop, converter call, or destination allocation.
+        if native_mxfp4:
             specs = _validate_gptoss_mxfp4_state(
                 state_dict,
                 self.config,
@@ -1092,19 +1068,6 @@ class GPTOSSCausalLMModel(CausalLMModel):
                 }
                 for source, target in bias_specs.items():
                     native_weights[target] = state_dict.pop(source)
-        elif self._dequantize_mxfp4_checkpoint:
-            assert specs is not None
-            from transformers.integrations.mxfp4 import _convert_moe_packed_tensors
-
-            for mlp_root in sorted(specs):
-                for projection in specs[mlp_root]:
-                    base = f"{mlp_root}.experts.{projection}"
-                    state_dict[base] = _convert_moe_packed_tensors(
-                        state_dict.pop(mxfp4_blocks[base]),
-                        state_dict.pop(mxfp4_scales[base]),
-                        dtype=torch.bfloat16,
-                    )
-
         # Split fused/stacked weights into per-expert tensors for the full
         # precision path. Native MXFP4 expert tensors use the QMoE names above.
         result: dict[str, torch.Tensor] = dict(native_weights)

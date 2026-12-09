@@ -22,29 +22,25 @@ Quantized target storage is requested by default. Use
 
 Enable `MOBIUS_EXPERIMENTAL_OPSET29=1`, retain `keep_quantized=True`, and select
 `execution_provider="onnx-standard"`. Save **beside the original GGUF file(s)**:
-Most architectures do not require installed opset-29 schemas for construction;
-Qwen4's native grouped experts do. Checking and reference execution also require
-ONNX with `DequantizePacked-29`, `GroupedMatMul-29` and, for recurrent models,
-the independent-value-head `LinearAttention-29` schema.
+The standard export requires the applicable opset-29 schemas, including
+`DequantizePacked`, `GroupedMatMul`, and Qwen4's independent-value-head `LinearAttention`.
 
 ```bash
 MOBIUS_EXPERIMENTAL_OPSET29=1 mobius build-gguf weights/model.gguf \
     --ep onnx-standard --output weights
 ```
 
-The experimental path keeps original typed tensors and packed payloads as ONNX
-external-data ranges in those files. It emits `DequantizePacked` and standard
-layout operations, with `GroupedMatMul` for ordinary routed experts. It does not
-repack, requantize, copy payloads into a new blob, or materialize a dense vocabulary
-at export time. Row-aligned packed embeddings decode only requested rows.
+The exporter binds original typed tensors and packed bytes as ONNX external
+data, without copying, repacking, or requantizing them. Compatible routed banks
+(including qualifying MTP sidecars) feed `DequantizePacked-29` into
+`GroupedMatMul-29`. Unfused decoding can materialize the full bank, but only
+selected experts are multiplied. Incompatible routes fail rather than eagerly
+decoding or repacking. Row-aligned packed embeddings decode only requested rows.
 
 Multi-component and MTP packages share immutable, little-endian GGUF shards.
-Keep uniquely named sources in the output directory; load/save verifies their
-digests and bindings. Multi-component saves publish atomically through
-`gguf-packed.json`. Transcoding, new weight sharding, and included policy/adapter
-artifacts are unsupported.
-The manifest records source filenames, sizes and hashes for integrity, plus each
-component's graph file and MTP depth for loading.
+Keep uniquely named sources in the output directory. `gguf-packed.json` records
+source digests, graph files and MTP depth; saves publish atomically and load/save
+verify bindings. Transcoding, new sharding, and policy/adapter artifacts are unsupported.
 
 Standalone lossless mmproj supports `janus_pro`:
 
@@ -65,14 +61,15 @@ projectors and paired architectures remain unsupported.
 MTP retains its architecture-specific sharing contract, one physical prediction
 block and independent dynamic cache; speculative acceptance policy is not included.
 
-Grouped dispatch uses standard `TopK` and `GroupedMatMul` for ordinary/shared MLP
-experts, LFM2MoE and Flash-Next. Flash-Next uses `SwiGLU` in FP32 and rounds FP32
-`Swish` back to the model dtype before reduced-precision multiplication.
+See [MoE lowering](../moe-lowering.md) for supported grouped and native routes.
+Grouped dispatch uses selected expert IDs and standard `GroupedMatMul`.
 Decoding packed weights can still require full-bank workspace.
+Flash-Next uses `SwiGLU` in FP32 and rounds FP32 `Swish` back to the model
+dtype before reduced-precision multiplication.
 Flash-Next uses the merged `LinearAttention-29` value-head ABI (onnx/onnx#8693);
 optional recurrence trajectories do not provide whole-model state rollback.
 The flag does **not** add runtime kernels. Schema checking and reference execution
-do not qualify deployment on any EP. See the
+do not certify runtime kernels or fusion. See the
 [opset-29 survey](../gguf-capability-catalog.md#lossless-opset-29-survey).
 
 Former lossy affine/requantization routes now raise actionable errors when the
@@ -116,7 +113,6 @@ def build_from_gguf(
     image_token_id: int | None = None,
     static_cache: bool = False,
     max_seq_len: int | None = None,
-    allow_dense_moe: bool | None = None,
     reuse_gguf_weights: bool = False,
     target_config: str | Path | Mapping[str, object] | None = None,
     output_layer_indices: Sequence[int] | None = None,
@@ -133,7 +129,6 @@ def build_from_gguf(
 | `mmproj` | Companion projector GGUF for a registry-evidenced multimodal route. |
 | `image_token_id` | Processor-owned image placeholder ID for an `mmproj` package. |
 | `static_cache`, `max_seq_len` | Request a fixed-width KV cache and optionally set its length. |
-| `allow_dense_moe` | Opt in to inefficient all-expert dense fallbacks (default `False`). Standard opset-29 grouped top-k dispatch does not require this opt-in; packed-bank decoding can still materialize the full weight bank. |
 | `reuse_gguf_weights` | Reuse compatible source tensor byte ranges in the saved package. |
 | `target_config` | Exact target configuration for a supported speculative draft model. |
 | `output_layer_indices` | Optional hidden-layer outputs to expose. |

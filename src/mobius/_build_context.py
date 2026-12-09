@@ -44,7 +44,7 @@ __all__ = [
     "validate_matmul_nbits_accuracy_level",
 ]
 
-_DEFAULT_CAPABILITIES = EpCapabilities(name="default")
+_DEFAULT_CAPABILITIES = EpCapabilities(name="default", supports_fused_moe=True)
 
 _current_ep: contextvars.ContextVar[EpCapabilities] = contextvars.ContextVar(
     "mobius_ep_capabilities", default=_DEFAULT_CAPABILITIES

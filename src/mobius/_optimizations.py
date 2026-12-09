@@ -62,6 +62,7 @@ from onnxscript.rewriter import rewrite
 from mobius._constants import LAZY_SOURCE_FILES_META_KEY
 from mobius._execution_providers import EpCapabilities, ep_registry
 from mobius._flags import flags
+from mobius._moe_policy import native_moe_available, unsupported_moe
 from mobius._passes import (
     FoldConcatInitializersPass,
     FoldTransposedInitializerPass,
@@ -807,7 +808,53 @@ def optimize_model(
     moe_fallback = flags.experimental_opset29 and (
         caps.name == "onnx-standard" or not caps.supports_fused_moe
     )
-    register_function_bodies(model, moe_fallback=moe_fallback)
+    qmoe_fallback = moe_fallback and caps.name == "onnx-standard"
+    for root in (model.graph, *(function.graph for function in model.functions.values())):
+        for node in root.all_nodes():
+            if node.domain != "com.microsoft" or node.op_type not in {"MoE", "QMoE"}:
+                continue
+            if node.op_type == "MoE" and moe_fallback:
+                continue
+            if node.op_type == "QMoE" and qmoe_fallback:
+                if node.overload and node.op_identifier() not in model.functions:
+                    raise unsupported_moe(
+                        "Cannot lower a QMoE overload with no function body."
+                    )
+                continue
+            if node.overload or node.op_identifier() in model.functions:
+                raise unsupported_moe(
+                    f"A local {node.op_type} function cannot substitute for the native kernel."
+                )
+            data = node.inputs[0] if node.inputs else None
+            node_dtype = data.dtype if data is not None and data.dtype is not None else dtype
+            if not native_moe_available(caps, node_dtype, packed=node.op_type == "QMoE"):
+                raise unsupported_moe(
+                    f"{caps.name!r} cannot execute native {node.op_type} at {node_dtype}; "
+                    "Selected-expert INT4/INT3 QDQ requires experimental opset 29 on onnx-standard."
+                )
+            if node.op_type == "QMoE":
+                if any(
+                    node.attributes.get_int(name, 4) not in {4, 8}
+                    for name in (
+                        "expert_weight_bits",
+                        "fc1_expert_weight_bits",
+                        "fc2_expert_weight_bits",
+                        "fc3_expert_weight_bits",
+                    )
+                ):
+                    raise unsupported_moe("Native QMoE has no qualified packed bit-width ABI.")
+                if node.attributes.get_string("quant_type", "int") == "fp4" and (
+                    caps.name != "cuda"
+                    or node_dtype not in {ir.DataType.FLOAT16, ir.DataType.BFLOAT16}
+                ):
+                    raise unsupported_moe("Native FP4 QMoE requires CUDA FP16 or BF16.")
+                if (
+                    caps.name == "cuda"
+                    and len(node.inputs) > 14
+                    and node.inputs[14] is not None
+                ):
+                    raise unsupported_moe("CUDA QMoE does not honor explicit routing weights.")
+    register_function_bodies(model, moe_fallback=moe_fallback, qmoe_fallback=qmoe_fallback)
 
     # Build InlinePass criteria: expand custom ops this EP doesn't support.
     def _should_inline(func: ir.Function) -> bool:
@@ -839,8 +886,10 @@ def optimize_model(
         # registered but uninlined (kernels take precedence over local functions).
         if func.domain == "com.microsoft" and func.name == "MatMulNBits":
             return not caps.supports_matmul_nbits
-        if func.domain == "com.microsoft" and func.name in {"MoE", "QMoE"}:
+        if func.domain == "com.microsoft" and func.name == "MoE":
             return moe_fallback
+        if func.domain == "com.microsoft" and func.name == "QMoE":
+            return qmoe_fallback
         return False
 
     trace_entries: list[_TraceEntry] = []

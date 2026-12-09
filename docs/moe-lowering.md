@@ -1,4 +1,21 @@
-# Native float MoE function fallback (experimental opset 29)
+# Routed MoE export and lowering
+
+Routed expert projections must use a fusion-friendly representation: standard
+`GroupedMatMul` with runtime-selected expert IDs, or a provider-qualified
+native `com.microsoft::MoE` or packed `com.microsoft::QMoE`. Do not emit
+plain per-expert `MatMul` projections or compute all experts and mask the
+results. This does not restrict router, shared-expert, or other non-routed matmuls.
+
+Keep packed weights and their exact quantization semantics visible to the
+backend through QDQ or `DequantizePacked` feeding grouped dispatch, or through
+the native packed kernel ABI. A qualifying representation need not fuse to
+be exported. Unfused GGUF graphs can decode the whole bank, but their
+`GroupedMatMul` still evaluates only the selected experts. Schema and reference
+parity establish representation and semantics, not backend kernel fusion or
+memory use. Reject incompatible encodings, layouts, or routes rather than
+falling back to eager decode/repack or plain routed projections.
+
+## Standard grouped dispatch (experimental opset 29)
 
 ```python
 from mobius import build_from_module
@@ -12,38 +29,31 @@ model = package["model"]
 
 **Experimental, default off.** Set `experimental_opset29` (or
 `MOBIUS_EXPERIMENTAL_OPSET29=1` before import) around the normal build API.
-On EPs without fused MoE support, graphs and ordinary function bodies are
-created at opset 29 from the outset. Native `com.microsoft::MoE`/`QMoE` calls
-receive call-specialized standard functions through `register_function_bodies`;
-the normal EP-controlled `InlinePass` expands them. There is no separate
-`lower_moe`/`lower_qmoe` API or model-wide compatibility converter.
+Select `onnx-standard` to build at opset 29. Ordinary floating gated experts
+use `GroupedMatMul` with the router's selected IDs; Gemma 4 and Qwen4 Exp
+maintain their model-specific routing and activation. Qualified native
+`com.microsoft::MoE` calls can also be specialized by `register_function_bodies`
+and inlined by the normal EP optimization pipeline. The ABI below applies to
+that function specialization, not to direct model-specific grouped dispatch.
 
-Except for the QNN profile correction below, flag-off behavior is unchanged.
-Native-capable EPs keep opset 24 and native calls without fallback ABI restrictions,
-even with the flag enabled. The global `OPSET_VERSION` remains 24. The lowering
-does not modify generic `MoELayer` dense implementations or arbitrary gates/experts.
-Gemma4 uses its existing model-specific dense dispatch
-on non-native EPs at both opset 24 and 29, preserving lower-ID TopK ties and
-applying any remaining per-expert scale to normalized routing weights, not W2.
-This includes live scales supplied by partial weight updates. Generic function
-lowering only touches pre-existing supported native calls; it does not add a
-Gemma4 dispatch path. GEGLU, BFLOAT16, and sigmoid/SparseMixer routing remain
-outside the qualified fallback ABI. Qwen4's probability-based routing is not
-converted to raw-logit routing; probabilities must not be softmaxed twice.
-
-**QNN exception, with the flag off or on:** this PR corrects QNN's profile to
-`supports_fused_moe=False`, because QNN has no ORT contrib MoE/QMoE kernels.
-That changes existing capability-based model dispatch even with the flag off:
-Qwen4 selects `_standard_dispatch`, and eligible unquantized Gemma4 configurations
-that previously selected native MoE use the existing dense path instead.
-Flag-off QNN still builds at opset 24 without registering these MoE/QMoE
-fallback bodies. This capability correction does not qualify QNN device
-execution of opset 29 or quantized Gemma4.
+Native-capable EPs keep opset 24 and native calls. A routed layer without an
+exact selected-expert lowering fails with `SparseMoEExportError`; there is no
+all-expert fallback. Compatible [affine INT4 and INT3 MoE](qmoe-lowering.md) also
+supports opset-29 selected-expert QDQ on `onnx-standard`.
+Compatible [packed GGUF](api/build_from_gguf.md#original-gguf-external-data-opset-29)
+uses `DequantizePacked-29` over original source bytes.
+Standard grouped dispatch supports floating DeepSeek V4, GroveMoE (both
+banks), JetMoE (including routed Q/O projections), Kimi K3, Kimi Linear,
+LongCat Flash (identity routes bypass projection), NemotronH, NomicBERT-MoE,
+and SmallThinker. This does not qualify new native kernels or packed formats
+such as NemotronH IQ2_XXS. Qwen4 Exp rejects its former opset-24 Scan path on
+providers without qualified native MoE. GPT-OSS requires native packed MXFP4.
 
 This replaces `com.microsoft::MoE` with two standard `GroupedMatMul-29` calls,
 targeting the pinned **CPU reference**, not all execution providers.
-Construction and registration do not require installed opset-29 schemas;
-checking and execution require schemas and a runtime implementing these operators.
+Low-level graph construction and function registration do not require installed
+opset-29 schemas. The public `onnx-standard` export validates against those
+schemas, and execution requires a runtime implementing these operators.
 ORT 1.31.1 cannot execute these graphs directly. There is no production
 opset-24 expansion or performance/memory-use promise. Default dependency
 minimums are unchanged.

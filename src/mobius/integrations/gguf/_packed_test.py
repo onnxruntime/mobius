@@ -391,7 +391,7 @@ def test_packed_expert_layout_and_standard_moe(
 ) -> None:
     source = packed_sources[architecture]
     tmp_path = source.parent
-    with override_flags(experimental_opset29=True, allow_dense_moe_experts=False):
+    with override_flags(experimental_opset29=True):
         package = build_from_gguf(source, execution_provider="onnx-standard")
     package.save(str(tmp_path))
     nodes = list(package["model"].graph.all_nodes())
@@ -433,7 +433,11 @@ def test_packed_model_schema(packed_sources: dict[str, Path], architecture: str)
 @requires_packed_schema
 @pytest.mark.parametrize(
     "architecture",
-    ["parity", "qwen2moe", pytest.param("qwen3moe", marks=requires_grouped_schema)],
+    [
+        "parity",
+        pytest.param("qwen2moe", marks=requires_grouped_schema),
+        pytest.param("qwen3moe", marks=requires_grouped_schema),
+    ],
 )
 def test_packed_next_token_matches_float_source(
     packed_sources: dict[str, Path], architecture: str
@@ -446,12 +450,38 @@ def test_packed_next_token_matches_float_source(
     with override_flags(experimental_opset29=True):
         packed = build_from_gguf(source, execution_provider="onnx-standard")
     packed.save(str(tmp_path))
-    dense = build_from_gguf(source, keep_quantized=False, execution_provider="onnx-standard")
-    dense_dir = tmp_path / "dense"
-    dense.save(str(dense_dir))
     reference = ReferenceEvaluator(str(_saved_model(tmp_path)))
-    dense_reference = ReferenceEvaluator(str(dense_dir / "model.onnx"))
-    runtime = ort.InferenceSession(str(dense_dir / "model.onnx"))
+    if architecture.endswith("moe"):
+        from mobius.integrations.gguf._reader import GGUFModel
+
+        # Substitute independently decoded banks only in the test oracle.
+        float_model = ir.load(_saved_model(tmp_path))
+        source_reader = GGUFModel(source)
+        for node in list(float_model.graph):
+            if node.op_type != "DequantizePacked":
+                continue
+            input_name = node.inputs[0].name.removeprefix("gguf.source.")
+            values = source_reader.get_tensor(input_name)
+            output = node.outputs[0]
+            tensor = ir.tensor(values.reshape(node.attributes.get_ints("shape")))
+            replacement = ir.Value(
+                name=output.name, const_value=tensor, type=output.type, shape=tensor.shape
+            )
+            float_model.graph.initializers.add(replacement)
+            output.replace_all_uses_with(replacement, replace_graph_outputs=True)
+            float_model.graph.remove(node, safe=True)
+        oracle_path = tmp_path / "float-oracle.onnx"
+        ir.save(float_model, oracle_path)
+        dense_reference = ReferenceEvaluator(str(oracle_path))
+        runtime = None
+    else:
+        dense = build_from_gguf(
+            source, keep_quantized=False, execution_provider="onnx-standard"
+        )
+        dense_dir = tmp_path / "dense"
+        dense.save(str(dense_dir))
+        dense_reference = ReferenceEvaluator(str(dense_dir / "model.onnx"))
+        runtime = ort.InferenceSession(str(dense_dir / "model.onnx"))
     state = {}
     for tokens in [[1, 2, 3], [4], [5, 6]]:
         past_length = next(iter(state.values())).shape[2] if state else 0
@@ -461,22 +491,22 @@ def test_packed_next_token_matches_float_source(
             "attention_mask": np.ones((1, total), dtype=np.int64),
             "position_ids": np.arange(past_length, total, dtype=np.int64)[None],
         }
-        for inp in runtime.get_inputs():
-            if inp.name.startswith("past_key_values"):
-                feeds[inp.name] = state.get(
-                    inp.name, np.zeros((1, 2, 0, 16), dtype=np.float32)
-                )
+        for name in reference.input_names:
+            if name.startswith("past_key_values"):
+                feeds[name] = state.get(name, np.zeros((1, 2, 0, 16), dtype=np.float32))
         actual = reference.run(None, feeds)
-        expected = runtime.run(None, feeds)
         same_backend = dense_reference.run(None, feeds)
         for a, b in zip(actual, same_backend, strict=True):
             np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-4)
-        for a, b in zip(actual, expected, strict=True):
-            np.testing.assert_allclose(a, b, rtol=1e-3, atol=1e-3)
+        expected = same_backend
+        if runtime is not None:
+            expected = runtime.run(None, feeds)
+            for a, b in zip(actual, expected, strict=True):
+                np.testing.assert_allclose(a, b, rtol=1e-3, atol=1e-3)
         state = {
-            output.name.replace("present", "past_key_values"): array
-            for output, array in zip(runtime.get_outputs(), expected, strict=True)
-            if output.name != "logits"
+            name.replace("present", "past_key_values"): array
+            for name, array in zip(reference.output_names, expected, strict=True)
+            if name != "logits"
         }
 
 

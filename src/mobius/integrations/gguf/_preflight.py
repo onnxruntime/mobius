@@ -301,64 +301,34 @@ def _assess_sparse_moe(
     quantization: str | None,
     source: str,
 ) -> tuple[bool, list[str], list[str]]:
-    """Return ``(fusion_supported, blockers, warnings)`` for routed experts.
-
-    Native-block sparse fusion depends on the final per-projection layouts.
-    Metadata alone cannot establish grouped lowering. The opset-29 builder
-    checks actual modules after replacement; legacy all-expert execution
-    remains blocked unless explicitly opted in.
-    """
+    """Report routed export risks; the builder checks per-tensor storage."""
     is_nemotron_h_moe = architecture == "nemotron_h_moe"
     if not is_nemotron_h_moe and not _is_moe(model_type, num_experts):
         return True, [], []
 
-    if is_nemotron_h_moe:
+    if is_nemotron_h_moe and (quantization or "").upper() == "IQ2_XXS":
         blocker = (
             f"{_SPARSE_MOE_BLOCKER}{source} uses ReLU2 routed experts, but ORT "
-            "1.29 com.microsoft::MoE/QMoE exposes ReLU rather than ReLU2. QMoE also "
-            "does not support GGUF IQ2_XXS storage, and Mobius has no proven IQ2_XXS "
-            "packer/kernel path. QMoE's separate router_probs/router_weights can "
-            "represent correction-biased selection with unbiased sigmoid mixing; "
-            "shared experts and optional latent projections can surround the fused op "
-            "and are not incompatibilities. build_from_gguf fails closed unless "
-            "keep_quantized=False explicitly selects the loop-over-experts float graph."
+            "com.microsoft::MoE/QMoE exposes ReLU rather than ReLU2. Standard "
+            "opset-29 grouped dispatch supports floating ReLU2 experts, but "
+            "DequantizePacked-29 cannot preserve GGUF IQ2_XXS expert storage."
         )
         return False, [blocker], []
 
     native_block = _NATIVE_BLOCK_QUANT_RE.search(quantization or "") is not None
-    if not native_block:
-        # int4-class MoE experts can be repacked to MatMulNBits and fused.
+    if not native_block and (
+        quantization is None or quantization.upper() in {"F32", "F16", "BF16"}
+    ):
         return True, [], []
-
-    from mobius._flags import flags
-
-    if flags.experimental_opset29:
-        return (
-            False,
-            [],
-            [
-                (
-                    f"{_OPSET29_MOE_ADVISORY}{source}: the standard packed "
-                    "route checks actual expert modules after grouped replacement. "
-                    "GroupedMatMul computes only selected experts and needs no dense "
-                    "opt-in; remaining all-expert modules are rejected by default. "
-                    "DequantizePacked may still materialize the full weight bank; "
-                    "grouped dispatch alone is not a quantized-kernel throughput claim."
-                )
-            ],
-        )
 
     advisory = (
         f"{_SPARSE_MOE_ADVISORY}{source} is a MoE architecture "
-        f"('{model_type}') whose routed experts use '{quantization}' native "
-        "blocks. Sparse BlockQuantizedMoE fusion depends on the final expert "
-        "layouts. An unfused fallback performs dense-all-expert compute "
-        "(every expert evaluated for every token) and requires explicit "
-        "allow_dense_moe=True or MOBIUS_ALLOW_DENSE_MOE_EXPERTS=1."
+        f"('{model_type}') with '{quantization}' storage. If its routed experts "
+        "are packed, they require compatible DequantizePacked-29 and GroupedMatMul-29 "
+        "export with original bytes. GroupedMatMul computes only selected experts, "
+        "but unfused decoding can materialize the full weight bank. The builder "
+        "checks the actual codec, layout, and dispatch; eager decode is not supported."
     )
-
-    if not flags.allow_dense_moe_experts:
-        return False, [advisory + " Dense fallback is disabled by default."], []
     return False, [], [advisory]
 
 
@@ -682,7 +652,7 @@ def preflight_gguf(
 
     When *cache_path* is given the report is read from / written to that JSON
     file without re-hitting the network. The sparse-MoE assessment is refreshed
-    using the current opset and dense fallback flags.
+    using the current export policy.
     """
     if cache_path is not None:
         cache_path = Path(cache_path)

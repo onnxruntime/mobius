@@ -25,6 +25,8 @@ import onnx_ir as ir
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
+from mobius._moe_policy import unsupported_moe
+
 _TYPES = {
     torch.float32: ir.DataType.FLOAT,
     torch.float16: ir.DataType.FLOAT16,
@@ -269,6 +271,57 @@ def _restore_expert_banks(model: ir.Model) -> None:
             ):
                 node.outputs[0].replace_all_uses_with(source, replace_graph_outputs=True)
                 model.graph.remove(node, safe=True)
+
+
+def _validate_grouped_packed_banks(model: ir.Model, source_names: set[str]) -> None:
+    """Check every routed packed weight use, including uses inside local functions."""
+    if not source_names:
+        return
+    from onnx_ir.passes.common import InlinePass
+
+    if model.functions:
+        model = model.clone()
+        InlinePass()(model)
+    for name in sorted(source_names):
+        pending = [model.graph.initializers[name]]
+        seen = set()
+        grouped = False
+        while pending:
+            value = pending.pop()
+            if value in seen:
+                continue
+            seen.add(value)
+            if value in model.graph.outputs:
+                raise unsupported_moe(f"GGUF routed tensor {name!r} escapes grouped dispatch.")
+            for usage in value.uses():
+                node, index = usage.node, usage.idx
+                if not node.domain:
+                    if node.op_type == "GroupedMatMul" and index == 1:
+                        grouped = True
+                        continue
+                    if node.op_type in {
+                        "DequantizePacked",
+                        "Cast",
+                        "Reshape",
+                        "Transpose",
+                        "Slice",
+                        "Split",
+                        "Concat",
+                        "Gather",
+                        "Squeeze",
+                        "Unsqueeze",
+                        "Identity",
+                    } and (index == 0 or node.op_type == "Concat"):
+                        pending.extend(node.outputs)
+                        continue
+                raise unsupported_moe(
+                    f"GGUF routed tensor {name!r} feeds {node.domain}::{node.op_type} "
+                    "outside the weight input of standard GroupedMatMul-29."
+                )
+        if not grouped:
+            raise unsupported_moe(
+                f"GGUF routed tensor {name!r} has no standard GroupedMatMul-29 consumer."
+            )
 
 
 def _select_packed_rows(model: ir.Model) -> None:
@@ -693,7 +746,10 @@ def _bind_packed_model(
     original_decay_paths=frozenset(),
 ) -> None:
     """Bind one graph to original typed/packed GGUF tensors and exact layouts."""
-    from mobius.integrations.gguf._builder import _normalize_gguf_weights
+    from mobius.integrations.gguf._builder import (
+        _is_routed_expert_weight,
+        _normalize_gguf_weights,
+    )
     from mobius.integrations.gguf._tensor_mapping import map_gguf_to_hf_names
     from mobius.integrations.gguf._tensor_processors import process_tensors
 
@@ -717,6 +773,7 @@ def _bind_packed_model(
             "MOBIUS_EXPERIMENTAL_OPSET29=1 and use --ep onnx-standard."
         )
     layout = _LayoutGraph()
+    routed_packed = set()
     state = {}
     records = []
     sources: dict[str, _PackedSource] = {}
@@ -776,9 +833,13 @@ def _bind_packed_model(
         layout.initializers[name_ir] = value
         proxy = torch.empty(shape, device="meta", dtype=torch.float32)
         if dtype is None:
+            routed = _is_routed_expert_weight(name, target)
+            if routed:
+                routed_packed.add(name_ir)
+            error = unsupported_moe if routed else ValueError
             format_name = f"gguf:{qtype.lower()}"
             if format_name not in _PACKED_FORMATS:
-                raise ValueError(
+                raise error(
                     f"GGUF tensor {name!r} uses {qtype}, not supported by this "
                     "DequantizePacked-29 importer. Add its exact standardized layout "
                     "before exporting; requantization is forbidden."
@@ -786,7 +847,7 @@ def _bind_packed_model(
             block, block_bytes = _PACKED_FORMATS[format_name]
             elements = math.prod(shape)
             if not shape or elements % block or length != elements // block * block_bytes:
-                raise ValueError(
+                raise error(
                     f"GGUF {name!r} ({qtype}, shape={shape}, bytes={length}) does not "
                     f"match DequantizePacked's {block}-element/{block_bytes}-byte layout. "
                     "Check source codec/version and reader; no truncated decoding is allowed."
@@ -860,6 +921,7 @@ def _bind_packed_model(
     model.graph.extend(layout.nodes)
     model.graph.sort()
     _restore_expert_banks(model)
+    _validate_grouped_packed_banks(model, routed_packed)
     _select_packed_rows(model)
     from onnxscript import optimizer
 

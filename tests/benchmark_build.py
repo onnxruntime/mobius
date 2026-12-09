@@ -228,6 +228,11 @@ def _measure_model_size(pkg) -> int:
 
 def _build_standard(entry: _BenchEntry) -> _BuildResult:
     """Build a model using the standard registry + task.build() path."""
+    from contextlib import nullcontext
+
+    from mobius._build_context import build_context
+    from mobius._execution_providers import ep_registry
+    from mobius._flags import override_flags
     from mobius._registry import registry
     from mobius.tasks import CausalLMTask, get_task
 
@@ -251,7 +256,12 @@ def _build_standard(entry: _BenchEntry) -> _BuildResult:
 
     tracemalloc.start()
     t0 = time.perf_counter()
-    pkg = task.build(module, config)
+    grouped = entry.model_type == "qwen3_5_moe"
+    with (
+        override_flags(experimental_opset29=True) if grouped else nullcontext(),
+        build_context(ep_registry.require("onnx-standard")) if grouped else nullcontext(),
+    ):
+        pkg = task.build(module, config)
     elapsed = time.perf_counter() - t0
     _current, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
