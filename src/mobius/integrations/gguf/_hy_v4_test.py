@@ -303,7 +303,7 @@ def test_unsupported_compute_routes(tiny_source, tmp_path, flag, ep, dtype, mess
         )
 
 
-def _reference():
+def _require_reference_revision():
     distribution = importlib.metadata.distribution("transformers")
     provenance = json.loads(distribution.read_text("direct_url.json") or "{}")
     if provenance.get("url") != (
@@ -313,6 +313,10 @@ def _reference():
         pytest.skip(
             "Numerical oracle requires immutable final-Hy4 Transformers revision 61a74f0"
         )
+
+
+def _reference():
+    _require_reference_revision()
     from types import SimpleNamespace
 
     from transformers.models.hy_v4_vl.configuration_hy_v4_vl import HYV4VLTextConfig
@@ -395,11 +399,13 @@ def _reference():
     return model
 
 
-def _native_weights(reference):
+def _native_weights(reference, *, interleaved=False):
     sd = reference.state_dict()
     c = reference.config
 
     def neox(tensor, width):
+        if interleaved:
+            return tensor
         prefix, rope = tensor[..., :-width, :], tensor[..., -width:, :]
         rope = rope.reshape(*rope.shape[:-2], width // 2, 2, rope.shape[-1])
         rope = rope.transpose(-3, -2).reshape(*prefix.shape[:-2], width, prefix.shape[-1])
@@ -477,12 +483,12 @@ def _native_weights(reference):
     return weights
 
 
-def _write(path, reference, *, quantized=False, multimodal=False):
+def _write(path, reference, *, quantized=False, interleaved=False):
     import gguf
 
     c = reference.config
     writer = gguf.GGUFWriter(str(path), "hy_v4")
-    if multimodal:
+    if not interleaved:
         writer.add_array("hy_v4.rope.dimension_sections", [1, 1, 0, 0])
     integers = {
         "block_count": c.num_hidden_layers,
@@ -523,7 +529,7 @@ def _write(path, reference, *, quantized=False, multimodal=False):
     writer.add_bool("hy_v4.expert_weights_norm", True)
     writer.add_array("hy_v4.attention.indexer.types", [x == "full" for x in c.indexer_types])
     writer.add_array("hy_v4.swiglu_clamp_exp", [c.swiglu_limit] * c.num_hidden_layers)
-    for name, value in _native_weights(reference).items():
+    for name, value in _native_weights(reference, interleaved=interleaved).items():
         array = value.detach().contiguous().numpy()
         if quantized and array.ndim >= 2 and array.shape[-1] % 32 == 0:
             array = gguf.quantize(array, gguf.GGMLQuantizationType.Q8_0)
@@ -600,15 +606,16 @@ def _bf16_reference_ops():
 @pytest.mark.parametrize("compute_dtype", ["f32", "bf16"])
 @pytest.mark.parametrize("quantized", [False, True])
 @pytest.mark.parametrize("left_padding", [False, True])
+@pytest.mark.parametrize("interleaved", [False, True])
 @requires_schemas
 def test_prefill_cached_decode_and_original_bytes(
-    tmp_path, quantized, left_padding, compute_dtype
+    tmp_path, quantized, left_padding, compute_dtype, interleaved
 ):
     from onnx.reference import ReferenceEvaluator
 
     reference = _reference()
     path = tmp_path / "source.gguf"
-    _write(path, reference, quantized=quantized)
+    _write(path, reference, quantized=quantized, interleaved=interleaved)
     if quantized:
         import gguf
 

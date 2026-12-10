@@ -36,6 +36,7 @@ class Hy4Config(ArchitectureConfig):
     num_experts_per_tok: int = 0
     moe_intermediate_size: int = 0
     n_shared_experts: int = 1
+    hy4_rope_interleaved: bool = False
 
 
 def _linear(op, x, weight):
@@ -166,16 +167,24 @@ class Hy4Layer(nn.Module):
         return op.CastLike(value, streams)
 
     def _rope(self, op, x, embeddings, heads):
-        return op.Reshape(
+        interleaved = self.config.hy4_rope_interleaved
+        rotated = op.Reshape(
             apply_rotary_pos_emb(
                 op,
                 op.Reshape(x, [0, 0, -1]),
                 embeddings,
                 num_heads=heads,
-                interleaved=False,
+                interleaved=interleaved,
             ),
             [0, 0, heads, self.config.qk_rope_head_dim],
         )
+        if interleaved:
+            # Keep persisted keys split-half even when source projection rows
+            # use adjacent pairs; DFly2 consumes the same cache for both layouts.
+            rotated = op.Reshape(rotated, [0, 0, heads, self.config.qk_rope_head_dim // 2, 2])
+            rotated = op.Transpose(rotated, perm=[0, 1, 2, 4, 3])
+            rotated = op.Reshape(rotated, [0, 0, heads, self.config.qk_rope_head_dim])
+        return rotated
 
     def _index(self, op, hidden, qr, embeddings, past_index, bias):
         c = self.config
@@ -445,7 +454,5 @@ class Hy4GGUFModel(nn.Module):
             hidden,
         )
         hidden = _rms(op, hidden, self.output_norm, c.rms_norm_eps)
-        result = _linear(op, op.Cast(hidden, to=ir.DataType.FLOAT), self.output), presents
-        if self.draft_target_layers:
-            return *result, hidden, [selections[i] for i in self.draft_target_layers]
-        return result
+        logits = _linear(op, op.Cast(hidden, to=ir.DataType.FLOAT), self.output)
+        return logits, presents, hidden, [selections[i] for i in self.draft_target_layers]

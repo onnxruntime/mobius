@@ -57,8 +57,9 @@ class Hy4Task(ModelTask):
                     ),
                 )
             )
-        result = module(builder.op, input_ids, mask, positions, past, inputs_embeds)
-        logits, present = result[:2]
+        logits, present, hidden, selections = module(
+            builder.op, input_ids, mask, positions, past, inputs_embeds
+        )
         builder.add_output(logits, "logits")
         for i, (key, value) in enumerate(present):
             for kind, output, width in (
@@ -69,7 +70,6 @@ class Hy4Task(ModelTask):
                 output.type = ir.TensorType(config.dtype)
                 builder.add_output(output, f"present.{i}.{kind}")
         if module.draft_target_layers:
-            hidden, selections = result[2:]
             builder.add_output(hidden, "hidden_states")
             for i, selected in zip(module.draft_target_layers, selections, strict=True):
                 builder.add_output(selected, f"index_selection.{i}")

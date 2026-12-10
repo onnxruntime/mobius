@@ -73,7 +73,9 @@ def _opset():
 
 
 def _reference():
-    pytest.importorskip("transformers.models.hy_v4_vl.modeling_hy_v4_vl")
+    from mobius.integrations.gguf._hy_v4_test import _require_reference_revision
+
+    _require_reference_revision()
     from transformers.models.hy_v4_vl.configuration_hy_v4_vl import HYV4VLVisionConfig
     from transformers.models.hy_v4_vl.modeling_hy_v4_vl import HYV4VLVisionModel
 
@@ -450,7 +452,7 @@ def test_public_vision_without_draft_keeps_both_original_sources(tmp_path):
 
     text = text_reference()
     text_path = tmp_path / "text.gguf"
-    write_text(text_path, text, multimodal=True)
+    write_text(text_path, text)
     _stable_source(text_path)
     vision = _reference()
     vision.config.out_hidden_size = text.config.hidden_size

@@ -330,9 +330,11 @@ def test_original_draft_components_and_read_only_state(tmp_path, dtype, past):
 
 
 @requires_schemas
-@pytest.mark.parametrize("with_vision", [False, True])
+@pytest.mark.parametrize(
+    ("with_vision", "interleaved"), [(False, False), (False, True), (True, False)]
+)
 @pytest.mark.parametrize("dtype", [None, "f32"])
-def test_public_mixed_original_package_roundtrip(tmp_path, with_vision, dtype):
+def test_public_mixed_original_package_roundtrip(tmp_path, with_vision, dtype, interleaved):
     from mobius import ModelPackage, build_from_gguf
     from mobius.integrations.gguf._hy_v4 import hy4_config
     from mobius.integrations.gguf._hy_v4_dfly2 import _config as draft_config
@@ -342,7 +344,7 @@ def test_public_mixed_original_package_roundtrip(tmp_path, with_vision, dtype):
 
     text = target_reference()
     text_path = tmp_path / "source.gguf"
-    _write(text_path, text, multimodal=with_vision)
+    _write(text_path, text, interleaved=interleaved)
     source = _stable_source(text_path)
     native, _ = hy4_config(source)
     fields = {

@@ -115,6 +115,7 @@ def hy4_config(source) -> tuple[Hy4Config, float]:
         rms_norm_eps=positive("attention.layer_norm_rms_epsilon"),
         rope_theta=positive("rope.freq_base"),
         rope_type="default",
+        hy4_rope_interleaved=sections is None,
         q_lora_rank=integer("attention.q_lora_rank"),
         kv_lora_rank=rank,
         qk_rope_head_dim=rope,

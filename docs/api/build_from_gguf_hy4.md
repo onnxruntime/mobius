@@ -36,6 +36,16 @@ key `[batch,1,past,rope_dim]`, **not** an ordinary value-head cache.
 Initialize with zero past length and feed each `present.N.*` back unchanged.
 Sparse selections are shared across layers within a call and recomputed on
 every call. Logits remain FP32; caches use the compute dtype.
+Sources with `rope.dimension_sections` have split-half rotary projection rows;
+sources without it retain adjacent-pair rows. Both run without weight conversion
+and expose the same split-half rotated-key cache, including for DFly2 reuse.
+
+The `Hy4 reference parity` workflow installs immutable Transformers/opset-29
+references and fetches hash-checked AngelSpec CPU methods using
+`python scripts/setup_hy4_reference.py <directory>`. Set
+`MOBIUS_HY4_ANGELSPEC_SOURCE` to that directory for the local drafter tests.
+The dedicated job requires every BF16/F32, typed/quantized, padded/unpadded,
+rotary-layout and media/draft matrix case to execute, not skip.
 
 ## Vision and DFly2 composition
 
