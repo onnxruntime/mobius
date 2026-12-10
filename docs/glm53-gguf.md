@@ -30,6 +30,7 @@ with override_flags(experimental_opset29=True):
 
 Saving hashes the original sources and validates their identity; allow disk I/O
 proportional to the checkpoint. Do not modify or rename shards after export.
+Every shard, including a metadata-only primary, remains a hashed package source.
 The GGUF route is distinct from exporting the official FP8 safetensors.
 
 ## Pinned artifacts

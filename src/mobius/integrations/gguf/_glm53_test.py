@@ -89,6 +89,18 @@ def quantized_sources(tmp_path_factory):
 
 
 @pytest.fixture(scope="module", autouse=True)
+def split_sources(tmp_path_factory):
+    root = tmp_path_factory.mktemp("glm53_split")
+    sources = {}
+    for variant in ("BF16", "UD-IQ1_M"):
+        directory = root / variant
+        directory.mkdir()
+        _write_glm(directory / "source.gguf", variant=variant, split=True)
+        sources[variant] = sorted(directory.glob("source-*.gguf"))
+    return sources
+
+
+@pytest.fixture(scope="module", autouse=True)
 def real_blocks(tmp_path_factory):
     root = tmp_path_factory.mktemp("glm53_real_blocks")
     for codec, record in _BLOCKS.items():
@@ -275,9 +287,15 @@ def test_glm53_tensor_and_semantic_contracts_reject_malformed_artifacts(defect):
         _validate_glm_dsa(source)
 
 
-def _write_glm(path: Path, *, variant: str | None = None, trunk_bias: bool = True):
+def _write_glm(
+    path: Path, *, variant: str | None = None, trunk_bias: bool = True, split: bool = False
+):
     """Reduce dimensions while retaining dense/shared-index/routed/NextN families."""
-    writer = gguf.GGUFWriter(str(path), "glm-dsa")
+    writer = gguf.GGUFWriter(
+        str(path), "glm-dsa", split_max_tensors=20 if split else 0, small_first_shard=split
+    )
+    if split:
+        writer.add_name("glm53-split-integrity")
     values = {
         "context_length": 32,
         "embedding_length": 32,
@@ -426,8 +444,10 @@ def _write_glm(path: Path, *, variant: str | None = None, trunk_bias: bool = Tru
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
     writer.close()
-    with path.open("rb+") as stream:
-        os.fsync(stream.fileno())
+    paths = sorted(path.parent.glob(path.stem + "-*.gguf")) if split else [path]
+    for source in paths:
+        with source.open("rb+") as stream:
+            os.fsync(stream.fileno())
 
 
 @pytest.mark.parametrize(
@@ -486,6 +506,70 @@ def test_public_mixed_codec_variant_preserves_external_expert_banks(
         assert all(np.isfinite(value).all() for value in values)
     assert hashlib.sha256(source.read_bytes()).hexdigest() == original
     assert not list(source.parent.glob("*.data"))
+
+
+@pytest.mark.parametrize("variant", ["BF16", "UD-IQ1_M"])
+@requires_packed_schema
+@requires_grouped_schema
+def test_complete_split_preserves_metadata_primary_and_rejects_mutation(
+    split_sources, variant
+):
+    from mobius.integrations.gguf._reader import GGUFModel
+
+    shards = split_sources[variant]
+    assert len(shards) > 2
+    assert GGUFModel(shards[0]).num_tensors == 0
+    original = {
+        shard.name: {
+            "size": shard.stat().st_size,
+            "sha256": hashlib.sha256(shard.read_bytes()).hexdigest(),
+        }
+        for shard in shards
+    }
+    with override_flags(experimental_opset29=True):
+        package = build_from_gguf(shards[-1], execution_provider="onnx-standard")
+    assert package.mtp_head is not None
+    for component in (package, package.mtp_head):
+        assert {
+            name: {key: value for key, value in record.items() if key != "path"}
+            for name, record in component.gguf_packed_sources.items()
+        } == original
+    directory = shards[0].parent
+    package.save(str(directory))
+    restored = ModelPackage.load(str(directory))
+    assert restored.mtp_head is not None
+    restored.save(str(directory))
+    manifest_path = directory / "gguf-packed.json"
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest["sources"] == original
+    for entry in manifest["models"]:
+        onnx.checker.check_model(str(directory / entry["file"]), full_check=True)
+    for shard in shards:
+        assert hashlib.sha256(shard.read_bytes()).hexdigest() == original[shard.name]["sha256"]
+    assert not list(directory.glob("*.data"))
+
+    primary = shards[0]
+    offset = primary.read_bytes().index(b"glm53-split-integrity")
+    saved_manifest = manifest_path.read_bytes()
+    try:
+        with primary.open("rb+") as stream:
+            stream.seek(offset)
+            stream.write(b"G")
+            stream.flush()
+            os.fsync(stream.fileno())
+        assert primary.stat().st_size == original[primary.name]["size"]
+        with pytest.raises(ValueError, match="bytes changed"):
+            restored.save(str(directory))
+        with pytest.raises(ValueError, match="bytes changed"):
+            ModelPackage.load(str(directory))
+        assert manifest_path.read_bytes() == saved_manifest
+    finally:
+        with primary.open("rb+") as stream:
+            stream.seek(offset)
+            stream.write(b"g")
+            stream.flush()
+            os.fsync(stream.fileno())
+    assert hashlib.sha256(primary.read_bytes()).hexdigest() == original[primary.name]["sha256"]
 
 
 @pytest.mark.parametrize("dtype,trunk_bias", [("f32", True), (None, True), (None, False)])
