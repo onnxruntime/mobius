@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import numpy as np
+import onnx
 import onnx_ir as ir
 import pytest
 import torch
@@ -113,6 +114,11 @@ def _reference(pixels, grid, weights, dtype):
 
 
 @pytest.mark.parametrize("dtype", [ir.DataType.FLOAT, ir.DataType.BFLOAT16])
+@pytest.mark.opset29
+@pytest.mark.skipif(
+    not all(onnx.defs.has(name, 29) for name in ("GroupedMatMul", "LinearAttention")),
+    reason="Integrated K3.1 decoder requires GroupedMatMul/LinearAttention-29 schemas.",
+)
 def test_vision_position_rope_tpool_projector_and_global_insertion(dtype):
     import ml_dtypes
 

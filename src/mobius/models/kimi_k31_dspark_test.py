@@ -279,6 +279,11 @@ def test_public_dspark_original_source_roundtrip(tmp_path):
     assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
 
 
+@pytest.mark.opset29
+@pytest.mark.skipif(
+    not all(onnx.defs.has(name, 29) for name in ("GroupedMatMul", "LinearAttention")),
+    reason="K3.1 target replay requires GroupedMatMul/LinearAttention-29 schemas.",
+)
 def test_target_capture_head_bridge_and_partial_verification_replay():
     """A rejected suffix cannot be removed by slicing a KDA recurrent state."""
     import ml_dtypes

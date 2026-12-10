@@ -222,7 +222,11 @@ def _write_kimi_k3_gguf(
 
 
 def _kimi_k3_reference(
-    tensors: dict[str, np.ndarray], input_ids: np.ndarray, *, low_rank_norm_eps: float = 1e-6
+    tensors: dict[str, np.ndarray],
+    input_ids: np.ndarray,
+    *,
+    low_rank_norm_eps: float = 1e-6,
+    qk_norm_eps: float = 1e-6,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Reduced direct implementation of the pinned K3 equations for two layers."""
 
@@ -276,8 +280,8 @@ def _kimi_k3_reference(
     v = causal_conv(linear(normed, "blk.0.attn_v.weight"), "blk.0.ssm_conv1d_v.weight")
     q = q.reshape(1, 2, 2, 32)
     k = k.reshape(1, 2, 2, 32)
-    q /= np.sqrt(np.sum(q * q, axis=-1, keepdims=True) + 1e-6)
-    k /= np.sqrt(np.sum(k * k, axis=-1, keepdims=True) + 1e-6)
+    q /= np.sqrt(np.sum(q * q, axis=-1, keepdims=True) + qk_norm_eps)
+    k /= np.sqrt(np.sum(k * k, axis=-1, keepdims=True) + qk_norm_eps)
     z = (
         linear(linear(normed, "blk.0.ssm_f_a.weight"), "blk.0.ssm_f_b.weight")
         + tensors["blk.0.ssm_dt.bias"]

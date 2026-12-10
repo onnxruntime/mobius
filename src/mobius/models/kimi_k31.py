@@ -51,6 +51,7 @@ class KimiK31DeltaAttention(KimiK3DeltaAttention):
 
     def __init__(self, config: KimiK31Config):
         super().__init__(config)
+        self._QK_NORM_EPS = config.rms_norm_eps
         for name in ("q_conv1d", "k_conv1d", "v_conv1d"):
             convolution = _KimiK31DepthwiseConv(
                 self._projection_size, config.linear_conv_kernel_dim

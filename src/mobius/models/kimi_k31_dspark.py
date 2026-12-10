@@ -75,9 +75,14 @@ class _Attention(DFlashAttention):
         target_hidden,
         q_position_embeddings,
         k_position_embeddings,
-        past_key_value,
-        attention_bias,
+        past_key_value=None,
+        *,
+        attention_bias=None,
     ):
+        if past_key_value is None or attention_bias is None:
+            raise ValueError(
+                "DSpark requires explicit committed-context state and window mask"
+            )
         q = op.Reshape(self.q_proj(op, hidden_states), [0, 0, -1, self.head_dim])
         q = op.Reshape(self.q_norm(op, q), [0, 0, -1])
         q = apply_rotary_pos_emb(
@@ -128,9 +133,26 @@ class _Layer(DFlashDecoderLayer):
         super().__init__(config)
         self.self_attn = _Attention(config)
 
-    def forward(self, op, hidden, context, q_rope, k_rope, past, bias):
+    def forward(
+        self,
+        op,
+        hidden_states,
+        target_hidden,
+        q_position_embeddings,
+        k_position_embeddings,
+        past_key_value=None,
+        *,
+        attention_bias=None,
+    ):
+        hidden, context = hidden_states, target_hidden
         value, state = self.self_attn(
-            op, self.input_layernorm(op, hidden), context, q_rope, k_rope, past, bias
+            op,
+            self.input_layernorm(op, hidden),
+            context,
+            q_position_embeddings,
+            k_position_embeddings,
+            past_key_value,
+            attention_bias=attention_bias,
         )
         hidden = op.Add(hidden, value)
         return op.Add(hidden, self.mlp(op, self.post_attention_layernorm(op, hidden))), state
@@ -224,6 +246,8 @@ class KimiK31DSparkModel(nn.Module):
         q_rope, k_rope = rotary(op, query_positions), rotary(op, new_positions)
         hidden, present = noise, []
         for layer, past in zip(self.layers, states, strict=True):
-            hidden, state = layer(op, hidden, context, q_rope, k_rope, past, bias)
+            hidden, state = layer(
+                op, hidden, context, q_rope, k_rope, past, attention_bias=bias
+            )
             present.append(state)
         return self.norm(op, hidden), committed_positions, present

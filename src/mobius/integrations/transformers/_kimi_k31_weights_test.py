@@ -28,6 +28,10 @@ from mobius.tasks import KimiK31CausalLMTask
 from mobius.tasks._base import _make_graph, _make_model
 
 pytestmark = pytest.mark.opset29
+requires_target_schemas = pytest.mark.skipif(
+    not all(onnx.defs.has(name, 29) for name in ("GroupedMatMul", "LinearAttention")),
+    reason="Native K3.1 graph tests require GroupedMatMul/LinearAttention-29 schemas.",
+)
 
 
 def _native_fixture(directory, *, vision=False):
@@ -147,6 +151,7 @@ def _native_fixture(directory, *, vision=False):
 
 
 @pytest.mark.parametrize("dtype", ["f32", "bf16"])
+@requires_target_schemas
 def test_public_native_original_byte_prefill_and_cached_replay(tmp_path, dtype):
     import ml_dtypes
 
@@ -217,6 +222,7 @@ def test_public_native_original_byte_prefill_and_cached_replay(tmp_path, dtype):
     assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
 
 
+@requires_target_schemas
 def test_native_default_bf16_vision_pipeline_and_text_only(tmp_path):
     import ml_dtypes
 
@@ -298,7 +304,10 @@ def test_native_default_bf16_vision_pipeline_and_text_only(tmp_path):
     )
 
 
-@pytest.mark.parametrize("change", ["scale_shape", "source_precision", "extra_packed"])
+@requires_target_schemas
+@pytest.mark.parametrize(
+    "change", ["scale_shape", "source_precision", "dense_uint8", "extra_packed"]
+)
 def test_native_invalid_layout_precision_and_packed_closure_fail_closed(tmp_path, change):
     from safetensors.torch import load_file
 
@@ -312,12 +321,16 @@ def test_native_invalid_layout_precision_and_packed_closure_fail_closed(tmp_path
     elif change == "source_precision":
         name = next(name for name in tensors if name.endswith(".q_conv1d.weight"))
         tensors[name] = tensors[name].bfloat16()
+    elif change == "dense_uint8":
+        name = next(name for name in tensors if name.endswith(".q_conv1d.weight"))
+        tensors[name] = tensors[name].to(torch.uint8)
     else:
         tensors["unknown.weight_packed"] = torch.zeros((2, 16), dtype=torch.uint8)
     save_file(tensors, path)
     message = {
         "scale_shape": "logical matrix",
         "source_precision": "source dtype",
+        "dense_uint8": "only supported for explicit native MXFP4",
         "extra_packed": "Unbound",
     }[change]
     with override_flags(experimental_opset29=True), pytest.raises(ValueError, match=message):

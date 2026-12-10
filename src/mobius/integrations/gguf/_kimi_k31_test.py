@@ -184,7 +184,7 @@ def test_public_mixed_packed_import_and_save_load_preserve_original_bytes(
     tokens = np.asarray([[1, 2]], np.int64)
     # Two tokens fit the index top-k: dense MLA is an independent attention oracle.
     expected_logits, expected_state = _kimi_k3_reference(
-        tensors, tokens, low_rank_norm_eps=1e-5
+        tensors, tokens, low_rank_norm_eps=1e-5, qk_norm_eps=1e-5
     )
     with override_flags(experimental_opset29=True):
         package = build_from_gguf(source, dtype=dtype, execution_provider="onnx-standard")

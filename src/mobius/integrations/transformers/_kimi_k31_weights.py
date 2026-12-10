@@ -60,6 +60,19 @@ def bind_kimi_k31_native(
             stored = _DTYPES.get(metadata["dtype"])
             if stored is None:
                 raise ValueError(f"Unsupported native K3.1 dtype: {name}")
+            if stored == ir.DataType.UINT8 and not (
+                ".block_sparse_moe.experts." in name
+                and (
+                    (name.endswith(".weight_packed") and dtype == ir.DataType.FLOAT4E2M1)
+                    or (
+                        name.endswith(".weight_scale")
+                        and dtype in {None, ir.DataType.FLOAT8E8M0}
+                    )
+                )
+            ):
+                raise ValueError(
+                    f"UINT8 is only supported for explicit native MXFP4 layouts: {name}"
+                )
             if stored != ir.DataType.UINT8:
                 fp32 = name.endswith(
                     (".A_log", ".dt_bias", ".e_score_correction_bias")
