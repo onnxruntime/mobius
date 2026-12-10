@@ -59,12 +59,18 @@ See the [model documentation](https://onnxruntime.github.io/mobius/models/index.
 ### GNM articulated head meshes
 
 `mobius build --model google/gnm-v3 --dtype f32 --output gnm-output` imports the
-pinned Apache-2.0 native NPZ release. The graph takes float32 `identity [B,253]`,
+pinned Apache-2.0 native NPZ release. The graph takes `identity [B,253]`,
 `expression [B,383]`, `rotations [B,4,3]` (axis-angle radians), and
 `translation [B,3]`, and returns all `vertices [B,17821,3]`. Joint ordering is
 neck, head, left eye, right eye. Supply zero-valued tensors for neutral controls;
 all inputs share the same batch size. Mesh topology/UVs remain in the original
-NPZ archive. Only float32 is qualified; reduced precision and quantization are
+NPZ archive. Inputs, output and arithmetic are float32 by default.
+`--dtype bf16` exports BF16 weights, inputs, output and arithmetic, converting
+the native float32 checkpoint at load time. BF16 contractions use MatMul because
+ONNX Einsum does not accept BF16. Export and package reload are checked, but
+BF16 ORT inference is not qualified: ORT 1.32 CPU lacks the required BF16 MatMul
+kernel. Use `--dtype f32` for the validated CPU inference path; no automatic
+float32 fallback is inserted into BF16 exports. Float16 and quantization remain
 rejected. GNM is not a token-generating model and does not use ORT GenAI.
 
 Full-checkpoint CUDA L4 and 24-frame semantic L5 references are regenerated with

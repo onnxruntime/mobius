@@ -6,9 +6,10 @@ from __future__ import annotations
 import hashlib
 
 import numpy as np
+import onnx_ir as ir
 import pytest
 
-from mobius import build, build_from_module
+from mobius import ModelPackage, build, build_from_module
 from mobius.integrations._gnm import gnm_archive_path, read_gnm_config
 from mobius.models.gnm import GNM_REVISION, GNMConfig, GNMHeadModel
 from mobius.tasks import MeshGenerationTask
@@ -37,6 +38,39 @@ def test_gnm_public_build_accepts_task_object(gnm_archive):
     assert all(
         value.const_value is not None for value in package["model"].graph.initializers.values()
     )
+
+
+def test_gnm_bf16_native_weights_and_package_roundtrip(gnm_archive, tmp_path):
+    import onnx
+    import torch
+
+    with np.load(gnm_archive, allow_pickle=False) as archive:
+        arrays = dict(archive)
+    original = np.linspace(-0.2, 0.3, 42, dtype=np.float32).reshape(2, 7, 3)
+    arrays["vertex_identity_basis"] = original
+    np.savez(gnm_archive, **arrays)
+    package = build(str(gnm_archive), dtype="bf16", task=MeshGenerationTask())
+    directory = tmp_path / "package"
+    package.save(directory, max_workers=1)
+    restored = ModelPackage.load(directory)
+    restored.save(tmp_path / "restored", max_workers=1)
+    onnx.checker.check_model(str(tmp_path / "restored" / "model.onnx"), full_check=True)
+    graph = restored["model"].graph
+    assert all(v.dtype == ir.DataType.BFLOAT16 for v in [*graph.inputs, *graph.outputs])
+    assert not any(node.op_type == "Einsum" for node in graph)
+    assert any(node.op_type == "MatMul" for node in graph)
+    for node in graph:
+        for value in node.outputs:
+            if value.dtype is not None and value.dtype.is_floating_point():
+                assert value.dtype == ir.DataType.BFLOAT16
+    assert {
+        value.dtype for value in graph.initializers.values() if value.dtype.is_floating_point()
+    } == {ir.DataType.BFLOAT16}
+    loaded = graph.initializers["vertex_identity_basis"].const_value.numpy()
+    np.testing.assert_array_equal(
+        loaded.astype(np.float32), torch.from_numpy(original).bfloat16().float().numpy()
+    )
+    assert not np.array_equal(loaded.astype(np.float32), original)
 
 
 def test_gnm_native_revision_and_checksum_are_enforced(gnm_archive, monkeypatch):
@@ -80,5 +114,7 @@ def test_gnm_public_build_rejects_unsupported_options_before_download(monkeypatc
         pytest.fail("Unsupported GNM options must fail before network I/O")
 
     monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
-    with pytest.raises(ValueError, match=r"float32 only|unsupported build options"):
+    with pytest.raises(
+        ValueError, match=r"supports float32 and bfloat16|unsupported build options"
+    ):
         build("google/gnm-v3", **kwargs)

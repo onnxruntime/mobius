@@ -22,7 +22,7 @@ class MeshGenerationTask(ModelTask):
         config.validate()
         graph, builder = _make_graph()
         inputs = [
-            builder.input(name, dtype=ir.DataType.FLOAT, shape=shape)
+            builder.input(name, dtype=config.dtype, shape=shape)
             for name, shape in (
                 ("identity", ["batch", config.identity_dim]),
                 ("expression", ["batch", config.expression_dim]),
@@ -31,7 +31,7 @@ class MeshGenerationTask(ModelTask):
             )
         ]
         vertices = module(builder.op, *inputs)
-        vertices.type = ir.TensorType(ir.DataType.FLOAT)
+        vertices.type = ir.TensorType(config.dtype)
         vertices.shape = ir.Shape(["batch", config.num_vertices, 3])
         builder.add_output(vertices, "vertices")
         return ModelPackage({"model": _make_model(graph)}, config=config)

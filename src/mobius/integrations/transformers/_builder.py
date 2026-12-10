@@ -400,7 +400,7 @@ def build_transformers_model(
         selected = sorted(name for name, enabled in unsupported.items() if enabled)
         if selected:
             raise ValueError(
-                "GNM only supports native float32 mesh generation; remove these "
+                "GNM only supports native float32/bfloat16 mesh generation; remove these "
                 "unsupported build options: " + ", ".join(selected)
             )
         return build_gnm(

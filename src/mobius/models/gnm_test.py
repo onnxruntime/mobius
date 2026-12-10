@@ -56,14 +56,14 @@ def test_gnm_build_and_bind_identity_skinning(tmp_path):
     np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=1e-5)
 
 
-@pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16, ir.DataType.BFLOAT16])
+@pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16])
 def test_gnm_rejects_unqualified_dtype_at_construction_and_build(dtype):
     config = GNMConfig(num_vertices=7, identity_dim=2, expression_dim=3)
-    with pytest.raises(ValueError, match="float32 only"):
+    with pytest.raises(ValueError, match="supports float32 and bfloat16"):
         GNMHeadModel(dataclasses.replace(config, dtype=dtype))
     module = GNMHeadModel(config)
     config.dtype = dtype
-    with pytest.raises(ValueError, match="float32 only"):
+    with pytest.raises(ValueError, match="supports float32 and bfloat16"):
         MeshGenerationTask().build(module, config)
 
 

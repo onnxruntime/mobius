@@ -103,12 +103,13 @@ def build_gnm(
     from mobius.tasks import MeshGenerationTask
 
     resolved_dtype = resolve_dtype(dtype) or ir.DataType.FLOAT
-    if resolved_dtype != ir.DataType.FLOAT:
-        raise ValueError("GNM supports float32 only; select dtype='f32'.")
+    if resolved_dtype not in (ir.DataType.FLOAT, ir.DataType.BFLOAT16):
+        raise ValueError("GNM supports float32 and bfloat16; select dtype='f32' or 'bf16'.")
     path = gnm_archive_path(model_id, revision)
     is_local = pathlib.Path(model_id).is_file()
     with np.load(path, allow_pickle=False) as archive:
         config = read_gnm_config(archive)
+        config.dtype = resolved_dtype
         module = GNMHeadModel(config)
         package = build_from_module(
             module, config, MeshGenerationTask(), execution_provider=execution_provider
