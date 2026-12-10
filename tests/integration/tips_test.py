@@ -130,6 +130,7 @@ def test_tipsv2_full_checkpoint(tmp_path, device):
     restored.save(str(restored_path))
     options = ort.SessionOptions()
     options.enable_profiling = True
+    options.profile_file_prefix = str(tmp_path / "tips-profile")
     provider = "CUDAExecutionProvider" if device == "cuda" else "CPUExecutionProvider"
     session = ort.InferenceSession(
         str(restored_path / "model.onnx"),
