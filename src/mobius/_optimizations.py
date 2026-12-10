@@ -46,9 +46,11 @@ __all__ = [
 
 import contextlib
 import dataclasses
+import functools
 import logging
 import warnings
 from collections.abc import Callable
+from typing import Concatenate, ParamSpec
 
 import onnx
 import onnx_ir as ir
@@ -60,6 +62,7 @@ from onnxscript.rewriter import rewrite
 from mobius._constants import LAZY_SOURCE_FILES_META_KEY
 from mobius._execution_providers import EpCapabilities, ep_registry
 from mobius._flags import flags
+from mobius._moe_policy import native_moe_available, unsupported_moe
 from mobius._passes import (
     FoldConcatInitializersPass,
     FoldTransposedInitializerPass,
@@ -666,6 +669,37 @@ def _get_optimization_passes(
 # ---------------------------------------------------------------------------
 
 
+_P = ParamSpec("_P")
+
+
+def _preserve_gguf_external_initializers(
+    function: Callable[Concatenate[ir.Model, _P], None],
+) -> Callable[Concatenate[ir.Model, _P], None]:
+    @functools.wraps(function)
+    def wrapped(model: ir.Model, *args: _P.args, **kwargs: _P.kwargs) -> None:
+        if model.metadata_props.get("mobius.gguf.original_external_data") != "1":
+            function(model, *args, **kwargs)
+            return
+        external = [
+            (value, value.const_value)
+            for graph in model.graphs()
+            for value in graph.initializers.values()
+            if isinstance(value.const_value, ir.ExternalTensor)
+        ]
+        # Shape/type inference and graph fusions remain available, but folding
+        # must never decode or transcode original container-backed weights.
+        for value, _ in external:
+            value.const_value = None
+        try:
+            function(model, *args, **kwargs)
+        finally:
+            for value, tensor in external:
+                value.const_value = tensor
+
+    return wrapped
+
+
+@_preserve_gguf_external_initializers
 def optimize_model(
     model: ir.Model,
     ep: str = "default",
@@ -774,7 +808,53 @@ def optimize_model(
     moe_fallback = flags.experimental_opset29 and (
         caps.name == "onnx-standard" or not caps.supports_fused_moe
     )
-    register_function_bodies(model, moe_fallback=moe_fallback)
+    qmoe_fallback = moe_fallback and caps.name == "onnx-standard"
+    for root in (model.graph, *(function.graph for function in model.functions.values())):
+        for node in root.all_nodes():
+            if node.domain != "com.microsoft" or node.op_type not in {"MoE", "QMoE"}:
+                continue
+            if node.op_type == "MoE" and moe_fallback:
+                continue
+            if node.op_type == "QMoE" and qmoe_fallback:
+                if node.overload and node.op_identifier() not in model.functions:
+                    raise unsupported_moe(
+                        "Cannot lower a QMoE overload with no function body."
+                    )
+                continue
+            if node.overload or node.op_identifier() in model.functions:
+                raise unsupported_moe(
+                    f"A local {node.op_type} function cannot substitute for the native kernel."
+                )
+            data = node.inputs[0] if node.inputs else None
+            node_dtype = data.dtype if data is not None and data.dtype is not None else dtype
+            if not native_moe_available(caps, node_dtype, packed=node.op_type == "QMoE"):
+                raise unsupported_moe(
+                    f"{caps.name!r} cannot execute native {node.op_type} at {node_dtype}; "
+                    "Selected-expert INT4/INT3 QDQ requires experimental opset 29 on onnx-standard."
+                )
+            if node.op_type == "QMoE":
+                if any(
+                    node.attributes.get_int(name, 4) not in {4, 8}
+                    for name in (
+                        "expert_weight_bits",
+                        "fc1_expert_weight_bits",
+                        "fc2_expert_weight_bits",
+                        "fc3_expert_weight_bits",
+                    )
+                ):
+                    raise unsupported_moe("Native QMoE has no qualified packed bit-width ABI.")
+                if node.attributes.get_string("quant_type", "int") == "fp4" and (
+                    caps.name != "cuda"
+                    or node_dtype not in {ir.DataType.FLOAT16, ir.DataType.BFLOAT16}
+                ):
+                    raise unsupported_moe("Native FP4 QMoE requires CUDA FP16 or BF16.")
+                if (
+                    caps.name == "cuda"
+                    and len(node.inputs) > 14
+                    and node.inputs[14] is not None
+                ):
+                    raise unsupported_moe("CUDA QMoE does not honor explicit routing weights.")
+    register_function_bodies(model, moe_fallback=moe_fallback, qmoe_fallback=qmoe_fallback)
 
     # Build InlinePass criteria: expand custom ops this EP doesn't support.
     def _should_inline(func: ir.Function) -> bool:
@@ -806,8 +886,10 @@ def optimize_model(
         # registered but uninlined (kernels take precedence over local functions).
         if func.domain == "com.microsoft" and func.name == "MatMulNBits":
             return not caps.supports_matmul_nbits
-        if func.domain == "com.microsoft" and func.name in {"MoE", "QMoE"}:
+        if func.domain == "com.microsoft" and func.name == "MoE":
             return moe_fallback
+        if func.domain == "com.microsoft" and func.name == "QMoE":
+            return qmoe_fallback
         return False
 
     trace_entries: list[_TraceEntry] = []
@@ -889,7 +971,11 @@ def optimize_model(
     # Fusion assertion: warn if GQA was expected but no GQA nodes produced.
     if gqa_allowed and dtype in caps.gqa_dtypes:
         gqa_count = _count_ops(model, "GroupQueryAttention")
-        attn_count = _count_ops(model, "Attention")
+        attn_count = sum(
+            node.op_type == "Attention"
+            and node.metadata_props.get("mobius.attention.preserve_standard") != "true"
+            for node in model.graph.all_nodes()
+        )
         if gqa_count == 0 and attn_count > 0:
             warnings.warn(
                 f"GQA fusion expected for ep={ep!r}/dtype={dtype} but found "
@@ -943,6 +1029,7 @@ def optimize_model(
         validate_standard_onnx(model, component=model.graph.name or model_role)
 
 
+@_preserve_gguf_external_initializers
 def fold_initializers_after_weights(model: ir.Model) -> None:
     """Lazily fold initializer matrix Transpose and Concat nodes.
 

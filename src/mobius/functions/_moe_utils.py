@@ -28,6 +28,7 @@ def validate_config_parameters(
     limit: float,
     dtype: ir.DataType,
     caller: str,
+    allowed_dtypes: tuple[ir.DataType, ...] = (ir.DataType.FLOAT, ir.DataType.FLOAT16),
 ) -> tuple[float, float, float]:
     """Validate shared invariants and return binary32-rounded alpha/beta/limit."""
     if any(type(d) is not int or d <= 0 for d in (experts, hidden, intermediate)):
@@ -43,8 +44,9 @@ def validate_config_parameters(
     alpha, beta, limit = float32_parameters(alpha, beta, limit)
     if not math.isfinite(alpha) or not math.isfinite(beta):
         raise ValueError(f"{caller}: activation alpha/beta must be finite in ONNX FLOAT")
-    if dtype not in (ir.DataType.FLOAT, ir.DataType.FLOAT16):
-        raise ValueError(f"{caller}: only FLOAT and FLOAT16 are supported")
+    if dtype not in allowed_dtypes:
+        allowed = " and ".join(str(value) for value in allowed_dtypes)
+        raise ValueError(f"{caller}: only {allowed} are supported")
     return alpha, beta, limit
 
 

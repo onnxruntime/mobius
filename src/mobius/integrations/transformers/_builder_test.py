@@ -25,6 +25,7 @@ from mobius.integrations._block_quant import BlockQuantScheme
 from mobius.integrations.diffusers import _builder as diffusers_builder
 from mobius.integrations.transformers import _builder as transformers_builder
 from mobius.integrations.transformers import _config_resolver
+from mobius.tasks import CausalLMTask
 
 
 class _DummyModule(nn.Module):
@@ -160,29 +161,11 @@ def test_native_gptoss_selects_streaming_before_eager_loader(
     )
 
 
-def test_gptoss_dequantize_builds_dense_and_uses_eager_preprocessing(
-    monkeypatch, tmp_path, caplog
-) -> None:
-    from mobius.integrations.transformers import _gptoss_weights
+def test_gptoss_dequantize_rejects_before_graph_or_weight_io(monkeypatch, tmp_path) -> None:
+    from mobius import SparseMoEExportError
 
     hf_config = type("HFConfig", (), {"model_type": "gpt_oss"})()
     source_config = _native_gptoss_config()
-    package = ModelPackage(
-        {"model": ir.Model(ir.Graph([], [], nodes=[], name="model"), ir_version=11)}
-    )
-    built_configs = []
-    module_instances = []
-    preprocess_inputs = []
-
-    class DenseGPTOSSModule(_DummyModule):
-        def __init__(self, config):
-            super().__init__(config)
-            module_instances.append(self)
-
-        def preprocess_weights(self, state_dict):
-            preprocess_inputs.append(state_dict)
-            return {}
-
     monkeypatch.setattr(
         transformers_builder,
         "_load_transformers_config",
@@ -192,7 +175,7 @@ def test_gptoss_dequantize_builds_dense_and_uses_eager_preprocessing(
         transformers_builder,
         "_resolve_module_class",
         lambda *args, **kwargs: (
-            DenseGPTOSSModule,
+            _DummyModule,
             "text-generation",
             "gpt_oss",
         ),
@@ -203,38 +186,20 @@ def test_gptoss_dequantize_builds_dense_and_uses_eager_preprocessing(
         lambda *args, **kwargs: source_config,
     )
 
-    def build_dense(_module, config, *args, **kwargs):
-        built_configs.append((config, kwargs["execution_provider"]))
-        return package
-
-    monkeypatch.setattr(transformers_builder, "build_from_module", build_dense)
-    checkpoint_state = {"packed": object()}
-    eager = mock.Mock(return_value=checkpoint_state)
-    stream = mock.Mock(side_effect=AssertionError("dense export must not stream native QMoE"))
+    build = mock.Mock(side_effect=AssertionError("must fail before graph build"))
+    eager = mock.Mock(side_effect=AssertionError("must fail before weight I/O"))
+    monkeypatch.setattr(transformers_builder, "build_from_module", build)
     monkeypatch.setattr(transformers_builder, "_download_weights", eager)
-    monkeypatch.setattr(
-        _gptoss_weights,
-        "stream_gptoss_mxfp4_safetensors_to_package",
-        stream,
-    )
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
 
-    result = transformers_builder.build_transformers_model(
-        str(checkpoint),
-        keep_quantized=False,
-    )
-
-    assert result is package
-    assert built_configs[0][0].quantization is None
-    assert built_configs[0][1] == "default"
-    assert module_instances[0].config.quantization is None
-    assert module_instances[0]._dequantize_mxfp4_checkpoint is True
-    assert preprocess_inputs == [checkpoint_state]
-    eager.assert_called_once_with(str(checkpoint), revision=None)
-    stream.assert_not_called()
-    assert package["model"].graph.name == "gpt_oss/model"
-    assert "can require substantial host memory" in caplog.text
+    with pytest.raises(SparseMoEExportError, match="cannot use keep_quantized=False"):
+        transformers_builder.build_transformers_model(
+            str(checkpoint),
+            keep_quantized=False,
+        )
+    build.assert_not_called()
+    eager.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -265,7 +230,9 @@ def test_native_gptoss_contract_fails_before_graph_or_weight_io(
     monkeypatch.setattr(transformers_builder, "build_from_module", build)
     monkeypatch.setattr(transformers_builder, "_download_weights", eager)
 
-    with pytest.raises(ValueError, match=message):
+    from mobius import SparseMoEExportError
+
+    with pytest.raises(SparseMoEExportError, match=message):
         transformers_builder.build_transformers_model(
             "openai/gpt-oss-120b",
             execution_provider=execution_provider,
@@ -837,6 +804,56 @@ def test_transformers_build_uses_canonical_weight_loader(monkeypatch) -> None:
 
     assert result is package
     download.assert_called_once_with("fake/model", revision=None)
+
+
+def test_dense_paged_qwen_routes_task_and_rejects_explicit_dynamic_task(monkeypatch) -> None:
+    hf_config = type("HFConfig", (), {"model_type": "qwen3"})()
+    config = make_config(
+        model_type="qwen3",
+        dtype=ir.DataType.FLOAT16,
+        rope_type="default",
+        attn_qk_norm=True,
+        head_dim=16,
+    )
+    package = ModelPackage(
+        {"model": ir.Model(ir.Graph([], [], nodes=[], name="model"), ir_version=11)},
+        config=config,
+    )
+    tasks = []
+    monkeypatch.setattr(
+        transformers_builder,
+        "_load_transformers_config",
+        lambda *args, **kwargs: (hf_config, False),
+    )
+    monkeypatch.setattr(
+        transformers_builder,
+        "_select_primary_config",
+        lambda value: (value, value, "qwen3"),
+    )
+    monkeypatch.setattr(
+        transformers_builder,
+        "_resolve_module_class",
+        lambda *args, **kwargs: (_DummyModule, args[3], "qwen3"),
+    )
+    monkeypatch.setattr(_config_resolver, "_config_from_hf", lambda *args, **kwargs: config)
+
+    def fake_build(_module, _config, task, **kwargs):
+        tasks.append(task)
+        return package
+
+    monkeypatch.setattr(transformers_builder, "build_from_module", fake_build)
+    monkeypatch.setattr(transformers_builder, "_download_weights", lambda *args, **kwargs: {})
+    assert (
+        transformers_builder.build_transformers_model(
+            "fake/model", export_paged_attention=True
+        )
+        is package
+    )
+    assert isinstance(tasks[0], CausalLMTask) and tasks[0]._paged_cache
+    with pytest.raises(ValueError, match="paged_cache=True"):
+        transformers_builder.build_transformers_model(
+            "fake/model", export_paged_attention=True, task=CausalLMTask()
+        )
 
 
 def test_text_only_resolution_ignores_multimodal_parent_architecture() -> None:

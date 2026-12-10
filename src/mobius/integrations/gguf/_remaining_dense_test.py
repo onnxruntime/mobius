@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import dataclasses
-import json
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,12 +18,15 @@ from onnxscript import GraphBuilder
 
 from mobius._builder import build_from_module
 from mobius._constants import OPSET_VERSION
+from mobius._flags import override_flags
 from mobius._registry import registry
 from mobius._testing import make_config
 from mobius._testing.ort_inference import OnnxModelSession
+from mobius.functions._lowering_test_utils import expand_grouped_matmul
 from mobius.integrations.gguf import build_from_gguf
 from mobius.integrations.gguf._arch_registry import get_arch_spec
 from mobius.integrations.gguf._builder import _serialize_route_graph_config
+from mobius.integrations.gguf._builder_core_test import _build_grouped_gguf
 from mobius.integrations.gguf._config_mapping import gguf_to_config
 from mobius.integrations.gguf._remaining_dense import (
     validate_remaining_dense_tensor_contract,
@@ -503,6 +505,7 @@ def test_glm_dsa_indexer_schedule_preserves_explicit_and_legacy_defaults() -> No
         gguf_to_config(source)
 
 
+@pytest.mark.opset29
 def test_glm_dsa_alias_closes_schedule_weights_and_dense_execution(
     tmp_path: Path,
 ) -> None:
@@ -518,17 +521,8 @@ def test_glm_dsa_alias_closes_schedule_weights_and_dense_execution(
 
     path = tmp_path / "glm_dsa-alias.gguf"
     _write_gguf(path, source)
-    package = build_from_gguf(path, keep_quantized=False)
-    assert package.gguf_architecture == "glm-dsa"
-    assert package.config._gguf_arch == "glm-dsa"
-    route = json.loads(package.gguf_import_route)
-    assert route["task"]["class"].endswith(".GlmMoeDsaTask")
-    initializers = package["model"].graph.initializers
-    assert all(initializer.const_value is not None for initializer in initializers.values())
-    assert any(name.startswith("model.layers.0.self_attn.indexer.") for name in initializers)
-    assert not any(
-        name.startswith("model.layers.1.self_attn.indexer.") for name in initializers
-    )
+    with pytest.raises(ValueError, match=r"IndexShare.*no standard ONNX schema"):
+        _build_grouped_gguf(path)
 
     dense_config = dataclasses.replace(config, use_dsa=False)
     state_dict = {
@@ -544,9 +538,12 @@ def test_glm_dsa_alias_closes_schedule_weights_and_dense_execution(
     )
     module = GlmMoeDsaCausalLMModel(dense_config)
     state_dict = module.preprocess_weights(state_dict)
-    dense_package = build_from_module(module, dense_config, task="glm-moe-dsa")
+    with override_flags(experimental_opset29=True):
+        dense_package = build_from_module(
+            module, dense_config, task="glm-moe-dsa", execution_provider="onnx-standard"
+        )
     dense_package.apply_weights(state_dict)
-    session = OnnxModelSession(dense_package["model"])
+    session = OnnxModelSession(expand_grouped_matmul(dense_package["model"]))
     tokens = np.array([[1, 3]], dtype=np.int64)
     feeds: dict[str, np.ndarray] = {
         "input_ids": tokens,
@@ -633,6 +630,7 @@ def test_exact_tensor_closures_fail_closed(
         (_glm_fixture, "glm_moe_dsa"),
     ],
 )
+@pytest.mark.opset29
 def test_tiny_gguf_closes_graph_and_weight_loading(
     factory,
     expected_model_type: str,
@@ -641,24 +639,25 @@ def test_tiny_gguf_closes_graph_and_weight_loading(
     source = factory()
     path = tmp_path / f"{source.architecture}.gguf"
     _write_gguf(path, source)
-    package = build_from_gguf(path, keep_quantized=False)
+    if source.architecture == "glm-dsa":
+        with pytest.raises(ValueError, match=r"IndexShare.*no standard ONNX schema"):
+            _build_grouped_gguf(path)
+        return
+    package = _build_grouped_gguf(path)
 
     assert package.config.model_type == expected_model_type
     assert all(
         initializer.const_value is not None
         for initializer in package["model"].graph.initializers.values()
     )
-    if source.architecture == "glm-dsa":
-        assert (
-            "shared-indexer-selection" in package["model"].metadata_props["mobius.cache_abi"]
-        )
 
 
+@pytest.mark.opset29
 def test_minimax_m2_prefill_matches_cached_decode(tmp_path: Path) -> None:
     source = _m2_fixture()
     path = tmp_path / "minimax-m2.gguf"
     _write_gguf(path, source)
-    model = build_from_gguf(path, keep_quantized=False)["model"]
+    model = _build_grouped_gguf(path)["model"]
     session = OnnxModelSession(model)
     tokens = np.array([[2, 5, 7]], dtype=np.int64)
     empty = np.empty((1, 1, 0, 8), dtype=np.float32)
@@ -755,11 +754,12 @@ def test_minimax_m2_router_matches_selection_only_bias_and_floor() -> None:
     np.testing.assert_allclose(actual_weights, expected_weights, rtol=1e-6)
 
 
+@pytest.mark.opset29
 def test_minimax_m2_static_cache_uses_standard_kv_contract(tmp_path: Path) -> None:
     source = _m2_fixture()
     path = tmp_path / "minimax-m2-static.gguf"
     _write_gguf(path, source)
-    graph = build_from_gguf(
+    graph = _build_grouped_gguf(
         path,
         keep_quantized=False,
         static_cache=True,
@@ -771,11 +771,12 @@ def test_minimax_m2_static_cache_uses_standard_kv_contract(tmp_path: Path) -> No
     assert any(node.op_type == "TensorScatter" for node in graph)
 
 
+@pytest.mark.opset29
 def test_mistral4_latent_cache_prefill_matches_decode(tmp_path: Path) -> None:
     source = _m4_fixture()
     path = tmp_path / "mistral4.gguf"
     _write_gguf(path, source)
-    model = build_from_gguf(path, keep_quantized=False)["model"]
+    model = _build_grouped_gguf(path)["model"]
     session = OnnxModelSession(model)
     tokens = np.array([[1, 4, 9]], dtype=np.int64)
     empty = np.empty((1, 1, 0, 6), dtype=np.float32)
@@ -813,24 +814,27 @@ def test_mistral4_latent_cache_prefill_matches_decode(tmp_path: Path) -> None:
     assert "no-value-cache" in model.metadata_props["mobius.cache_abi"]
 
 
+@pytest.mark.opset29
 def test_mistral4_latent_cache_matches_expanded_mla_reference(
     tmp_path: Path,
 ) -> None:
     source = _m4_fixture()
     path = tmp_path / "mistral4-reference.gguf"
     _write_gguf(path, source)
-    package = build_from_gguf(path, keep_quantized=False)
+    package = _build_grouped_gguf(path)
     latent_model = package["model"]
     config = dataclasses.replace(
         package.config,
         partial_rotary_factor=1.0,
         num_key_value_heads=package.config.num_attention_heads,
     )
-    expanded_model = build_from_module(
-        DeepSeekV3CausalLMModel(config),
-        config,
-        CausalLMTask(),
-    )["model"]
+    with override_flags(experimental_opset29=True):
+        expanded_model = build_from_module(
+            DeepSeekV3CausalLMModel(config),
+            config,
+            CausalLMTask(),
+            execution_provider="onnx-standard",
+        )["model"]
 
     latent_initializers = latent_model.graph.initializers
     for name, initializer in expanded_model.graph.initializers.items():
@@ -884,7 +888,7 @@ def test_mistral4_latent_cache_matches_expanded_mla_reference(
             "past_key_values.1.key": np.empty((1, 1, 0, 6), dtype=np.float32),
         }
     )
-    expanded = OnnxModelSession(expanded_model).run(
+    expanded = OnnxModelSession(expand_grouped_matmul(expanded_model)).run(
         {
             "input_ids": tokens,
             "attention_mask": attention_mask,

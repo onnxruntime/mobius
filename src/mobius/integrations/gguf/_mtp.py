@@ -301,6 +301,13 @@ def mtp_architecture_capabilities() -> MappingProxyType[str, MtpArchitectureCapa
 def validate_mtp_tensor_contract(gguf_model) -> None:
     """Reject unsupported or incomplete MTP metadata/tensors before graph construction."""
     architecture = gguf_model.architecture
+    if architecture == "qwen4exp":
+        # Qwen4's grouped hidden norm and head mixer are not the Qwen3.5 NextN ABI.
+        # Its architecture validator checks the complete physical tensor closure.
+        from mobius.integrations.gguf._qwen4_exp import validate_qwen4exp_tensor_contract
+
+        validate_qwen4exp_tensor_contract(gguf_model, source="Qwen4 MTP")
+        return
     metadata = gguf_model.metadata
     tensor_names = set(gguf_model.tensor_names)
     exact_key = f"{architecture}.nextn_predict_layers"
@@ -616,6 +623,7 @@ def build_mtp_head_from_gguf(
     preserve_quantization: bool,
     execution_provider: str = "default",
     on_preflight: Callable[[GGUFQuantizationReport], None] | None = None,
+    lossless_packed: bool = False,
 ) -> ModelPackage | None:
     """Build the Qwen3.5/3.8 MTP head sidecar :class:`ModelPackage` from GGUF.
 
@@ -631,6 +639,7 @@ def build_mtp_head_from_gguf(
         _load_quantized_state_dict,
         _normalize_gguf_weights,
         _preflight_quantization_report,
+        _reject_packed_routed_experts,
         _replace_native_block_linears,
     )
     from mobius.integrations.gguf._tensor_processors import process_tensors
@@ -641,6 +650,23 @@ def build_mtp_head_from_gguf(
     mtp_blocks = getattr(config, "_gguf_mtp_block_indices", None)
     if not mtp_blocks:
         return None
+    if not lossless_packed:
+        _reject_packed_routed_experts(
+            gguf_model,
+            tensor_names=(
+                name
+                for name in gguf_model.tensor_names
+                if any(name.startswith(f"blk.{index}.") for index in mtp_blocks)
+            ),
+        )
+    if gguf_model.architecture == "qwen4exp" and lossless_packed:
+        from mobius.integrations.gguf._qwen4_moe import build_qwen4_mtp
+
+        return build_qwen4_mtp(
+            gguf_model,
+            config,
+            execution_provider=execution_provider,
+        )
     validate_mtp_tensor_contract(gguf_model)
     if len(mtp_blocks) != 1:
         raise ValueError(
@@ -668,6 +694,10 @@ def build_mtp_head_from_gguf(
         )
         mtp_config.use_expert_bias = f"blk.{mtp_block_index}.exp_probs_b" in tensor_names
     module = HyV3MtpModel(mtp_config) if is_hy_v3 else Qwen35MtpModel(mtp_config)
+    if lossless_packed:
+        from mobius.integrations.gguf._packed import use_original_gguf_norms
+
+        effective_norms = use_original_gguf_norms(module, gguf_arch)
 
     def _mapper(gguf_name: str, _arch: str) -> str | None:
         if not use_dedicated_norm and gguf_name == "output_norm.weight":
@@ -705,6 +735,27 @@ def build_mtp_head_from_gguf(
         execution_provider=execution_provider,
     )
     pkg.gguf_quantization_report = quantization_report
+    if lossless_packed:
+        from mobius.integrations.gguf._packed import bind_packed_weights
+
+        def preprocess_original(state):
+            state = process_tensors(state, mtp_config)
+            state = _normalize_gguf_weights(
+                state, gguf_arch, mtp_config, effective_norms=effective_norms
+            )
+            if is_hy_v3:
+                state = module.preprocess_weights(state)
+            return state
+
+        bind_packed_weights(
+            pkg,
+            gguf_model,
+            module,
+            mtp_config,
+            name_mapper=_mapper,
+            preprocess=preprocess_original,
+        )
+        return pkg
 
     if preserve_quantization:
         state_dict = _load_quantized_state_dict(

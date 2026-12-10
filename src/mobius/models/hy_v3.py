@@ -137,29 +137,10 @@ class HyV3MoEBlock(MoELayer):
         self._fp32_combine = bool(getattr(config, "enable_moe_fp32_combine", True))
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value):
-        assert self.experts is not None
-        routing_weights, selected_experts = self.gate(
-            op, hidden_states, self.e_score_correction_bias
+        # The reference rounds each FP32-weighted contribution before combining.
+        routed = self._grouped_forward(
+            op, hidden_states, self.e_score_correction_bias, fp32_weighting=True
         )
-        routed = None
-        for expert_idx, expert in enumerate(self.experts):
-            expert_output = expert(op, hidden_states)
-            expert_id = op.Constant(value_int=expert_idx)
-            match = op.Equal(selected_experts, expert_id)
-            match_float = op.CastLike(match, routing_weights)
-            weight = op.ReduceSum(
-                op.Mul(routing_weights, match_float),
-                [-1],
-                keepdims=True,
-            )
-            # Official HYV3 multiplies by fp32 routing weights, then casts each
-            # selected-expert contribution before accumulating in activation dtype.
-            contribution = op.CastLike(
-                op.Mul(op.Cast(expert_output, to=ir.DataType.FLOAT), weight),
-                hidden_states,
-            )
-            routed = contribution if routed is None else op.Add(routed, contribution)
-        assert routed is not None
         shared = self.shared_experts(op, hidden_states)
         if self._fp32_combine:
             combined = op.Add(
