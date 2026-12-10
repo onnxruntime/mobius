@@ -476,6 +476,11 @@ class GgufShardSet:
             raise KeyError(f"Tensor {name!r} not found in split set.")
         return shard.tensor_storage_range(name)
 
+    @property
+    def source_models(self) -> tuple[GGUFModel, ...]:
+        """Every opened shard in split order, including metadata-only shards."""
+        return tuple(self._shards)
+
     def tensor_source_model(self, name: str) -> GGUFModel:
         """Return the original shard owning a tensor."""
         if name not in self._owner:
