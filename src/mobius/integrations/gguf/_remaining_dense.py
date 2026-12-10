@@ -387,6 +387,24 @@ def _validate_glm_dsa(model) -> None:
     }
     actual = set(model.tensor_names)
     float_auxiliaries = {"output_norm.weight"}
+    if metadata.get(f"{arch}.nextn_predict_layers", 0):
+        from mobius.integrations.gguf._glm_dsa_mtp import validate_glm_dsa_mtp
+
+        validate_glm_dsa_mtp(model)
+        prefix = f"blk.{layers}.nextn."
+        required.update(
+            {
+                prefix + "eh_proj.weight": (hidden, 2 * hidden),
+                prefix + "enorm.weight": (hidden,),
+                prefix + "hnorm.weight": (hidden,),
+                prefix + "shared_head_norm.weight": (hidden,),
+            }
+        )
+        float_auxiliaries.update(
+            prefix + name + ".weight" for name in ("enorm", "hnorm", "shared_head_norm")
+        )
+        layers += 1
+        indexer_types = [*indexer_types, "full"]
     for layer in range(layers):
         prefix = f"blk.{layer}."
         required.update(
@@ -414,7 +432,9 @@ def _validate_glm_dsa(model) -> None:
                 prefix + "ffn_norm.weight",
             }
         )
-        if indexer_types[layer] == "full":
+        if indexer_types[layer] == "full" or any(
+            name.startswith(prefix + "indexer.") for name in actual
+        ):
             required.update(
                 {
                     prefix + "indexer.k_norm.weight": (index_dim,),

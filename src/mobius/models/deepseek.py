@@ -233,6 +233,7 @@ class DeepSeekMLADecoderLayer(nn.Module):
     def __init__(self, config: ArchitectureConfig, is_moe: bool = False):
         super().__init__()
         linear_class = _linear_factory(config)
+        self.self_attn: PagedLatentMLA | DeepSeekMLA
         if config.export_paged_attention:
             # Feature-on: emit LATENT PagedAttention. An ineligible geometry
             # raises here (typed reason) rather than silently falling back.

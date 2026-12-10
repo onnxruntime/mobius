@@ -286,6 +286,66 @@ class TestMoELayer:
         assert counts[1][0] > counts[0][0]
         assert counts[0][1:] == counts[1][1:] == (3, 1, 1)
 
+    @pytest.mark.parametrize("dtype", [ir.DataType.BFLOAT16, ir.DataType.FLOAT])
+    @pytest.mark.parametrize("fp32_weighting", [False, True])
+    def test_grouped_dispatch_fp32_router_mixed_activation_dtype(
+        self, dtype, fp32_weighting, tmp_path
+    ):
+        import onnx
+        from onnx.reference import ReferenceEvaluator
+
+        config = make_config(
+            hidden_size=4,
+            intermediate_size=4,
+            moe_intermediate_size=4,
+            num_local_experts=3,
+            num_experts_per_tok=2,
+            hidden_act="silu",
+        )
+        layer = GroupedMoELayer(MoELayer(config))
+        graph, builder = _make_graph(name="mixed_router")
+        x = builder.input("x", dtype=dtype, shape=[2, 2, 4])
+        weights = builder.input("weights", dtype=ir.DataType.FLOAT, shape=[2, 2, 1])
+        ids = builder.input("ids", dtype=ir.DataType.INT64, shape=[2, 2])
+        output = layer._combine_experts(
+            builder.op,
+            x,
+            weights,
+            ids,
+            builder.op.Gather(x, 0, axis=1),
+            fp32_weighting=fp32_weighting,
+        )
+        output.type = ir.TensorType(dtype)
+        output.shape = ir.Shape([2, 4])
+        builder.add_output(output, "output")
+        model = _make_model(graph)
+        model.graph.opset_imports[""] = 29
+        rng = np.random.default_rng(42)
+        torch_dtype = torch.bfloat16 if dtype == ir.DataType.BFLOAT16 else torch.float32
+        path = tmp_path / "mixed_router.onnx"
+        ir.save(model, path)
+        onnx.checker.check_model(str(path), full_check=True)
+        values = rng.normal(0, 0.7, (2, 2, 4)).astype(dtype.numpy())
+        route = np.array([[0.413123, 0.586877], [0.623213, 0.376787]], np.float32)[..., None]
+        selected = np.array([[2, 0], [1, 2]], np.int64)
+        actual = ReferenceEvaluator(str(path)).run(
+            None, {"x": values, "weights": route, "ids": selected}
+        )[0]
+        hidden = torch.from_numpy(values.astype(np.float32)).to(torch_dtype)
+        routing = torch.from_numpy(route)
+        weighted = (
+            (hidden.float() * routing).to(torch_dtype)
+            if fp32_weighting
+            else hidden * routing.to(torch_dtype)
+        )
+        expected = weighted.sum(1)
+        np.testing.assert_allclose(
+            actual.astype(np.float32),
+            expected.to(torch_dtype).float().numpy(),
+            rtol=0,
+            atol=0 if dtype == ir.DataType.BFLOAT16 else 1e-7,
+        )
+
     def test_int4_olive_moe_emits_expert_major_qmoe(self):
         """Olive (blk32 int4) MoE emits a fused QMoE node, not per-expert MLPs."""
         config = make_config(

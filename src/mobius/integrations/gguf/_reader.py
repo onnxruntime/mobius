@@ -589,6 +589,11 @@ class GGUFModel:
             str(getattr(tensor.tensor_type, "name", tensor.tensor_type)),
         )
 
+    @property
+    def source_models(self) -> tuple[GGUFModel, ...]:
+        """Opened source files, including files without tensor payloads."""
+        return (self,)
+
     def tensor_source_model(self, name: str) -> GGUFModel:
         """Return the file owning a tensor, without reading its payload."""
         if name not in self._tensor_index:

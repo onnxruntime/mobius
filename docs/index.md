@@ -31,6 +31,7 @@ execution_providers
 
 api/index
 gguf-capability-catalog
+glm53-gguf
 feature-flags
 qmoe-lowering
 moe-lowering

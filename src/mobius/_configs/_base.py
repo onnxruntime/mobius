@@ -1518,6 +1518,8 @@ class ArchitectureConfig(BaseModelConfig):
         resolved = _resolve_dtype(config)
         if resolved is not None:
             options["dtype"] = resolved
+        elif model_type == "glm_moe_dsa":
+            options["dtype"] = ir.DataType.BFLOAT16
 
         # Quantization config. Block-scaled FP8 / packed-FP4 checkpoints
         # (DeepSeek-V4-Flash) are rejected here by #602's typed
