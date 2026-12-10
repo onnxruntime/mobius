@@ -378,6 +378,7 @@ def _kimi_k3_reference(
     return logits, state
 
 
+@pytest.mark.opset29
 class TestKimiK3GGUFBuild:
     @staticmethod
     def _inputs(
@@ -411,11 +412,12 @@ class TestKimiK3GGUFBuild:
 
     def test_reduced_authoritative_equations_match_ort(self, tmp_path: Path) -> None:
         from mobius._testing.ort_inference import OnnxModelSession
-        from mobius.integrations.gguf import build_from_gguf
 
         path = tmp_path / "kimi-k3-reference.gguf"
         tensors = _write_kimi_k3_gguf(path)
-        model = build_from_gguf(path)["model"]
+        from mobius.integrations.gguf._builder_core_test import _build_grouped_gguf
+
+        model = _build_grouped_gguf(path)["model"]
         tokens = np.asarray([[1, 2]], np.int64)
         expected_logits, expected_state = _kimi_k3_reference(tensors, tokens)
 
@@ -436,11 +438,12 @@ class TestKimiK3GGUFBuild:
     def test_float_runtime_replay_reorder_and_roundtrip(self, tmp_path: Path) -> None:
         from mobius._model_package import ModelPackage
         from mobius._testing.ort_inference import OnnxModelSession
-        from mobius.integrations.gguf import build_from_gguf
 
         path = tmp_path / "kimi-k3-f32.gguf"
         _write_kimi_k3_gguf(path)
-        package = build_from_gguf(path)
+        from mobius.integrations.gguf._builder_core_test import _build_grouped_gguf
+
+        package = _build_grouped_gguf(path)
         assert package.config.model_type == "kimi_k3"
         assert package.config.layer_types == ["kimi_k3_attention", "full_attention"]
         model = package["model"]
@@ -448,15 +451,15 @@ class TestKimiK3GGUFBuild:
         for expert in range(2):
             prefix = f"model.layers.1.block_sparse_moe.moe.experts.{expert}"
             np.testing.assert_array_equal(
-                model.graph.initializers[f"{prefix}.gate_proj.weight_t"].const_value.numpy(),
+                model.graph.initializers[f"{prefix}.gate_proj.weight"].const_value.numpy(),
                 11.0 + expert,
             )
             np.testing.assert_array_equal(
-                model.graph.initializers[f"{prefix}.up_proj.weight_t"].const_value.numpy(),
+                model.graph.initializers[f"{prefix}.up_proj.weight"].const_value.numpy(),
                 21.0 + expert,
             )
             np.testing.assert_array_equal(
-                model.graph.initializers[f"{prefix}.down_proj.weight_t"].const_value.numpy(),
+                model.graph.initializers[f"{prefix}.down_proj.weight"].const_value.numpy(),
                 31.0 + expert,
             )
 
@@ -491,11 +494,12 @@ class TestKimiK3GGUFBuild:
 
     def test_right_padding_preserves_kda_state_for_cached_decode(self, tmp_path: Path) -> None:
         from mobius._testing.ort_inference import OnnxModelSession
-        from mobius.integrations.gguf import build_from_gguf
 
         path = tmp_path / "kimi-k3-right-padding.gguf"
         _write_kimi_k3_gguf(path)
-        session = OnnxModelSession(build_from_gguf(path)["model"])
+        from mobius.integrations.gguf._builder_core_test import _build_grouped_gguf
+
+        session = OnnxModelSession(_build_grouped_gguf(path)["model"])
         try:
             unpadded = session.run(self._inputs(np.asarray([[7, 8]], np.int64)))
             padded = session.run(
@@ -547,7 +551,10 @@ class TestKimiK3GGUFBuild:
 
         float_path = tmp_path / "kimi-k3-fused-kv-f32.gguf"
         tensors = _write_kimi_k3_gguf(float_path, fused_kv_b=True)
-        model = build_from_gguf(float_path)["model"]
+        from mobius._moe_policy import SparseMoEExportError
+        from mobius.integrations.gguf._builder_core_test import _build_grouped_gguf
+
+        model = _build_grouped_gguf(float_path)["model"]
         fused = tensors["blk.1.attn_kv_b.weight"].reshape(2, 64, 32)
         np.testing.assert_array_equal(
             model.graph.initializers[
@@ -564,7 +571,7 @@ class TestKimiK3GGUFBuild:
 
         quantized_path = tmp_path / "kimi-k3-fused-kv-q4.gguf"
         _write_kimi_k3_gguf(quantized_path, quantized=True, fused_kv_b=True)
-        with pytest.raises(ValueError, match="MOBIUS_EXPERIMENTAL_OPSET29"):
+        with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
             build_from_gguf(quantized_path, keep_quantized=True)
 
     def test_static_cache_is_rejected(self, tmp_path: Path) -> None:
@@ -590,7 +597,25 @@ class TestKimiK3GGUFBuild:
         path = tmp_path / "kimi-k3-cli.gguf"
         output = tmp_path / "kimi-k3-cli-output"
         _write_kimi_k3_gguf(path)
-        main(["build-gguf", str(path), "--output", str(output), "--dequantize"])
+        import onnx
+
+        from mobius._flags import override_flags
+
+        if not onnx.defs.has("GroupedMatMul", 29):
+            pytest.skip("Requires the opset-29 GroupedMatMul schema")
+
+        with override_flags(experimental_opset29=True):
+            main(
+                [
+                    "build-gguf",
+                    str(path),
+                    "--output",
+                    str(output),
+                    "--dequantize",
+                    "--execution-provider",
+                    "onnx-standard",
+                ]
+            )
         package = ModelPackage.load(output)
         assert "KDA:q_conv_state" in package["model"].metadata_props["mobius.cache_abi"]
 

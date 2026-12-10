@@ -24,6 +24,7 @@ from _test_configs import (
 from build_graph._support import (
     _assert_outputs_have_shapes_and_dtypes,
     _make_params,
+    _require_grouped_matmul_schema,
     _run_onnx_checker,
 )
 from mobius._flags import override_flags
@@ -743,6 +744,7 @@ class TestBuildJambaGraph:
         from mobius.models.jamba import JambaCausalLMModel
         from mobius.tasks import HybridCausalLMTask
 
+        _require_grouped_matmul_schema()
         with override_flags(experimental_opset29=True):
             return build_from_module(
                 JambaCausalLMModel(config),

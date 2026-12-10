@@ -14,9 +14,14 @@ import pytest
 import torch
 from onnxscript import GraphBuilder
 
-from mobius._builder import build_from_module
+from mobius._build_context import build_context
+from mobius._builder import _cast_module_dtype, build_from_module
 from mobius._configs import ArchitectureConfig, QuantizationConfig
 from mobius._constants import OPSET_VERSION
+from mobius._execution_providers import ep_registry
+from mobius._flags import override_flags
+from mobius._moe_policy import SparseMoEExportError
+from mobius._optimizations import optimize_model
 from mobius._testing import count_op_type, make_config
 from mobius.components import create_attention_bias
 from mobius.components._rotary_embedding import initialize_rope
@@ -38,6 +43,7 @@ from mobius.models.deepseek_v4 import (
     DeepSeekV4CausalLMModel,
     _gqa_kv_lengths,
 )
+from mobius.tasks import get_task
 
 
 def _tiny_config(**overrides):
@@ -92,6 +98,28 @@ def _ratio4_config(**overrides):
     )
     values.update(overrides)
     return _tiny_config(**values)
+
+
+def _build_v4(module, config, *, task="text-generation"):
+    _cast_module_dtype(module, config.dtype)
+    # CSA/HCA are custom attention ops, not standard-ONNX exports. Build their
+    # structural fixtures with grouped experts without claiming a standard EP ABI.
+    with (
+        override_flags(experimental_opset29=True),
+        build_context(ep_registry.require("onnx-standard"), config.dtype),
+    ):
+        package = get_task(task).build(module, config)
+    for model in package.values():
+        optimize_model(model, dtype=config.dtype)
+    return package
+
+
+def _cpu_config(**overrides):
+    # Native QMoE supplies the routed experts while CPU tests exercise fused GQA.
+    return _tiny_config(
+        quantization=QuantizationConfig(bits=4, group_size=16, quant_method="gptq", sym=True),
+        **overrides,
+    )
 
 
 def test_real_config_fields_extract():
@@ -168,15 +196,12 @@ def test_real_config_fields_extract():
 
 def test_tiny_graph_builds_v4_backbone():
     config = _tiny_config()
-    graph = build_from_module(DeepSeekV4CausalLMModel(config), config)["model"].graph
+    graph = _build_v4(DeepSeekV4CausalLMModel(config), config)["model"].graph
+    assert count_op_type(graph, "GroupedMatMul") == 3 * config.num_hidden_layers
     assert graph.num_nodes() > 0
     assert count_op_type(graph, "Attention") == 0
-    # Default EP declares an empty `gqa_dtypes` (see
-    # `mobius._execution_providers`) specifically to guarantee portable,
-    # `com.microsoft`-free graphs -- DeepSeek-V4 must fall back to the
-    # decomposed attention path here, exactly like every other model in
-    # this codebase. See `test_tiny_graph_builds_v4_backbone_fused_gqa_on_cpu_ep`
-    # below for the fused-GQA structural proof under a GQA-capable EP.
+    # The grouped fixture keeps portable decomposed attention. The CPU test
+    # below separately verifies fused GQA paired with qualified native QMoE.
     assert count_op_type(graph, "GroupQueryAttention") == 0
     assert count_op_type(graph, "Softmax") >= config.num_hidden_layers
     assert count_op_type(graph, "ScatterElements") == 0
@@ -197,7 +222,7 @@ def test_tiny_graph_builds_v4_backbone_fused_gqa_on_cpu_ep():
     idiom ``lfm2_test.py``/``world_model_test.py`` use for their own
     GQA-capable-EP structural tests.
     """
-    config = _tiny_config()
+    config = _cpu_config()
     graph = build_from_module(
         DeepSeekV4CausalLMModel(config), config, execution_provider="cpu"
     )["model"].graph
@@ -220,7 +245,7 @@ def test_tiny_graph_builds_v4_backbone_fused_gqa_on_cpu_ep():
     # the manual Concat(scores, sink) -> Softmax -> slice attention softmax
     # the decomposed path uses is gone now that GQA computes it internally.
     assert count_op_type(graph, "Softmax") == 2 * config.num_hidden_layers
-    assert count_op_type(graph, "ScatterElements") == 0
+    assert count_op_type(graph, "QMoE") == config.num_hidden_layers
     assert count_op_type(graph, "Softplus") >= config.num_hidden_layers
     assert count_op_type(graph, "TopK") >= 1
     assert count_op_type(graph, "Gather") >= 1
@@ -248,7 +273,7 @@ def test_sliding_window_sets_local_window_size_on_fused_gqa_regardless_of_compre
     ``compress_ratios=[0]`` layer, since MTP doesn't schedule its own
     ratios).
     """
-    config = _tiny_config(
+    config = _cpu_config(
         num_hidden_layers=3,
         compress_ratios=[0, 4, 128],
         sliding_window=8,
@@ -273,7 +298,7 @@ def test_csa_schedule_exports_compressor_and_indexer_tensors_with_dense_attentio
         num_hidden_layers=4,
         compress_ratios=[0, 0, 4, 128],
     )
-    graph = build_from_module(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
+    graph = _build_v4(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
         "model"
     ].graph
     names = set(graph.initializers)
@@ -294,7 +319,7 @@ def test_csa_schedule_exports_compressor_and_indexer_tensors_with_dense_attentio
 
 
 def test_csa_schedule_exports_fused_gqa_regardless_of_compress_ratio_on_cpu_ep():
-    config = _tiny_config(
+    config = _cpu_config(
         num_hidden_layers=4,
         compress_ratios=[0, 0, 4, 128],
     )
@@ -317,7 +342,7 @@ def test_csa_schedule_exports_fused_gqa_regardless_of_compress_ratio_on_cpu_ep()
     # sparse-runtime handoff, they do not participate in the dense
     # attention computation this graph actually executes.
     assert count_op_type(graph, "GroupQueryAttention") == config.num_hidden_layers
-    assert count_op_type(graph, "ScatterElements") == 0
+    assert count_op_type(graph, "QMoE") == config.num_hidden_layers
     assert count_op_type(graph, "Softmax") == 2 * config.num_hidden_layers
 
 
@@ -326,7 +351,7 @@ def test_mtp_sidecar_exports_official_block_and_hyper_connection_state():
         num_nextn_predict_layers=1,
         compress_ratios=[0, 0, 0],
     )
-    package = build_from_module(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")
+    package = _build_v4(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")
 
     assert set(package) == {"model", "mtp"}
     assert "hidden_states" in {value.name for value in package["model"].graph.outputs}
@@ -346,7 +371,7 @@ def test_mtp_sidecar_exports_official_block_and_hyper_connection_state():
 
 
 def test_mtp_sidecar_exports_fused_gqa_on_cpu_ep():
-    config = _tiny_config(
+    config = _cpu_config(
         num_nextn_predict_layers=1,
         compress_ratios=[0, 0, 0],
     )
@@ -374,7 +399,7 @@ def test_ort_genai_sidecar_metadata(tmp_path):
         num_nextn_predict_layers=1,
         compress_ratios=[0, 0, 0],
     )
-    package = build_from_module(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")
+    package = _build_v4(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")
 
     for model in package.values():
         for initializer in model.graph.initializers.values():
@@ -410,7 +435,7 @@ def test_parameter_shapes_match_v4_projections():
     assert list(model.model.layers[0].mlp.moe.gate.bias.shape) == [config.num_local_experts]
 
 
-def test_four_and_eight_bit_graphs_use_matmul_nbits():
+def test_raw_gguf_quantized_experts_require_a_supported_sparse_route():
     for bits in (4, 8):
         config = _tiny_config(
             num_hidden_layers=1,
@@ -422,11 +447,10 @@ def test_four_and_eight_bit_graphs_use_matmul_nbits():
                 sym=False,
             ),
         )
-        graph = build_from_module(DeepSeekV4CausalLMModel(config), config)["model"].graph
-        assert count_op_type(graph, "MatMulNBits") > 0
-        assert "model.layers.0.self_attn.compressor.wkv.scales" in graph.initializers
         model = DeepSeekV4CausalLMModel(config)
         assert model.model.layers[0].self_attn.compressor.wkv._gguf_quantized_linear
+        with pytest.raises(SparseMoEExportError, match="No exact native route"):
+            build_from_module(model, config)
 
 
 def test_qmoe_eligible_quantization_fuses_routed_experts_into_one_qmoe_per_layer():
@@ -837,7 +861,7 @@ def test_native_csa_emits_hca_op_for_ratio128_layer_only():
         compress_ratios=[0, 128],
         native_csa=True,
     )
-    graph = build_from_module(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
+    graph = _build_v4(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
         "model"
     ].graph
 
@@ -860,7 +884,7 @@ def test_native_csa_threads_compressed_state_io():
         compress_ratios=[0, 128],
         native_csa=True,
     )
-    graph = build_from_module(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
+    graph = _build_v4(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
         "model"
     ].graph
 
@@ -900,7 +924,7 @@ def test_native_csa_present_state_is_chainable_for_decode():
     # and carry planes fixed, so present_* names/shapes chain back into past_*
     # inputs for any decode length (no static per-step sizing).
     config = _tiny_config(num_hidden_layers=2, compress_ratios=[0, 128], native_csa=True)
-    graph = build_from_module(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
+    graph = _build_v4(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
         "model"
     ].graph
     inputs = _named(graph.inputs)
@@ -929,12 +953,13 @@ def test_native_csa_f32_inputs_under_fp16():
         native_csa=True,
         dtype=ir.DataType.FLOAT16,
     )
-    graph = build_from_module(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
+    graph = _build_v4(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
         "model"
     ].graph
     node = _csa_nodes(graph)[0]
 
     float_input_positions = [0, 1, 2, 3, 4, 5, 6, 7, 10]
+    assert graph.initializers["model.embed_tokens.weight"].dtype == ir.DataType.FLOAT16
     for pos in float_input_positions:
         assert node.inputs[pos].dtype == ir.DataType.FLOAT, (
             f"CSA input[{pos}] must be FLOAT under a FLOAT16 model dtype"
@@ -951,7 +976,7 @@ def test_native_csa_no_dead_anchor_for_hca_layer():
         compress_ratios=[0, 128],
         native_csa=True,
     )
-    graph = build_from_module(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
+    graph = _build_v4(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
         "model"
     ].graph
     node = _csa_nodes(graph)[0]
@@ -989,12 +1014,12 @@ def test_native_csa_disabled_is_byte_identical():
     ratios = [0, 0, 4, 128]
     cfg_unset = _tiny_config(num_hidden_layers=4, compress_ratios=ratios)
     cfg_false = _tiny_config(num_hidden_layers=4, compress_ratios=ratios, native_csa=False)
-    model_unset = build_from_module(
-        DeepSeekV4CausalLMModel(cfg_unset), cfg_unset, task="deepseek-v4"
-    )["model"]
-    model_false = build_from_module(
-        DeepSeekV4CausalLMModel(cfg_false), cfg_false, task="deepseek-v4"
-    )["model"]
+    model_unset = _build_v4(DeepSeekV4CausalLMModel(cfg_unset), cfg_unset, task="deepseek-v4")[
+        "model"
+    ]
+    model_false = _build_v4(DeepSeekV4CausalLMModel(cfg_false), cfg_false, task="deepseek-v4")[
+        "model"
+    ]
 
     assert cfg_unset.native_csa is False
     assert count_op_type(model_unset.graph, "CompressedSparseAttention") == 0
@@ -1016,7 +1041,7 @@ def test_native_csa_emits_ratio4_op_for_ratio4_layer():
         compress_ratios=[0, 4],
         native_csa=True,
     )
-    graph = build_from_module(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
+    graph = _build_v4(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
         "model"
     ].graph
 
@@ -1041,7 +1066,7 @@ def test_native_csa_emits_both_ratios_for_interleaved_schedule():
         compress_ratios=[0, 4, 128],
         native_csa=True,
     )
-    graph = build_from_module(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
+    graph = _build_v4(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
         "model"
     ].graph
 
@@ -1064,7 +1089,7 @@ def test_native_csa_ratio4_threads_index_state_io():
     # and the transient int32 top-k ``selected_indices`` output, all with
     # deterministic names and dynamic record axes.
     config = _ratio4_config(num_hidden_layers=2, compress_ratios=[0, 4], native_csa=True)
-    graph = build_from_module(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
+    graph = _build_v4(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
         "model"
     ].graph
     inputs = _named(graph.inputs)
@@ -1102,7 +1127,7 @@ def test_native_csa_ratio4_wires_learned_indexer():
     # reshaped wq_b projection, index_weight the weights_proj projection, and
     # the index compressor mirrors the attention compressor.
     config = _ratio4_config(num_hidden_layers=2, compress_ratios=[0, 4], native_csa=True)
-    graph = build_from_module(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
+    graph = _build_v4(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
         "model"
     ].graph
     node = _csa_nodes(graph)[0]
@@ -1123,7 +1148,7 @@ def test_native_csa_ratio4_no_dead_index_anchor():
     # The ratio-4 indexer weights must survive by real dataflow, not as a
     # zero-valued shape anchor.
     config = _ratio4_config(num_hidden_layers=2, compress_ratios=[0, 4], native_csa=True)
-    graph = build_from_module(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
+    graph = _build_v4(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
         "model"
     ].graph
     initializers = set(graph.initializers)
@@ -1143,7 +1168,7 @@ def test_native_csa_ratio4_present_state_is_chainable_for_decode():
     # are dynamic and every carry is fixed-shape, so present_* names/shapes
     # chain back into past_* inputs for any decode length.
     config = _ratio4_config(num_hidden_layers=2, compress_ratios=[0, 4], native_csa=True)
-    graph = build_from_module(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
+    graph = _build_v4(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
         "model"
     ].graph
     inputs = _named(graph.inputs)
@@ -1460,7 +1485,7 @@ def test_native_csa_graph_construction_progresses_past_block_quant():
         native_csa=True,
         block_quant_scheme=scheme,
     )
-    graph = build_from_module(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
+    graph = _build_v4(DeepSeekV4CausalLMModel(config), config, task="deepseek-v4")[
         "model"
     ].graph
     csa = [n for n in _csa_nodes(graph) if n.domain == CSA_DOMAIN]
