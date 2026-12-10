@@ -1533,6 +1533,9 @@ _MAPPING_TABLES: MappingProxyType[str, dict[str, str]] = MappingProxyType(
         "deepseek_shared_moe_extras": _DEEPSEEK_SHARED_MOE_EXTRAS,
         "smallthinker": _SMALLTHINKER_MAPPING,
         "hy_v3_extras": _HY_V3_EXTRAS,
+        "hy_v4_native": {
+            # Native tensor names are validated and mapped by hy4_weight_name.
+        },
         "diffusion_fused_qkv": _DIFFUSION_FUSED_QKV,
         "dbrx_extras": _DBRX_EXTRAS,
         "nomic_bert_moe_extras": _NOMIC_BERT_MOE_EXTRAS,
@@ -1653,6 +1656,16 @@ def map_gguf_to_hf_names(
         if the tensor should be skipped (e.g. tokenizer tensors,
         rotary embedding frequencies).
     """
+    if architecture == "hy_v4":
+        from mobius.integrations.gguf._hy_v4 import hy4_weight_name
+        from mobius.integrations.gguf._upstream import upstream_architecture
+
+        spec = upstream_architecture("hy_v4")
+        assert spec is not None
+        template = re.sub(r"^blk\.\d+\.", "blk.{bid}.", gguf_name)
+        if template not in spec.tensor_names:
+            return None
+        return hy4_weight_name(gguf_name, architecture)
     # Skip known non-model tensors (tokenizer, rope freqs, etc.)
     if is_known_skip(gguf_name):
         return None

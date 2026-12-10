@@ -305,6 +305,9 @@ _SPECIALIZED_TEST_MODEL_TYPES: set[str] = {
     # one-layer independent cache. Covered by models/hy_v3_test.py and the
     # combined/target-only GGUF tests in integrations/gguf/_hy_v3_test.py.
     "HyV3MtpModel",
+    # Native GGUF layout and compressed/indexer state are exercised by
+    # integrations/gguf/_hy_v4_test.py, not the generic causal-LM fixture.
+    "Hy4GGUFModel",
     # EAGLE-3 drafter: bespoke IO contract (inputs_embeds, fused_hidden,
     # recycled_hidden and draft-vocab logits). Covered by _eagle3_test.py.
     "Eagle3LlamaForCausalLM",

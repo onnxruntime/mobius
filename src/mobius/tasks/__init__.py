@@ -66,6 +66,7 @@ __all__ = [
     "GlmOcrVLTask",
     "HybridCausalLMTask",
     "HyV3MtpTask",
+    "Hy4Task",
     "FalconH1CausalLMTask",
     "Cosmos3EdgeVLTask",
     "HybridQwenVLTask",
@@ -183,6 +184,7 @@ from mobius.tasks._glm_moe_dsa import GlmMoeDsaTask
 from mobius.tasks._glmasr_speech_language import GlmAsrSpeechLanguageTask
 from mobius.tasks._hunyuan_vl_mot import HunYuanVLMoTTask
 from mobius.tasks._hy_v3_mtp import HyV3MtpTask
+from mobius.tasks._hy_v4 import Hy4Task
 from mobius.tasks._image_classification import ImageClassificationTask
 from mobius.tasks._kimi_k3 import KimiK3CausalLMTask
 from mobius.tasks._kimi_linear import KimiLinearCausalLMTask
@@ -281,6 +283,7 @@ TASK_REGISTRY: dict[str, type[ModelTask]] = {
     "deepseek-v4": DeepSeekV4Task,
     "hybrid-text-generation": HybridCausalLMTask,
     "hy-v3-mtp": HyV3MtpTask,
+    "hy4-text-generation": Hy4Task,
     "kimi-k3-text-generation": KimiK3CausalLMTask,
     "kimi-linear-text-generation": KimiLinearCausalLMTask,
     "kev-scoring": KevTask,

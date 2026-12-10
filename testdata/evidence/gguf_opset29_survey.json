@@ -6,7 +6,8 @@
     "onnx_schema_version": "1.24.0",
     "onnx_main_inspected": "c7609c4ad5445c548e0e18a465666dd0f4084215",
     "onnx_shape_inference_main": "842eee99f5a3abd84fb03df0fc82ff744c7c168e",
-    "latest_llama_cpp_inspected": "75fd7f9ec95b64aef628a709c18cbd4fcbd732cf"
+    "latest_llama_cpp_inspected": "75fd7f9ec95b64aef628a709c18cbd4fcbd732cf",
+    "hy4_census_extension": "AngelSlim/Hy4-GGUF@3ab6319e385d482075b5e9eb6e4bc1c3ffede8ec"
   },
   "format_tests": [
     {
@@ -2488,6 +2489,11 @@
       "architecture": "hy_v3",
       "legacy_graph_verdict": "supported",
       "opset29_fixture_graph_checker": "passed"
+    },
+    {
+      "architecture": "hy_v4",
+      "legacy_graph_verdict": "deferred",
+      "opset29_fixture_graph_checker": "not-probed"
     },
     {
       "architecture": "internlm2",

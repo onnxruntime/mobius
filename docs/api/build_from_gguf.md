@@ -1,7 +1,6 @@
 # `build_from_gguf()`
 
-Build an ONNX `ModelPackage` directly from GGUF metadata and tensors without
-tracing PyTorch.
+Build an ONNX `ModelPackage` from GGUF metadata and tensors without tracing PyTorch.
 
 Metadata parsing, graph export, tokenizer packaging, and runtime validation have
 independent verdicts. See the [GGUF capability and evidence catalog](../gguf-capability-catalog.md).
@@ -56,8 +55,8 @@ vision = build_mmproj_from_gguf(
 vision.save("weights")
 ```
 
-Paired Qwen4 `mmproj=` insertion is supported as described below; other lossless
-projectors and paired architectures remain unsupported.
+Paired Qwen4 and [BF16-default Hy4](build_from_gguf_hy4.md) support original mmproj;
+other paired architectures remain unsupported.
 MTP retains its architecture-specific sharing contract, one physical prediction
 block and independent dynamic cache; speculative acceptance policy is not included.
 
@@ -115,6 +114,7 @@ def build_from_gguf(
     max_seq_len: int | None = None,
     reuse_gguf_weights: bool = False,
     target_config: str | Path | Mapping[str, object] | None = None,
+    dfly2: str | Path | None = None,
     output_layer_indices: Sequence[int] | None = None,
 ) -> ModelPackage:
 ```

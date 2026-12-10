@@ -145,6 +145,10 @@ def _all_registered_with_test_id() -> dict[str, str]:
 #   - CausalLM / other models without YAML
 #
 _COVERAGE_SKIP: dict[str, str] = {
+    "Hy4GGUFModel": "GGUF-only native-layout decoder: dedicated graph/mapping and pinned "
+    "upstream synthetic prefill/cached-decode checks live in _hy_v4_test.py. "
+    "The 230-470 GB checkpoints exceed the full-checkpoint L4/L5 budget; "
+    "only bounded real header/codec-block evidence is claimed.",
     "qwen4_moe": "Qwen4-35B-A3B has L1/L2 and reduced text/image parity coverage; "
     "full-checkpoint L4/L5 requires the 35B weights and runtime qualification.",
     "qwen4_moe_text": "Text-only Qwen4-35B-A3B shares the verified Qwen4-Exp core; "
