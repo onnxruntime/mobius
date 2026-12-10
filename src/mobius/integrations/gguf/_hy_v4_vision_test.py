@@ -327,6 +327,9 @@ def test_bf16_graph_keeps_fp32_norms_and_position(tmp_path):
 
 @pytest.mark.parametrize("kind", ["image", "video"])
 def test_official_processor_flat_chw_row_major_contract(kind):
+    from mobius.integrations.gguf._hy_v4_test import _require_reference_revision
+
+    _require_reference_revision()
     pytest.importorskip("torchvision")
     from transformers.models.hy_v4_vl.image_processing_hy_v4_vl import HYV4VLImageProcessor
     from transformers.models.hy_v4_vl.video_processing_hy_v4_vl import HYV4VLVideoProcessor

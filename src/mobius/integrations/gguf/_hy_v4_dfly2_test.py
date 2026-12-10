@@ -336,6 +336,7 @@ def test_original_draft_components_and_read_only_state(tmp_path, dtype, past):
 @pytest.mark.parametrize("dtype", [None, "f32"])
 def test_public_mixed_original_package_roundtrip(tmp_path, with_vision, dtype, interleaved):
     from mobius import ModelPackage, build_from_gguf
+    from mobius._export_report import ComponentExportDisposition, ComponentExportReport
     from mobius.integrations.gguf._hy_v4 import hy4_config
     from mobius.integrations.gguf._hy_v4_dfly2 import _config as draft_config
     from mobius.integrations.gguf._hy_v4_test import _reference as target_reference
@@ -399,8 +400,31 @@ def test_public_mixed_original_package_roundtrip(tmp_path, with_vision, dtype, i
             execution_provider="onnx-standard",
             **kwargs,
         )
+    package.export_report = ComponentExportReport.create(
+        tuple(
+            ComponentExportDisposition(
+                name=name,
+                route="native",
+                requested=True,
+                discovered=True,
+                support="supported",
+                output="exported",
+                runtime_validation_status="unvalidated",
+                blocker_category="runtime",
+                reason="Full-checkpoint runtime is not qualified",
+                impact="No production runtime claim",
+                remediation="Qualify independently",
+            )
+            for name in sorted(package)
+        ),
+        end_to_end_runnable=False,
+    )
     package.save(tmp_path)
     restored = ModelPackage.load(str(tmp_path))
+    assert restored.export_report == package.export_report
+    restored.save(tmp_path)
+    restored = ModelPackage.load(str(tmp_path))
+    assert restored.export_report == package.export_report
     filenames = json.loads((tmp_path / "original-safetensors.json").read_text())["models"]
     assert set(restored) == {"model", "draft", "draft_correction"} | (
         {"vision_encoder", "embedding"} if with_vision else set()
