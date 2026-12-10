@@ -93,15 +93,44 @@ def test_tipsv2_raw_and_trusted_config():
         TipsConfig.from_transformers({})
 
 
-@pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16, ir.DataType.BFLOAT16])
+@pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16])
 def test_tipsv2_reject_unverified_dtype(dtype):
-    with pytest.raises(ValueError, match="float32 only"):
+    with pytest.raises(ValueError, match="float32 and bfloat16"):
         TipsModel(dataclasses.replace(tiny_config(), dtype=dtype))
     config = tiny_config()
     module = TipsModel(config)
     config.dtype = dtype
-    with pytest.raises(ValueError, match="float32 only"):
+    with pytest.raises(ValueError, match="float32 and bfloat16"):
         build_from_module(module, config, task=module.default_task)
+
+
+def test_tipsv2_bfloat16_graph(tmp_path):
+    from mobius import ModelPackage
+
+    config = dataclasses.replace(tiny_config(), dtype=ir.DataType.BFLOAT16)
+    package = build_from_module(TipsModel(config), config, task=TipsModel.default_task)
+    graph = package["model"].graph
+    assert graph.inputs[0].dtype == ir.DataType.FLOAT
+    assert all(
+        value.dtype == ir.DataType.BFLOAT16
+        for value in graph.initializers.values()
+        if value.dtype.is_floating_point()
+    )
+    assert all(value.dtype == ir.DataType.BFLOAT16 for value in graph.outputs)
+    package.apply_weights(
+        {
+            name: torch.zeros(tuple(value.shape), dtype=torch.bfloat16)
+            for name, value in graph.initializers.items()
+            if value.const_value is None
+        }
+    )
+    package.save(str(tmp_path))
+    restored = ModelPackage.load(str(tmp_path))
+    assert all(
+        value.dtype == ir.DataType.BFLOAT16
+        for value in restored["model"].graph.initializers.values()
+        if value.dtype.is_floating_point()
+    )
 
 
 def test_tipsv2_weight_alignment():

@@ -8,6 +8,8 @@ Images are RGB floats in [0, 1], without ImageNet normalization. Text uses
 lowercased SentencePiece ids without BOS/EOS; padding_mask is 1 for padding.
 The output preserves the unnormalized CLS, register, spatial patch, and pooled
 text embeddings. This initial implementation exports the native image grid.
+BF16 export retains BF16 weights and compute; CPU ORT may lack required kernels.
+The published b14 checkpoint itself contains FP32 weights.
 """
 
 from __future__ import annotations
@@ -171,8 +173,11 @@ class TipsConfig(ArchitectureConfig):
         )
 
     def validate(self) -> None:
-        if self.dtype != ir.DataType.FLOAT:
-            raise ValueError("TIPS currently supports float32 only; select --dtype f32.")
+        if self.dtype not in (ir.DataType.FLOAT, ir.DataType.BFLOAT16):
+            raise ValueError(
+                f"TIPS supports float32 and bfloat16, got {self.dtype}; "
+                "select --dtype f32 or --dtype bf16."
+            )
         for width, heads in (
             (self.hidden_size, self.num_attention_heads),
             (self.vision_hidden_size, self.vision_num_heads),
@@ -331,7 +336,6 @@ class _TextEncoder(nn.Module):
 
     def forward(self, op: OpBuilder, input_ids: ir.Value, padding_mask: ir.Value):
         valid = op.Equal(padding_mask, 0)
-        mask = op.Unsqueeze(op.Cast(valid, to=ir.DataType.FLOAT), [2])
         # ORT's rank-3 Attention requires an explicit query-length mask axis.
         bias = op.Expand(
             op.Unsqueeze(valid, [1, 2]),
@@ -354,9 +358,10 @@ class _TextEncoder(nn.Module):
         )
         phase = op.Mul(op.Unsqueeze(positions, [1]), op.Unsqueeze(frequencies, [0]))
         positions = op.Concat(op.Sin(phase), op.Cos(phase), axis=1)  # (S, D)
-        x = op.Add(
-            op.Mul(self.token_embedding(op, input_ids), math.sqrt(self.width)), positions
-        )
+        x = self.token_embedding(op, input_ids)
+        mask = op.Unsqueeze(op.CastLike(valid, x), [2])
+        # Generate sinusoids in FP32, then round once to the embedding compute dtype.
+        x = op.Add(op.Mul(x, math.sqrt(self.width)), op.CastLike(positions, x))
         x = self.ln_final(op, self.transformer(op, x, mask, bias))
         # Where, rather than multiply, also removes NaNs for an all-padding row.
         x = op.Where(op.Unsqueeze(valid, [2]), x, 0.0)
@@ -385,6 +390,8 @@ class TipsModel(nn.Module):
 
     def forward(self, op: OpBuilder, pixel_values, input_ids, padding_mask):
         self.config.validate()
+        # Keep the public image processor boundary FP32; compute uses export dtype.
+        pixel_values = op.Cast(pixel_values, to=self.config.dtype)
         return (
             *self.vision_encoder(op, pixel_values),
             self.text_encoder(op, input_ids, padding_mask),

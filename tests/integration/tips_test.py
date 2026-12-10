@@ -22,6 +22,7 @@ from mobius._testing.tips import (
     load_reference,
     make_feeds,
     reference_outputs,
+    semantic_outputs,
 )
 from mobius.models.tips import TIPS_REVISION, TipsConfig, TipsModel
 
@@ -94,15 +95,17 @@ def test_tipsv2_synthetic_parity(tmp_path):
 
 
 @pytest.mark.integration
-def test_tipsv2_full_checkpoint_cuda(tmp_path):
-    assert "CUDAExecutionProvider" in ort.get_available_providers()
-    assert torch.cuda.is_available()
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_tipsv2_full_checkpoint(tmp_path, device):
+    if device == "cuda":
+        assert "CUDAExecutionProvider" in ort.get_available_providers()
+        assert torch.cuda.is_available()
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     case = next(c for c in discover_test_cases() if c.model_type == "tipsv2")
     feeds = make_feeds(case)
     assert np.any(feeds["padding_mask"] == 1)
-    reference = load_reference("cuda")
+    reference = load_reference(device)
     from huggingface_hub import hf_hub_download
 
     raw_config = json.loads(
@@ -111,13 +114,13 @@ def test_tipsv2_full_checkpoint_cuda(tmp_path):
     assert TipsConfig.from_transformers(reference.config) == TipsConfig.from_transformers(
         raw_config
     )
-    expected = reference_outputs(reference, feeds, "cuda")
+    expected = reference_outputs(reference, feeds, device)
     package = build(
         case.model_id,
         revision=TIPS_REVISION,
         dtype="f32",
         load_weights=True,
-        execution_provider="cuda",
+        execution_provider=device,
     )
     package.save(str(tmp_path))
     restored = ModelPackage.load(str(tmp_path))
@@ -127,18 +130,24 @@ def test_tipsv2_full_checkpoint_cuda(tmp_path):
     restored.save(str(restored_path))
     options = ort.SessionOptions()
     options.enable_profiling = True
+    provider = "CUDAExecutionProvider" if device == "cuda" else "CPUExecutionProvider"
     session = ort.InferenceSession(
         str(restored_path / "model.onnx"),
         sess_options=options,
-        providers=[("CUDAExecutionProvider", {"use_tf32": "0"})],
+        providers=[(provider, {"use_tf32": "0"})] if device == "cuda" else [provider],
     )
-    assert session.get_providers()[0] == "CUDAExecutionProvider"
+    assert session.get_providers()[0] == provider
     actual = dict(zip(OUTPUT_NAMES, session.run(None, feeds)))
     for name in OUTPUT_NAMES:
         assert actual[name].shape == expected[name].shape
         assert np.isfinite(actual[name]).all()
         np.testing.assert_allclose(actual[name], expected[name], atol=1e-3, rtol=1e-3)
         print(f"{name}: max_abs={np.abs(actual[name] - expected[name]).max():.8g}")
+    for name, value in semantic_outputs(actual).items():
+        np.testing.assert_allclose(
+            value, semantic_outputs(expected)[name], atol=1e-4, rtol=1e-3
+        )
+    np.testing.assert_array_equal(semantic_outputs(actual)["global_scores"].argmax(-1), [0, 1])
     cpu_session = ort.InferenceSession(
         str(restored_path / "model.onnx"), providers=["CPUExecutionProvider"]
     )
@@ -164,5 +173,6 @@ def test_tipsv2_full_checkpoint_cuda(tmp_path):
         for event in kernels
         if event.get("args", {}).get("provider") == "CUDAExecutionProvider"
     }
-    assert "MatMul" in cuda_ops or "FusedMatMul" in cuda_ops
-    print(f"CUDA kernels: {sorted(cuda_ops)}")
+    if device == "cuda":
+        assert "MatMul" in cuda_ops or "FusedMatMul" in cuda_ops
+        print(f"CUDA kernels: {sorted(cuda_ops)}")
