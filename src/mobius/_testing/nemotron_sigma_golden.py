@@ -124,8 +124,10 @@ def generate_golden(case, json_path: Path, device: str) -> None:
     )
 
 
-def assert_golden(package, json_path: Path, *, case, level: str) -> None:
-    """Replay full logits or both full samplers after package save/load on CUDA."""
+def assert_golden(
+    package, json_path: Path, *, case, level: str, provider="CUDAExecutionProvider"
+) -> None:
+    """Replay full logits or both full samplers after package save/load."""
     import onnxruntime as ort
 
     from mobius import ModelPackage
@@ -152,10 +154,10 @@ def assert_golden(package, json_path: Path, *, case, level: str) -> None:
             "Sigma golden prompt/sampling settings do not match the case; "
             "regenerate with the declared prompt and do_sample=false."
         )
-    if "CUDAExecutionProvider" not in ort.get_available_providers():
+    if provider not in ort.get_available_providers():
         raise RuntimeError(
-            "Sigma golden replay requires onnxruntime-gpu and CUDAExecutionProvider; "
-            "install the GPU runtime in the task environment."
+            f"Sigma golden replay requires {provider}; install a compatible "
+            "ONNX Runtime or explicitly select an available provider."
         )
     with (
         np.load(json_path.with_name(json_path.stem + "_inputs.npz")) as arrays,
@@ -166,12 +168,16 @@ def assert_golden(package, json_path: Path, *, case, level: str) -> None:
         assert restored["model"].metadata_props["mobius.sigma"]
         options = ort.SessionOptions()
         options.add_session_config_entry("session.use_tf32", "0")
+        if provider == "CPUExecutionProvider":
+            options.intra_op_num_threads = 8
         session = ort.InferenceSession(
             str(Path(directory) / "model.onnx"),
             sess_options=options,
-            providers=[("CUDAExecutionProvider", {"use_tf32": "0"})],
+            providers=[
+                (provider, {"use_tf32": "0"} if provider == "CUDAExecutionProvider" else {})
+            ],
         )
-        assert session.get_providers()[0] == "CUDAExecutionProvider"
+        assert session.get_providers()[0] == provider
         runtime = NemotronSigmaGenerator(session)
         ids = np.asarray([golden["input_ids"]], dtype=np.int64)
         if level == "L4":

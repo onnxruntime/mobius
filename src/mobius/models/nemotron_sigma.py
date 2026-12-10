@@ -58,7 +58,7 @@ class NemotronSigmaConfig(ArchitectureConfig):
                 )
         base = ArchitectureConfig.from_transformers(config, parent_config)
         fields = {field.name: getattr(base, field.name) for field in dataclasses.fields(base)}
-        # Checkpoint storage is BF16; this route deliberately computes in FP32.
+        # Preserve the qualified FP32 default; callers can explicitly request BF16.
         fields["dtype"] = ir.DataType.FLOAT
         rope = config.rope_parameters
         factor = float(rope["factor"])
@@ -79,10 +79,10 @@ class NemotronSigmaConfig(ArchitectureConfig):
         )
 
     def validate_sigma(self) -> None:
-        if self.dtype != ir.DataType.FLOAT:
+        if self.dtype not in (ir.DataType.FLOAT, ir.DataType.BFLOAT16):
             raise ValueError(
-                f"Sigma currently requires FLOAT compute, got {self.dtype}. "
-                "Export with --dtype f32; reduced precision is not qualified."
+                f"Sigma requires FLOAT or BFLOAT16 compute, got {self.dtype}. "
+                "Export with --dtype f32 or --dtype bf16."
             )
         if self.embed_dim <= 0 or self.block_size <= 0 or self.schedule_degree <= 0:
             raise ValueError(
@@ -117,6 +117,7 @@ class _SigmaRotary(nn.Module):
         self.scale = config.yarn_attention_scale
         self.beta = config.long_context_beta
         self.original = original
+        self.dtype = config.dtype
 
     def forward(self, op: OpBuilder, position_ids, past_key):
         angles = op.Mul(
@@ -135,7 +136,21 @@ class _SigmaRotary(nn.Module):
                 op.Log(op.Add(1.0, op.Floor(op.Div(storage, float(self.original))))),
             ),
         )
-        return cos, sin, op.Unsqueeze(scale, [0, 2])
+        return (
+            op.Cast(cos, to=self.dtype),
+            op.Cast(sin, to=self.dtype),
+            op.Cast(op.Unsqueeze(scale, [0, 2]), to=self.dtype),
+        )
+
+
+class _SigmaRMSNorm(RMSNorm):
+    def forward(self, op, hidden_states):
+        if hidden_states.dtype == ir.DataType.FLOAT:
+            return super().forward(op, hidden_states)
+        x = op.Cast(hidden_states, to=ir.DataType.FLOAT)
+        variance = op.ReduceMean(op.Mul(x, x), [-1], keepdims=1)
+        normalized = op.Mul(x, op.Reciprocal(op.Sqrt(op.Add(variance, self.variance_epsilon))))
+        return op.Mul(self.weight, op.CastLike(normalized, hidden_states))
 
 
 class _SigmaAttention(Attention):
@@ -152,12 +167,22 @@ class _SigmaAttention(Attention):
         key = self.k_proj(op, hidden_states)
         value = self.v_proj(op, hidden_states)
         cos, sin, scale = position_embeddings
-        query = op.RotaryEmbedding(
-            query, cos, sin, num_heads=self.num_attention_heads, interleaved=0
-        )
-        key = op.RotaryEmbedding(
-            key, cos, sin, num_heads=self.num_key_value_heads, interleaved=0
-        )
+
+        def rotate(x, heads):
+            if x.dtype != ir.DataType.BFLOAT16:
+                return op.RotaryEmbedding(x, cos, sin, num_heads=heads, interleaved=0)
+            # Upstream rounds each BF16 product before adding the rotated pair.
+            x = op.Reshape(x, [0, 0, heads, -1])
+            first, second = op.Split(x, num_outputs=2, axis=-1, _outputs=2)
+            rotated = op.Concat(op.Neg(second), first, axis=-1)
+            full_cos = op.Unsqueeze(op.Concat(cos, cos, axis=-1), [2])
+            full_sin = op.Unsqueeze(op.Concat(sin, sin, axis=-1), [2])
+            return op.Reshape(
+                op.Add(op.Mul(x, full_cos), op.Mul(rotated, full_sin)), [0, 0, -1]
+            )
+
+        query = rotate(query, self.num_attention_heads)
+        key = rotate(key, self.num_key_value_heads)
         query = op.Mul(query, scale)
         # The supplied mask carries causal verification OR bidirectional drafts.
         output, present_key, present_value = op.Attention(
@@ -184,9 +209,13 @@ class _SigmaEncoder(nn.Module):
         for _ in range(config.num_hidden_layers):
             layer = DecoderLayer(config)
             layer.self_attn = _SigmaAttention(config)
+            layer.input_layernorm = _SigmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            layer.post_attention_layernorm = _SigmaRMSNorm(
+                config.hidden_size, eps=config.rms_norm_eps
+            )
             layers.append(layer)
         self.layers = nn.ModuleList(layers)
-        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.norm = _SigmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.rotary_emb = _SigmaRotary(config)
 
     def forward(
@@ -208,8 +237,17 @@ class _SigmaEmbeddingMatrix(nn.Module):
         self.matrix = nn.Parameter([config.vocab_size, config.embed_dim])
 
     def forward(self, op):
-        norm = op.Sqrt(op.ReduceSum(op.Mul(self.matrix, self.matrix), [1], keepdims=1))
-        return op.Div(self.matrix, op.Add(norm, 1e-8))
+        matrix = op.Cast(self.matrix, to=ir.DataType.FLOAT)
+        norm = op.Sqrt(op.ReduceSum(op.Mul(matrix, matrix), [1], keepdims=1))
+        return op.Div(matrix, op.Add(norm, 1e-8))
+
+
+class _SigmaFloatLinear(Linear):
+    """Keep the upstream diffusion conditioning projections in FP32."""
+
+    def forward(self, op, x):
+        weight = op.Cast(self.weight, to=ir.DataType.FLOAT)
+        return op.MatMul(x, op.Transpose(weight, perm=[1, 0]))
 
 
 class _SigmaGammaBounds(nn.Module):
@@ -218,7 +256,7 @@ class _SigmaGammaBounds(nn.Module):
         self.endpoint_values = nn.Parameter([2])
 
     def forward(self, op):
-        return op.Identity(self.endpoint_values)
+        return op.Cast(self.endpoint_values, to=ir.DataType.FLOAT)
 
 
 class NemotronSigmaModel(nn.Module):
@@ -228,7 +266,8 @@ class NemotronSigmaModel(nn.Module):
     level, an explicit attention mask, and clean-prefix KV caches. It emits both
     vocabulary heads, normalized denoising means and tentative present caches.
     Host speculative decoding commits only a verified prefix and its bonus token.
-    Only the pinned Phased-DMD dual-head contract and FP32 export are supported.
+    Exports the pinned Phased-DMD dual-head contract in FP32 and BF16.
+    BF16 inference still requires a provider with the corresponding kernels.
     """
 
     default_task = "nemotron-sigma"
@@ -243,9 +282,13 @@ class NemotronSigmaModel(nn.Module):
         self.diffusion_head = Linear(config.hidden_size, config.vocab_size, bias=False)
         self.ar_head = Linear(config.hidden_size, config.vocab_size, bias=False)
         self.replaid_embedding_matrix = _SigmaEmbeddingMatrix(config)
-        self.replaid_input_linear = Linear(config.embed_dim, config.hidden_size, bias=False)
-        self.replaid_selfcond_linear = Linear(config.embed_dim, config.hidden_size, bias=False)
-        self.replaid_gamma_linear = Linear(64, config.hidden_size, bias=False)
+        self.replaid_input_linear = _SigmaFloatLinear(
+            config.embed_dim, config.hidden_size, bias=False
+        )
+        self.replaid_selfcond_linear = _SigmaFloatLinear(
+            config.embed_dim, config.hidden_size, bias=False
+        )
+        self.replaid_gamma_linear = _SigmaFloatLinear(64, config.hidden_size, bias=False)
         self.gamma_bounds = _SigmaGammaBounds()
 
     def forward(
@@ -275,11 +318,11 @@ class NemotronSigmaModel(nn.Module):
             op.Cast(gamma, to=ir.DataType.FLOAT), op.Constant(value=ir.tensor(frequencies))
         )
         time = self.replaid_gamma_linear(op, op.Concat(op.Sin(angles), op.Cos(angles), axis=0))
-        noisy = op.Add(op.Add(noisy, condition), time)
+        noisy = op.Cast(op.Add(op.Add(noisy, condition), time), to=self.config.dtype)
         hidden, present = self.encoder(
             op, input_ids, noisy, denoise, position_ids, attention_mask, past_key_values
         )
-        logits = self.diffusion_head(op, hidden)
+        logits = op.Cast(self.diffusion_head(op, hidden), to=ir.DataType.FLOAT)
         scaled_z = op.Mul(
             op.Cast(op.Div(op.Sqrt(alpha_sq), sigma_sq), to=ir.DataType.FLOAT),
             op.Cast(z, to=ir.DataType.FLOAT),
@@ -287,4 +330,5 @@ class NemotronSigmaModel(nn.Module):
         prior = op.MatMul(scaled_z, op.Transpose(embedding, perm=[1, 0]))
         logits = op.Add(logits, prior)
         mean = op.MatMul(op.Softmax(logits, axis=-1), embedding)
-        return logits, mean, self.ar_head(op, hidden), self.gamma_bounds(op), present
+        ar_logits = op.Cast(self.ar_head(op, hidden), to=ir.DataType.FLOAT)
+        return logits, mean, ar_logits, self.gamma_bounds(op), present

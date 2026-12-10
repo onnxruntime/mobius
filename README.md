@@ -51,7 +51,10 @@ documents with restarting position IDs are not supported.
 The experimental opset 29 export uses standard `CausalConvWithState` and
 `SwiGLU` without changing the cache contract or the default opset 24 export.
 
-Nemotron-Labs-Sigma exports both heads in one FP32 graph. Use
+Nemotron-Labs-Sigma exports both heads in one FP32 or BF16 graph. BF16 retains
+FP32 diffusion projections/readout and FP64 sampling state, matching upstream.
+FP32 inference is qualified; BF16 export is available, but inference is not yet
+qualified (ORT 1.32 CPU lacks a BF16 `Where` kernel). Use
 `mobius.generation.nemotron_sigma.NemotronSigmaGenerator` with an ORT session
 for native diffusion or exact-greedy self-speculation; its explicit mask and
 rollback-cache ABI is not a standard ORT GenAI decoder.

@@ -55,14 +55,48 @@ def test_sigma_graph_preserves_bidirectional_attention_and_heads():
     assert "gamma_bounds.endpoint_values" in model.graph.initializers
 
 
-@pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16, ir.DataType.BFLOAT16])
+def test_sigma_bf16_graph_uses_native_decoder_and_float_diffusion_math(tmp_path):
+    config = tiny_config(dtype=ir.DataType.BFLOAT16)
+    package = build_from_module(NemotronSigmaModel(config), config, task="nemotron-sigma")
+    model = package["model"]
+    assert (
+        model.graph.initializers["encoder.embed_tokens.weight"].dtype == ir.DataType.BFLOAT16
+    )
+    attentions = [node for node in model.graph if node.op_type == "Attention"]
+    assert len(attentions) == config.num_hidden_layers
+    assert all(
+        node.inputs[index].dtype == ir.DataType.BFLOAT16
+        for node in attentions
+        for index in (0, 1, 2, 4, 5)
+    )
+    outputs = {value.name: value.dtype for value in model.graph.outputs}
+    assert outputs["diffusion_logits"] == ir.DataType.FLOAT
+    assert outputs["denoised_mean"] == ir.DataType.FLOAT
+    assert outputs["ar_logits"] == ir.DataType.FLOAT
+    assert outputs["present.0.key"] == ir.DataType.FLOAT
+    package.apply_weights(
+        {
+            name: torch.zeros(tuple(value.shape), dtype=torch.bfloat16)
+            for name, value in model.graph.initializers.items()
+            if value.const_value is None
+        }
+    )
+    package.save(str(tmp_path))
+    restored = ModelPackage.load(str(tmp_path))
+    assert (
+        restored["model"].graph.initializers["encoder.embed_tokens.weight"].dtype
+        == ir.DataType.BFLOAT16
+    )
+
+
+@pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16])
 def test_sigma_rejects_unqualified_precision_at_construction_and_build(dtype):
     config = tiny_config()
-    with pytest.raises(ValueError, match="FLOAT compute"):
+    with pytest.raises(ValueError, match="FLOAT or BFLOAT16 compute"):
         NemotronSigmaModel(dataclasses.replace(config, dtype=dtype))
     module = NemotronSigmaModel(config)
     config.dtype = dtype
-    with pytest.raises(ValueError, match="FLOAT compute"):
+    with pytest.raises(ValueError, match="FLOAT or BFLOAT16 compute"):
         build_from_module(module, config, task="nemotron-sigma")
 
 

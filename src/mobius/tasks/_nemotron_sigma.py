@@ -52,10 +52,16 @@ class NemotronSigmaTask(ModelTask):
             config.num_hidden_layers,
             config.num_key_value_heads,
             config.head_dim,
-            config.dtype,
+            ir.DataType.FLOAT,
             batch,
             past,
         )
+        # Float host buffers transport BF16 cache values losslessly; all decoder
+        # cache concatenation and attention still execute in the requested dtype.
+        cache = [
+            (builder.op.Cast(key, to=config.dtype), builder.op.Cast(value, to=config.dtype))
+            for key, value in cache
+        ]
         logits, mean, ar_logits, bounds, present = module(
             builder.op, input_ids, z, gamma, condition, denoise, positions, mask, cache
         )
@@ -63,6 +69,13 @@ class NemotronSigmaTask(ModelTask):
         builder.add_output(mean, "denoised_mean")
         builder.add_output(ar_logits, "ar_logits")
         builder.add_output(bounds, "gamma_bounds")
+        present = [
+            (
+                builder.op.Cast(key, to=ir.DataType.FLOAT),
+                builder.op.Cast(value, to=ir.DataType.FLOAT),
+            )
+            for key, value in present
+        ]
         _register_kv_cache_outputs(
             builder,
             present,
@@ -71,7 +84,7 @@ class NemotronSigmaTask(ModelTask):
             key_head_dim=config.head_dim,
             value_head_dim=config.head_dim,
             total_seq_len="total",
-            dtype=config.dtype,
+            dtype=ir.DataType.FLOAT,
         )
         model = _make_model(graph)
         model.metadata_props["mobius.sigma"] = json.dumps(
@@ -84,6 +97,7 @@ class NemotronSigmaTask(ModelTask):
                 "head_dim": config.head_dim,
                 "max_context": config.max_position_embeddings,
                 "native_nfe": 2,
+                "compute_dtype": str(config.dtype),
             }
         )
         return ModelPackage({"model": model}, config=config)
