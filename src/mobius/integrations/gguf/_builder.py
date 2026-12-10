@@ -5997,7 +5997,10 @@ def _raise_for_unsupported_auxiliary_quantization(gguf_model) -> None:
         if hf_name is None:
             continue
 
-        is_expert_scale = ".mlp.experts." in hf_name
+        minimax_expert_scale = architecture == "minimax-m3" and re.fullmatch(
+            r"blk\.\d+\.ffn_(gate|up|down)_exps\.scale", gguf_name
+        )
+        is_expert_scale = ".mlp.experts." in hf_name or bool(minimax_expert_scale)
         expected = (int(expert_count),) if is_expert_scale and expert_count else (1,)
         actual = tuple(int(dim) for dim in shape)
         if actual != expected:
@@ -6005,6 +6008,9 @@ def _raise_for_unsupported_auxiliary_quantization(gguf_model) -> None:
                 f"Invalid GGUF auxiliary quantization tensor {gguf_name!r}: "
                 f"expected shape {expected}, got {actual}"
             )
+        if minimax_expert_scale:
+            # The dedicated decoder gathers this original scale per selected expert.
+            continue
         if architecture == "bitnet" and suffix == ".scale":
             # BitNet's pinned loader treats this optional [1] tensor as an
             # output multiplier for the paired projection. The architecture
@@ -6657,7 +6663,7 @@ def build_from_gguf(
             When ``None``, the task is auto-detected from the
             model type.
         dtype: Override model dtype (e.g. ``"f16"``). When ``None``,
-            defaults to float32.
+            defaults to float32, except MiniMax-M3/M3.1 defaults to bfloat16.
         keep_quantized: Keep quantized target storage when supported. This is
             the default. Supported affine blocks are repacked,
             text-only runtime-supported native IQ/MXFP4 projection blocks
@@ -6912,6 +6918,26 @@ def build_from_gguf(
 
     tokenizer_verdict = inspect_gguf_tokenizer(gguf_model.metadata, source=str(gguf_path))
     gguf_arch = gguf_model.architecture
+    if gguf_arch == "minimax-m3":
+        if not lossless_packed or execution_provider != "onnx-standard":
+            raise ValueError(
+                "MiniMax-M3/M3.1 requires MOBIUS_EXPERIMENTAL_OPSET29=1, "
+                "keep_quantized=True and execution_provider='onnx-standard'; "
+                "no dense-weight/repacked export is implemented."
+            )
+        if static_cache:
+            raise ValueError(
+                "MiniMax MSA requires dynamic K/V/index-key state, not static cache"
+            )
+        from mobius.tasks._minimax_m3_gguf import MiniMaxM3GGUFTask
+
+        if task not in (
+            None,
+            "text-generation",
+            "minimax-m3-gguf-text-generation",
+        ) and not isinstance(task, MiniMaxM3GGUFTask):
+            raise ValueError("MiniMax MSA requires MiniMaxM3GGUFTask")
+        task = MiniMaxM3GGUFTask()
     if gguf_arch == "plamo" and reuse_gguf_weights:
         raise ValueError(
             "reuse_gguf_weights=True is not supported for PLaMo because its Q/output "
@@ -7477,6 +7503,7 @@ def build_from_gguf(
             effective_norms=effective_norms,
             original_decay_paths=original_decay_paths,
             name_mapper=name_mapper,
+            preprocess=module.preprocess_weights if gguf_arch == "minimax-m3" else None,
         )
         state_dict = {}
     elif preserve_quantization:

@@ -121,6 +121,7 @@ from mobius.models import (
     MageVLForConditionalGeneration,
     MaincoderCausalLMModel,
     MiniMaxM2GGUFCausalLMModel,
+    MiniMaxM3GGUFCausalLMModel,
     Mistral4GGUFCausalLMModel,
     MoECausalLMModel,
     MoonshineForConditionalGeneration,
@@ -524,6 +525,11 @@ _REGISTRATIONS: dict[str, ModelRegistration] = {
     ),
     "minimax_m2_gguf": ModelRegistration(
         MiniMaxM2GGUFCausalLMModel,
+        family="minimax",
+        variant="gguf",
+    ),
+    "minimax_m3_gguf": ModelRegistration(
+        MiniMaxM3GGUFCausalLMModel,
         family="minimax",
         variant="gguf",
     ),

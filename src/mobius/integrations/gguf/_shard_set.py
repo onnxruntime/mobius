@@ -49,7 +49,7 @@ __all__ = [
 
 import logging
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -476,6 +476,11 @@ class GgufShardSet:
             raise KeyError(f"Tensor {name!r} not found in split set.")
         return shard.tensor_storage_range(name)
 
+    @property
+    def source_models(self) -> tuple[GGUFModel, ...]:
+        """Every opened shard in split order, including metadata-only shards."""
+        return tuple(self._shards)
+
     def tensor_source_model(self, name: str) -> GGUFModel:
         """Return the original shard owning a tensor."""
         if name not in self._owner:
@@ -519,7 +524,7 @@ class GgufShardSet:
         return [shard.source_identity for shard in self._shards]
 
     @contextmanager
-    def open_source_descriptor(self, index: int) -> Iterator[int]:
+    def open_source_descriptor(self, index: int) -> Generator[int, None, None]:
         """Yield serialized access to one pinned shard descriptor."""
         with self._shards[index].open_source_descriptor() as descriptor:
             yield descriptor

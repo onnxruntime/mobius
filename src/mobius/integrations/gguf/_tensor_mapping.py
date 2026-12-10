@@ -1277,6 +1277,27 @@ _MINIMAX_MAPPING: dict[str, str] = {
     "blk.{bid}.ffn_down_exps": "model.layers.{bid}.mlp.experts.down_proj",
 }
 
+_MINIMAX_M3_MAPPING: dict[str, str] = {
+    **_LLAMA_MAPPING,
+    "blk.{bid}.attn_q_norm": "model.layers.{bid}.self_attn.q_norm",
+    "blk.{bid}.attn_k_norm": "model.layers.{bid}.self_attn.k_norm",
+    **{
+        f"blk.{{bid}}.indexer.{p}_{part}": f"model.layers.{{bid}}.self_attn.indexer.{p}_{part}"
+        for p in ("q", "k")
+        for part in ("proj", "norm")
+    },
+    "blk.{bid}.ffn_gate_inp": "model.layers.{bid}.mlp.gate",
+    "blk.{bid}.exp_probs_b": "model.layers.{bid}.mlp.correction_bias@",
+    **{
+        f"blk.{{bid}}.ffn_{p}_exps": f"model.layers.{{bid}}.mlp.{p}_exps"
+        for p in ("gate", "up", "down")
+    },
+    **{
+        f"blk.{{bid}}.ffn_{p}_shexp": f"model.layers.{{bid}}.mlp.shared_expert.{p}_proj"
+        for p in ("gate", "up", "down")
+    },
+}
+
 _MINIMAX_M2_MAPPING: dict[str, str] = {
     "token_embd": "model.embed_tokens",
     "output": "lm_head",
@@ -1545,6 +1566,7 @@ _MAPPING_TABLES: MappingProxyType[str, dict[str, str]] = MappingProxyType(
         "muse_glimmer_extras": _MUSE_GLIMMER_EXTRAS,
         "minimax": _MINIMAX_MAPPING,
         "minimax_m2": _MINIMAX_M2_MAPPING,
+        "minimax_m3": _MINIMAX_M3_MAPPING,
         "mistral4": _MISTRAL4_MAPPING,
         "kimi_linear": _KIMI_LINEAR_MAPPING,
         "kimi_k3": _KIMI_K3_MAPPING,

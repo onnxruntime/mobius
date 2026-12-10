@@ -151,7 +151,6 @@ _ARCHITECTURE_ABI_BLOCKED = frozenset(
         "llama4",
         "mellum",
         "mimo2",
-        "minimax-m3",
         "mistral3",
         "nanbeige",
         "paddleocr",
