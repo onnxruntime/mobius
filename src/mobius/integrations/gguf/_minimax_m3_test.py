@@ -38,11 +38,17 @@ def _fixture(
     native_block=None,
     codec=None,
     expert_scales=False,
+    metadata_first=False,
 ):
     from gguf import GGMLQuantizationType, GGUFWriter
     from gguf.quants import dequantize, quantize
 
-    writer = GGUFWriter(str(path), "minimax-m3")
+    writer = GGUFWriter(
+        str(path),
+        "minimax-m3",
+        split_max_tensors=32 if metadata_first else 0,
+        small_first_shard=metadata_first,
+    )
     values = {
         "block_count": 2,
         "context_length": 64,
@@ -149,8 +155,10 @@ def _fixture(
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
     writer.close()
-    with path.open("rb+") as stream:
-        os.fsync(stream.fileno())
+    paths = sorted(path.parent.glob(path.stem + "-*.gguf")) if metadata_first else [path]
+    for source_path in paths:
+        with source_path.open("rb+") as stream:
+            os.fsync(stream.fileno())
     return tensors
 
 
@@ -358,9 +366,16 @@ def test_original_byte_prefill_and_cache(sources, monkeypatch, quantized, sparse
                     rtol=tolerance,
                 )
             if sparse[i]:
+                # Newer Transformers stores the same unpooled index keys as a
+                # named compressed-state stream without the singleton head axis.
+                index_keys = (
+                    layer.compressed_states["indexer"].unsqueeze(1)
+                    if hasattr(layer, "compressed_states")
+                    else layer.idx_keys
+                )
                 np.testing.assert_allclose(
                     results[f"present.{i}.index_key"].astype(np.float32),
-                    layer.idx_keys.float().numpy(),
+                    index_keys.float().numpy(),
                     atol=tolerance,
                     rtol=tolerance,
                 )
@@ -449,6 +464,10 @@ def test_batch_padding_rollback_and_reorder(sources, monkeypatch, quantized):
 def sources(tmp_path_factory):
     root = tmp_path_factory.mktemp("minimax_m3")
     result = {}
+    split_root = root / "metadata-first"
+    split_root.mkdir()
+    tensors = _fixture(split_root / "minimax.gguf", quantized=True, metadata_first=True)
+    result["metadata_first"] = sorted(split_root.glob("*.gguf")), tensors
     for sparse in ((True, True), (False, True)):
         for quantized in (False, True):
             folder = root / f"{sparse[0]}-{quantized}"
@@ -457,6 +476,63 @@ def sources(tmp_path_factory):
             tensors = _fixture(path, quantized=quantized, sparse=sparse)
             result[(quantized, sparse)] = path, tensors
     return result
+
+
+def test_metadata_first_split_roundtrip(sources, monkeypatch):
+    from mobius import ModelPackage
+    from mobius.integrations.gguf._reader import GGUFModel
+
+    paths, tensors = sources["metadata_first"]
+    reference = _reference(tensors)
+    assert len(paths) > 1
+    assert GGUFModel(paths[0]).num_tensors == 0
+    hashes = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
+    package = _build(paths[0], monkeypatch)
+    assert set(package.gguf_packed_sources) == set(hashes)
+    for model in package.values():
+        encoded = json.loads(model.metadata_props["mobius.gguf.sources"])
+        assert {name: record["sha256"] for name, record in encoded.items()} == hashes
+    package.save(paths[0].parent)
+    manifest = json.loads((paths[0].parent / "gguf-packed.json").read_text())
+    assert {name: record["sha256"] for name, record in manifest["sources"].items()} == hashes
+    restored = ModelPackage.load(paths[0].parent)
+    assert set(restored.gguf_packed_sources) == set(hashes)
+    restored.save(paths[0].parent)
+    assert {
+        path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in paths
+    } == hashes
+    import onnx
+    from onnx.reference import ReferenceEvaluator
+
+    filename = manifest["models"][0]["file"]
+    serialized = onnx.load(str(paths[0].parent / filename))
+    onnx.checker.check_model(serialized)
+    evaluator = ReferenceEvaluator(serialized)
+    feeds = {
+        "input_ids": np.array([[1, 2, 3]], np.int64),
+        "position_ids": np.arange(3, dtype=np.int64)[None],
+        "attention_mask": np.ones((1, 3), np.int64),
+    }
+    for layer in range(2):
+        for name, heads in (("key", 2), ("value", 2), ("index_key", 1)):
+            feeds[f"past_key_values.{layer}.{name}"] = np.empty((1, heads, 0, 8), np.float32)
+    logits = evaluator.run(["logits"], feeds)[0]
+    with torch.no_grad():
+        expected = reference(
+            input_ids=torch.from_numpy(feeds["input_ids"]),
+            position_ids=torch.from_numpy(feeds["position_ids"]),
+            attention_mask=torch.from_numpy(feeds["attention_mask"]),
+        ).logits.numpy()
+    np.testing.assert_allclose(logits, expected, rtol=2e-5, atol=2e-5)
+    first = paths[0]
+    original = first.read_bytes()
+    try:
+        # Metadata is part of the immutable source even without external weight ranges.
+        first.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        with pytest.raises(ValueError, match="bytes changed"):
+            ModelPackage.load(first.parent)
+    finally:
+        first.write_bytes(original)
 
 
 def test_partial_indexer_is_not_silently_dense(tmp_path, monkeypatch):
@@ -583,6 +659,8 @@ def test_real_native_codec_blocks_roundtrip_and_inference(codec, native_sources,
     package = _build(path, monkeypatch)
     package.save(path.parent)
     package = ModelPackage.load(path.parent)
+    assert package["model"].metadata_props["mobius.gguf.original_external_data"] == "1"
+    assert package.gguf_packed_sources[path.name]["sha256"] == before
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before
     filename = json.loads((path.parent / "gguf-packed.json").read_text())["models"][0]["file"]
     model = onnx.load(str(path.parent / filename))

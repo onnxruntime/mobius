@@ -4,6 +4,8 @@ The [pinned Unsloth GGUF repository](https://huggingface.co/unsloth/MiniMax-M3.1
 has eight text variants: `UD-IQ1_M`, `UD-IQ2_XXS`, `UD-IQ3_S`, `UD-IQ3_XXS`,
 `UD-Q2_K_XL`, `UD-Q3_K_XL`, `UD-Q4_K_XL`, and `UD-Q8_K_XL` (4-7 shards each).
 Keep a complete split set, **including its metadata-only first shard**.
+Every shard is registered and hashed in the saved package; loading verifies
+metadata-only shards as well as tensor payloads.
 
 ```python
 import os
