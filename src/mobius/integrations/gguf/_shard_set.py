@@ -49,7 +49,7 @@ __all__ = [
 
 import logging
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -524,7 +524,7 @@ class GgufShardSet:
         return [shard.source_identity for shard in self._shards]
 
     @contextmanager
-    def open_source_descriptor(self, index: int) -> Iterator[int]:
+    def open_source_descriptor(self, index: int) -> Generator[int, None, None]:
         """Yield serialized access to one pinned shard descriptor."""
         with self._shards[index].open_source_descriptor() as descriptor:
             yield descriptor
