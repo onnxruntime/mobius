@@ -289,7 +289,11 @@ integration test alongside any new custom function or Scan op.**
 
 - **Text-only first** — verify logit parity before adding other modalities
 - **Vision with real pixel values** — zeros don't exercise the encoder
-- **All dtypes** (f32, f16, bf16) — each can expose different bugs
+- **Distributed/claimed dtypes** — BF16-distributed weights require real BF16
+  support and full-checkpoint ONNX Runtime GPU L4/L5 against a pinned BF16
+  reference; FP32 emulation or blanket f32-only rejection is not qualification.
+  Inspect actual weight tensors; FP32-only releases need not support BF16.
+  Surface genuine BF16 kernel/device limitations as blockers, not silent waivers.
 - **GPU when available** — different kernels on CUDA
 - **Actual package wiring** — feed each ONNX stage from the preceding ONNX
   stage, not an HF intermediate that bypasses the integration under test

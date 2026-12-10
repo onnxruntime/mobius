@@ -4,8 +4,8 @@ description: >
   Use this skill when verifying that a new model is truly done and ready to
   merge. Provides a Definition-of-Done checklist covering all five test
   confidence levels (L1 graph build through L5 generation), faithful runtime
-  metadata, optional downstream runtime probes, Olive quantization
-  compatibility, multi-dtype (f32/f16/bf16) and multi-EP (CPU/CUDA/DML)
+  metadata, optional downstream runtime and quantization probes,
+  multi-dtype (f32/f16/bf16) and multi-EP (CPU/CUDA/DML)
   correctness, documentation requirements, and code review criteria.
 ---
 
@@ -126,6 +126,11 @@ token tasks; continuous generators need their own full-output contract.
 
 - [ ] Every claimed dtype runs real, nonzero input and checks semantic output,
       not merely export/session creation
+- [ ] Inspect pinned distributed weight tensors, not just config dtype hints.
+      If upstream distributes BF16 weights, support BF16 export and qualify the
+      full checkpoint with actual ONNX Runtime GPU L4/L5 in BF16 against an
+      independent pinned BF16 reference. FP32 emulation/output casts are not
+      BF16 support. FP32-only releases do not require BF16.
 - [ ] fp32 passes full-logit parity and deterministic semantic output
 - [ ] fp16/bf16 pass full-logit parity (`atol=1e-2`) plus
       architecture-appropriate tokens, frame IDs, transcript, or image output
@@ -133,6 +138,11 @@ token tasks; continuous generators need their own full-output contract.
       default; never silently downgrade
 - [ ] Dtype limits are checked at construction and actual graph creation;
       tiny-model success is not a substitute for full-checkpoint evidence
+
+For distributed BF16, an unsupported GPU/operator/runtime is an explicit blocker
+with version/device/error evidence, not an f32-only rejection or waiver that
+makes the addition complete. Preserve intentional upstream FP32 accumulation;
+verify the BF16 graph and executed compute rather than silently promoting it all.
 
 Use the example `--compare-hf --dtype f16/bf16` flag if a comparison script
 exists:
@@ -188,28 +198,14 @@ python examples/<model>_text_generation.py --compare-hf --dtype bf16
 - [ ] Intrinsic schema/config errors are tested without inferring downstream
       runtime capability
 
-Downstream evidence:
+ORT GenAI execution/qualification is optional, never a model-addition gate;
+omitting it requires no waiver or TODO. Metadata correctness above applies only
+to routes that emit it and does not require executing the downstream runtime.
+For an optional probe, record runtime version, tokenizer provenance, full output
+length, and isolated cache use. For dual head dimensions, check whether the probe
+needs `search.past_present_share_buffer=false`.
 
-- [ ] The network-free generic decoder test passes with the pinned latest stable
-      `onnxruntime-genai==0.15.2`.
-- [ ] Every runtime-supported real route has an `ort_genai` YAML marker with an
-      immutable evidence ID, exact tokenizer provenance, bounded download size,
-      CPU provider claim, and explicit released-version capabilities.
-- [ ] Real generation asserts the full generated length before token equality
-      and runs with an isolated Hub/Xet cache that is deleted after the test.
-- [ ] If ORT GenAI validation is run for a model with dual head dimensions,
-      determine whether that runtime requires
-      `search.past_present_share_buffer=false` for its uniform KV-cache
-      allocation, and override the generated config only for that probe.
-- [ ] Add an ORT GenAI integration test when useful, but do not require one for
-      export acceptance.
-
-Omitting these downstream probes requires no waiver or TODO.
-
-
-Waiver needed if any of the steps are not possible.
-
-Run the ORT GenAI integration test:
+Optional ORT GenAI probes:
 
 ```bash
 python -m pytest tests/ort_genai_e2e_test.py -m ort_genai_fast -v
@@ -217,32 +213,29 @@ python -m pytest tests/gguf_small_model_runtime_integration_test.py \
   -m ort_genai_real -v
 ```
 
-### 10. Foundry Local package check
+### 10. Optional Foundry Local probe
 
-- [ ] `genai_config.json` and all ONNX files are present and internally
-      consistent
-- [ ] If Foundry Local is available, record its version and load/generation
-      result as optional downstream evidence; limitations do not block export
+Foundry Local installation, loading, and generation are not required for adding
+models, even when available; omission needs no waiver. If explicitly testing a
+Foundry package, check its files/metadata and record runtime version and results.
+See [foundry-local](../foundry-local/SKILL.md) for deployment guidance.
 
-### 11. Olive quantization compatibility
+### 11. Optional quantization qualification
 
-- [ ] Model can be loaded from the exported ONNX package by Olive
-- [ ] INT4 / INT8 quantization runs to completion without errors
-- [ ] Quantized model produces non-degenerate output (coherent text)
-- [ ] Quantization uses only required execution providers if unrelated provider
-      registration fails, and evidence includes size, load, and inference
-- [ ] If quantization changes the graph structure (e.g. MatMulNBits), verify
-      the `genai_config.json` still loads correctly in ORT GenAI
+Olive use and INT4/INT8 qualification are not model-addition requirements;
+omission needs no waiver. Quantization remains supported and may use Olive or
+another appropriate tool. When claiming a quantized variant, validate its final
+ONNX package directly with nondegenerate semantic output and record size, load,
+and inference evidence; ORT GenAI/Foundry execution remains optional.
+See [onnx-export-quantization](../onnx-export-quantization/SKILL.md).
 
-Run the quantization integration test suite to confirm existing patterns
-are not broken:
+When changing quantization behavior, use the relevant integration tests:
 
 ```bash
 python -m pytest tests/quantization_integration_test.py -v
 ```
 
-For new architectures, add a quantized variant test if the architecture has
-novel weight layouts (e.g. fused QKV, non-standard expert routing).
+For a claimed quantized variant with novel weight layouts, cover those layouts.
 
 ### 12. Documentation
 
@@ -278,7 +271,9 @@ novel weight layouts (e.g. fused QKV, non-standard expert routing).
 ## Waiver policy
 
 Any required item that cannot be completed must be waived explicitly in the PR
-description:
+description, except distributed-BF16 support/qualification: missing evidence
+there remains a blocker, not a completion waiver. Optional Olive, ORT GenAI,
+and Foundry probes need no waiver.
 
 ```
 **Waivers:**
@@ -325,10 +320,10 @@ python scripts/generate_golden.py --level L5 --filter '<model>*'
 # L5 – run generation golden test
 python -m pytest tests/e2e_golden_test.py -m generation -k "<model>" -v
 
-# ORT GenAI runtime
+# Optional ORT GenAI runtime probe
 python -m pytest tests/ort_genai_test.py -m integration_slow -k "<model>" -sv
 
-# Quantization
+# When changing or claiming quantization support (not a model-addition gate)
 python -m pytest tests/quantization_integration_test.py -v
 
 # CLI build

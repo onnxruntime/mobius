@@ -321,7 +321,8 @@ Model documentation is **auto-generated** from class metadata by
 ## Checklist
 
 This is the **implementation** checklist.  For the full **definition-of-done**
-quality checklist (L1–L5 tests, ORT GenAI, Foundry Local, Olive, multi-dtype),
+quality checklist (L1–L5 tests, distributed-weight dtypes, and optional
+downstream runtime/quantization probes),
 see the [quality-checklist skill](../quality-checklist/SKILL.md).
 
 - [ ] Model file in `src/mobius/models/` with Microsoft MIT copyright header
@@ -348,7 +349,16 @@ see the [quality-checklist skill](../quality-checklist/SKILL.md).
 - [ ] CLI build works (`mobius build --model ...`)
 - [ ] Each claimed dtype passes full-checkpoint parity, not only tiny tests;
       unsupported dtypes fail at construction and graph creation
+- [ ] If upstream distributes BF16 weights, BF16 export and actual full-checkpoint
+      ONNX Runtime GPU L4/L5 pass against a pinned BF16 reference. FP32 emulation
+      does not qualify; f32-only rejection/waiver cannot bypass this requirement.
+      Record genuine BF16 runtime/device limitations as blockers. BF16 is not
+      required for FP32-only releases; inspect actual pinned weight tensor dtypes.
 - [ ] Pinned revision reaches every Hub/processor/weight/golden call
+
+Olive, ORT GenAI, and Foundry execution are optional, not model-addition gates;
+omitting them needs no waiver. Validate emitted runtime metadata intrinsically
+where applicable, without requiring the downstream runtime.
 
 **Note:** Default optimizer passes (CSE, deduplicate initializers, identity
 elimination, remove unused nodes/opsets) are applied automatically.
