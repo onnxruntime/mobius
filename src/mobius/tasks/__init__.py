@@ -71,6 +71,8 @@ __all__ = [
     "HybridQwenVLTask",
     "ImageClassificationTask",
     "KimiK3CausalLMTask",
+    "KimiK31CausalLMTask",
+    "KimiK31DSparkTask",
     "KimiLinearCausalLMTask",
     "KevTask",
     "Lfm2VlTask",
@@ -185,6 +187,8 @@ from mobius.tasks._hunyuan_vl_mot import HunYuanVLMoTTask
 from mobius.tasks._hy_v3_mtp import HyV3MtpTask
 from mobius.tasks._image_classification import ImageClassificationTask
 from mobius.tasks._kimi_k3 import KimiK3CausalLMTask
+from mobius.tasks._kimi_k31 import KimiK31CausalLMTask
+from mobius.tasks._kimi_k31_dspark import KimiK31DSparkTask
 from mobius.tasks._kimi_linear import KimiLinearCausalLMTask
 from mobius.tasks._lfm3_audio import Lfm3AudioTask
 from mobius.tasks._masked_diffusion import MaskedDiffusionTask
@@ -282,6 +286,8 @@ TASK_REGISTRY: dict[str, type[ModelTask]] = {
     "hybrid-text-generation": HybridCausalLMTask,
     "hy-v3-mtp": HyV3MtpTask,
     "kimi-k3-text-generation": KimiK3CausalLMTask,
+    "kimi-k31-text-generation": KimiK31CausalLMTask,
+    "kimi-k31-dspark": KimiK31DSparkTask,
     "kimi-linear-text-generation": KimiLinearCausalLMTask,
     "kev-scoring": KevTask,
     "falcon-h1-text-generation": FalconH1CausalLMTask,

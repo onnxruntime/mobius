@@ -176,6 +176,8 @@ def _make_params(configs: list[tuple[str, dict, bool]]) -> list:
 
 
 _SPECIALIZED_TEST_MODEL_TYPES: set[str] = {
+    # Opset-29 KDA/latent-DSA ABI: models/kimi_k31_test.py and GGUF/_kimi_k31_test.py.
+    "kimi_k31",
     # Internal GGUF-only graph covered by _exact_legacy_decoder_test.py.
     "gguf_legacy",
     # Mistral4 owns a K-only latent cache, covered by _remaining_dense_test.py.
@@ -286,6 +288,8 @@ _SPECIALIZED_TEST_MODEL_TYPES: set[str] = {
     # input_ids; the generic ALL_CAUSAL_LM_CONFIGS matrix can't drive it).
     # Covered by src/mobius/models/_dflash_test.py.
     "DFlashDraftModel",
+    # Released K3.1 DSpark context injection / Markov heads: kimi_k31_dspark_test.py.
+    "DSparkDraftModel",
     # Gemma4-Assistant: bespoke IO contract (consumes inputs_embeds +
     # the target's shared KV instead of input_ids), so the generic
     # ALL_CAUSAL_LM_CONFIGS matrix can't drive it. Covered by

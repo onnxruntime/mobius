@@ -31,7 +31,7 @@ import os
 import stat
 import threading
 from array import array
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
@@ -104,7 +104,9 @@ def _path_matches_source_identity(
 
 
 @contextmanager
-def _open_regular_descriptor(path: Path, *, follow_symlinks: bool = False) -> Iterator[int]:
+def _open_regular_descriptor(
+    path: Path, *, follow_symlinks: bool = False
+) -> Generator[int, None, None]:
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
     if not follow_symlinks:
         flags |= getattr(os, "O_NOFOLLOW", 0)
@@ -310,7 +312,7 @@ class GGUFModel:
         return self._source_identity
 
     @contextmanager
-    def open_source_descriptor(self) -> Iterator[int]:
+    def open_source_descriptor(self) -> Generator[int, None, None]:
         """Yield a serialized descriptor duplicate pinned to this reader."""
         with self._source_lock:
             descriptor = self._source_descriptor
@@ -588,6 +590,11 @@ class GGUFModel:
             int(tensor.n_bytes),
             str(getattr(tensor.tensor_type, "name", tensor.tensor_type)),
         )
+
+    @property
+    def source_models(self) -> tuple[GGUFModel, ...]:
+        """Opened source files, including files without tensor payloads."""
+        return (self,)
 
     def tensor_source_model(self, name: str) -> GGUFModel:
         """Return the file owning a tensor, without reading its payload."""

@@ -174,6 +174,7 @@ def _strip_to_text_only(
         "audio_token_id",
         "boa_token_id",
         "vision",
+        "vision_config_fields",
         "audio",
         "component_quantization",
     ):
@@ -537,7 +538,11 @@ def build_transformers_model(
 
     hf_config, parent_config, model_type = _select_primary_config(hf_config)
 
-    compressed_tensors_config = CompressedTensorsConfig.from_hf_config(parent_config)
+    compressed_tensors_config = (
+        None
+        if model_type == "kimi_k31"
+        else CompressedTensorsConfig.from_hf_config(parent_config)
+    )
     source_model_type = model_type
     source_module_class = module_class
     if text_only:
@@ -732,7 +737,22 @@ def build_transformers_model(
 
     if load_weights:
         _reject_unsupported_affine_qwen4(model_type, config)
-        if is_gptoss_mxfp4_source and keep_quantized:
+        if model_type == "kimi_k31":
+            from mobius.integrations.transformers._kimi_k31_weights import bind_kimi_k31_native
+
+            if not keep_quantized or not config.native_mxfp4:
+                raise ValueError("Native Kimi K3.1 requires original compressed MXFP4 weights")
+            bind_kimi_k31_native(package, model_id, config, revision=revision)
+        elif model_type == "DSparkDraftModel":
+            from mobius.integrations._original_safetensors_weights import (
+                bind_original_dense_safetensors,
+            )
+            from mobius.integrations._weight_loading import _resolve_shard_paths
+
+            bind_original_dense_safetensors(
+                package, _resolve_shard_paths(model_id, revision=revision)
+            )
+        elif is_gptoss_mxfp4_source and keep_quantized:
             from mobius.integrations.transformers._gptoss_weights import (
                 stream_gptoss_mxfp4_safetensors_to_package,
             )
