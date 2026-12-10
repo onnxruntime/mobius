@@ -15,7 +15,7 @@ import torch
 from onnxscript import GraphBuilder
 
 from mobius._build_context import build_context
-from mobius._builder import build_from_module
+from mobius._builder import _cast_module_dtype, build_from_module
 from mobius._configs import ArchitectureConfig, QuantizationConfig
 from mobius._constants import OPSET_VERSION
 from mobius._execution_providers import ep_registry
@@ -101,6 +101,7 @@ def _ratio4_config(**overrides):
 
 
 def _build_v4(module, config, *, task="text-generation"):
+    _cast_module_dtype(module, config.dtype)
     # CSA/HCA are custom attention ops, not standard-ONNX exports. Build their
     # structural fixtures with grouped experts without claiming a standard EP ABI.
     with (
@@ -958,6 +959,7 @@ def test_native_csa_f32_inputs_under_fp16():
     node = _csa_nodes(graph)[0]
 
     float_input_positions = [0, 1, 2, 3, 4, 5, 6, 7, 10]
+    assert graph.initializers["model.embed_tokens.weight"].dtype == ir.DataType.FLOAT16
     for pos in float_input_positions:
         assert node.inputs[pos].dtype == ir.DataType.FLOAT, (
             f"CSA input[{pos}] must be FLOAT under a FLOAT16 model dtype"

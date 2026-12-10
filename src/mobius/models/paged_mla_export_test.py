@@ -32,7 +32,7 @@ import pytest
 import torch
 
 from mobius._build_context import build_context
-from mobius._builder import build_from_module
+from mobius._builder import _cast_module_dtype, build_from_module
 from mobius._execution_providers import ep_registry
 from mobius._flags import override_flags
 from mobius._optimizations import optimize_model
@@ -126,6 +126,7 @@ def _deepseek_config(**overrides):
 
 @override_flags(experimental_opset29=True)
 def _build(model, config):
+    _cast_module_dtype(model, config.dtype)
     # PagedAttention is custom; only the routed experts use the standard ABI.
     with build_context(ep_registry.require("onnx-standard"), config.dtype):
         package = CausalLMTask(paged_cache=True).build(model, config)
@@ -244,6 +245,7 @@ class TestFeatureOnStructure:
     def test_model_io_contract(self):
         config = _glm_full_attention_config(export_paged_attention=True)
         graph = self._graph(config)
+        assert graph.initializers["model.embed_tokens.weight"].dtype == ir.DataType.FLOAT16
         n = config.num_hidden_layers
 
         inputs = {v.name: v for v in graph.inputs}

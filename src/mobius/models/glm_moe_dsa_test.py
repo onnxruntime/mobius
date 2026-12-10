@@ -25,7 +25,7 @@ import pytest
 import torch
 
 from mobius._build_context import build_context
-from mobius._builder import build_from_module
+from mobius._builder import _cast_module_dtype, build_from_module
 from mobius._configs import ArchitectureConfig, QuantizationConfig
 from mobius._execution_providers import ep_registry
 from mobius._flags import override_flags
@@ -253,6 +253,7 @@ class TestGlmMoeDsaGraphBuild:
             package = build_from_module(model, config, task="glm-moe-dsa")
         else:
             # IndexShare is custom attention; the expert dispatch remains grouped.
+            _cast_module_dtype(model, config.dtype)
             with build_context(ep_registry.require("onnx-standard"), config.dtype):
                 package = GlmMoeDsaTask().build(model, config)
             optimize_model(package["model"], dtype=config.dtype)
@@ -305,6 +306,7 @@ class TestGlmMoeDsaGraphBuild:
         """
         config, onnx_model = self._build(dtype=ir.DataType.FLOAT16)
         graph = onnx_model.graph
+        assert graph.initializers["model.embed_tokens.weight"].dtype == ir.DataType.FLOAT16
         index_share_nodes = [n for n in graph if n.op_type == "IndexShare"]
         assert len(index_share_nodes) == config.num_hidden_layers
         for node in index_share_nodes:
@@ -430,6 +432,7 @@ class TestPreprocessWeights:
             use_dsa=use_dsa,
         )
         model = GlmMoeDsaCausalLMModel(config)
+        _cast_module_dtype(model, config.dtype)
         with build_context(ep_registry.require("onnx-standard"), config.dtype):
             onnx_model = GlmMoeDsaTask().build(model, config)["model"]
         optimize_model(onnx_model, dtype=config.dtype)
