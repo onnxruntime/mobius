@@ -785,11 +785,9 @@ def _bind_packed_model(
     state = {}
     records = []
     sources: dict[str, _PackedSource] = {}
-    for name in source.tensor_names:
-        target = mapper(name, source.architecture)
-        if target is None:
-            continue
-        owner = source.tensor_source_model(name)
+    # Metadata-only shards are part of the immutable model, even though no
+    # external initializer points into them.
+    for owner in source.source_models:
         path = owner._path.resolve()
         if (
             path.name
@@ -813,6 +811,17 @@ def _bind_packed_model(
                 f"GGUF sources share filename {path.name!r} in different directories; "
                 "place uniquely named original shards beside one another before building."
             )
+        sources[path.name] = {
+            "size": owner.source_size,
+            "sha256": owner.source_sha256(),
+            "path": str(path),
+        }
+    for name in source.tensor_names:
+        target = mapper(name, source.architecture)
+        if target is None:
+            continue
+        owner = source.tensor_source_model(name)
+        path = owner._path.resolve()
         offset, length, qtype = owner.tensor_storage_range(name)
         shape = owner.get_tensor_shape(name)
         dtype = _FLOAT_TYPES.get(qtype)
@@ -877,12 +886,6 @@ def _bind_packed_model(
         layout.remember(proxy, value)
         state[target] = proxy
         records.append((name, qtype, length))
-        if path.name not in sources:
-            sources[path.name] = {
-                "size": owner.source_size,
-                "sha256": owner.source_sha256(),
-                "path": str(path),
-            }
     with layout:
         if preprocess is None:
             state = process_tensors(state, config)
