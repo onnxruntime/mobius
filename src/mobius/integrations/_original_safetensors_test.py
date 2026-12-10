@@ -191,7 +191,7 @@ def test_reserved_source_names_are_rejected_without_writes(tmp_path, name):
     with pytest.raises(ValueError, match="Reserved"):
         _package(tmp_path, source_name=name)
     original = (tmp_path / name).read_bytes()
-    assert set(path.name for path in tmp_path.iterdir()) == {name}
+    assert {path.name for path in tmp_path.iterdir()} == {name}
     assert (tmp_path / name).read_bytes() == original
 
 
@@ -204,13 +204,13 @@ def test_unloaded_initializer_rejected_before_publication(tmp_path):
     with pytest.raises(ValueError, match="unloaded"):
         package.save(tmp_path)
     assert source.read_bytes() == original
-    assert set(path.name for path in tmp_path.iterdir()) == {source.name}
+    assert {path.name for path in tmp_path.iterdir()} == {source.name}
 
 
 def test_restored_sealed_sources_protect_parent_mtp_save(tmp_path):
     from mobius._model_package_test import _make_simple_model
 
-    sidecar = tmp_path / "mtp"
+    sidecar = tmp_path / ".mobius-mtp"
     sidecar.mkdir()
     package, source = _package(sidecar, source_name="model.safetensors")
     package.save(sidecar)
