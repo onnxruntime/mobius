@@ -28,8 +28,8 @@ from mobius.tasks._base import _make_graph, _make_model
 _BLOCK = bytes.fromhex("16b8be1285ab9ba1bc081ba1c5899988")
 
 
-def _package(root, dtype=ir.DataType.FLOAT):
-    source = root / "source.safetensors"
+def _package(root, dtype=ir.DataType.FLOAT, *, source_name="source.safetensors"):
+    source = root / source_name
     save_file(
         {
             "packed": np.frombuffer(_BLOCK, np.uint8).reshape(1, 16),
@@ -176,3 +176,52 @@ def test_complete_package_relocation_resolves_original_relative_ranges(tmp_path)
         0
     ]
     assert actual.shape == (1, 32)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "original-safetensors.json",
+        ".original-safetensors.lock",
+        "ORIGINAL-SAFETENSORS.JSON",
+        ".ORIGINAL-SAFETENSORS.LOCK",
+    ],
+)
+def test_reserved_source_names_are_rejected_without_writes(tmp_path, name):
+    with pytest.raises(ValueError, match="Reserved"):
+        _package(tmp_path, source_name=name)
+    original = (tmp_path / name).read_bytes()
+    assert set(path.name for path in tmp_path.iterdir()) == {name}
+    assert (tmp_path / name).read_bytes() == original
+
+
+def test_unloaded_initializer_rejected_before_publication(tmp_path):
+    package, source = _package(tmp_path)
+    original = source.read_bytes()
+    package["model"].graph.initializers["unloaded"] = ir.Value(
+        name="unloaded", type=ir.TensorType(ir.DataType.FLOAT), shape=ir.Shape([1])
+    )
+    with pytest.raises(ValueError, match="unloaded"):
+        package.save(tmp_path)
+    assert source.read_bytes() == original
+    assert set(path.name for path in tmp_path.iterdir()) == {source.name}
+
+
+def test_restored_sealed_sources_protect_parent_mtp_save(tmp_path):
+    from mobius._model_package_test import _make_simple_model
+
+    sidecar = tmp_path / "mtp"
+    sidecar.mkdir()
+    package, source = _package(sidecar, source_name="model.safetensors")
+    package.save(sidecar)
+    restored = ModelPackage.load(sidecar)
+    before = {path.name: path.read_bytes() for path in sidecar.iterdir() if path.is_file()}
+    parent = ModelPackage({"model": _make_simple_model("target")})
+    parent.mtp_head = restored
+    with pytest.raises(ValueError, match="source checkpoint directory"):
+        parent.save(tmp_path, external_data="safetensors")
+    assert source.read_bytes() == before[source.name]
+    assert {
+        path.name: path.read_bytes() for path in sidecar.iterdir() if path.is_file()
+    } == before
+    assert not (tmp_path / "model.onnx").exists()

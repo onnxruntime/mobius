@@ -820,6 +820,9 @@ class ModelPackage(UserDict[str, ir.Model]):
         if is_original_safetensors(self):
             if len(component_layout.components) != len(self):
                 raise ValueError("Original-safetensors save cannot filter components")
+            if check_weights:
+                for name, model in self.items():
+                    _check_weights(name, model)
             save_original_safetensors(
                 self,
                 directory,
