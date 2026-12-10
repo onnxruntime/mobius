@@ -225,3 +225,36 @@ def test_restored_sealed_sources_protect_parent_mtp_save(tmp_path):
         path.name: path.read_bytes() for path in sidecar.iterdir() if path.is_file()
     } == before
     assert not (tmp_path / "model.onnx").exists()
+
+
+def test_restored_partial_report_can_save_beside_sealed_sources(tmp_path):
+    from mobius._export_report import ComponentExportDisposition, ComponentExportReport
+
+    package, source = _package(tmp_path)
+    original = source.read_bytes()
+    package.export_report = ComponentExportReport(
+        export_status="partial",
+        runtime_validation_status="unvalidated",
+        end_to_end_runnable=False,
+        components=(
+            ComponentExportDisposition(
+                name="vision",
+                route="native",
+                requested=True,
+                discovered=True,
+                support="deferred",
+                output="omitted",
+                runtime_validation_status="unvalidated",
+                blocker_category="runtime",
+                reason="Not runtime qualified",
+                impact="No vision runtime claim",
+                remediation="Qualify independently",
+            ),
+        ),
+    )
+    package.save(tmp_path)
+    restored = ModelPackage.load(tmp_path)
+    assert restored.export_report == package.export_report
+    restored.save(tmp_path)
+    assert ModelPackage.load(tmp_path).export_report == package.export_report
+    assert source.read_bytes() == original

@@ -383,6 +383,8 @@ def _validate_mtp_save_paths(
     include_adapter_artifacts: bool = True,
 ) -> None:
     """Reject unsafe output paths throughout the package chain before any writes."""
+    from mobius.integrations._original_safetensors import is_original_safetensors
+
     _validate_output_directory(directory, kind="package", inspect_contents=False)
     if package.export_report is not None and component_layout.filter_applied:
         raise ValueError(
@@ -423,6 +425,7 @@ def _validate_mtp_save_paths(
         package.export_report is not None
         and package.gguf_reuse_plan is None
         and getattr(package, "gguf_packed_sources", None) is None
+        and not is_original_safetensors(package)
         and (
             package.export_report.status == "partial"
             or package.export_report.runtime_validation_status == "unvalidated"
