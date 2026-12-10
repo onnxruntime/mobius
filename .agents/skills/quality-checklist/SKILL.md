@@ -4,7 +4,7 @@ description: >
   Use this skill when verifying that a new model is truly done and ready to
   merge. Provides a Definition-of-Done checklist covering all five test
   confidence levels (L1 graph build through L5 generation), faithful runtime
-  metadata, optional downstream runtime and quantization probes,
+  metadata and package validation,
   multi-dtype (f32/f16/bf16) and multi-EP (CPU/CUDA/DML)
   correctness, documentation requirements, and code review criteria.
 ---
@@ -157,8 +157,7 @@ python examples/<model>_text_generation.py --compare-hf --dtype bf16
 - [ ] `mobius build --model <hf-model-id> --output /tmp/out` completes without error
 - [ ] Saved package reloads with `ModelPackage.load` and runs using persisted
       metadata, not only the original in-memory config
-- [ ] Output directory contains expected ONNX files and task-appropriate metadata;
-      require `genai_config.json` only for routes that emit ORT GenAI metadata
+- [ ] Output directory contains expected ONNX files and task-appropriate metadata
 - [ ] Multi-model tasks use standardised ModelPackage keys: `"decoder"`,
       `"vision_encoder"`, `"audio_encoder"`, `"embedding"` (not legacy names
       like `"model"`, `"vision"`, `"audio"`, or `"speech"`)
@@ -191,53 +190,13 @@ python examples/<model>_text_generation.py --compare-hf --dtype bf16
 - [ ] Final fusion claims use loaded weights/constants; no-weight graphs cannot
       prove initializer folding
 
-### 9. ORT GenAI metadata and downstream runtime
+### 9. Package metadata
 
 - [ ] Generated metadata faithfully reflects graph filenames, semantic I/O,
       representable cache templates, and global cache-slot indices
-- [ ] Intrinsic schema/config errors are tested without inferring downstream
-      runtime capability
+- [ ] Intrinsic schema/config errors are tested for emitted metadata
 
-ORT GenAI execution/qualification is optional, never a model-addition gate;
-omitting it requires no waiver or TODO. Metadata correctness above applies only
-to routes that emit it and does not require executing the downstream runtime.
-For an optional probe, record runtime version, tokenizer provenance, full output
-length, and isolated cache use. For dual head dimensions, check whether the probe
-needs `search.past_present_share_buffer=false`.
-
-Optional ORT GenAI probes:
-
-```bash
-python -m pytest tests/ort_genai_e2e_test.py -m ort_genai_fast -v
-python -m pytest tests/gguf_small_model_runtime_integration_test.py \
-  -m ort_genai_real -v
-```
-
-### 10. Optional Foundry Local probe
-
-Foundry Local installation, loading, and generation are not required for adding
-models, even when available; omission needs no waiver. If explicitly testing a
-Foundry package, check its files/metadata and record runtime version and results.
-See [foundry-local](../foundry-local/SKILL.md) for deployment guidance.
-
-### 11. Optional quantization qualification
-
-Olive use and INT4/INT8 qualification are not model-addition requirements;
-omission needs no waiver. Quantization remains supported and may use Olive or
-another appropriate tool. When claiming a quantized variant, validate its final
-ONNX package directly with nondegenerate semantic output and record size, load,
-and inference evidence; ORT GenAI/Foundry execution remains optional.
-See [onnx-export-quantization](../onnx-export-quantization/SKILL.md).
-
-When changing quantization behavior, use the relevant integration tests:
-
-```bash
-python -m pytest tests/quantization_integration_test.py -v
-```
-
-For a claimed quantized variant with novel weight layouts, cover those layouts.
-
-### 12. Documentation
+### 10. Documentation
 
 - [ ] Class docstring (first paragraph) clearly describes the model family
       and the HuggingFace class it replicates
@@ -247,7 +206,7 @@ For a claimed quantized variant with novel weight layouts, cover those layouts.
       a comment in the source file or the skill notes explains it
 - [ ] README model table updated if this is a significant new addition
 
-### 13. Publication and CI triage
+### 11. Publication and CI triage
 
 - [ ] Give reviewers the exact interpreter, device contract, public task-object
       API, and revision/checksum guarantees. Request correction/missing-context
@@ -258,7 +217,6 @@ For a claimed quantized variant with novel weight layouts, cover those layouts.
 - [ ] Rebase linearly onto `origin/main`; resolve shared registries/helpers
       semantically, run shared-surface tests, and push with `--force-with-lease`
 - [ ] After rebase, rerun metadata generation and intrinsic config validation.
-      If downstream runtime evidence is included, rerun that exact probe too.
 - [ ] Confirm the remote PR head SHA, mergeability, replacement lint, and
       architecture checks after the final push
 - [ ] Triage red CI at check/job/test granularity against the exact base SHA;
@@ -272,8 +230,7 @@ For a claimed quantized variant with novel weight layouts, cover those layouts.
 
 Any required item that cannot be completed must be waived explicitly in the PR
 description, except distributed-BF16 support/qualification: missing evidence
-there remains a blocker, not a completion waiver. Optional Olive, ORT GenAI,
-and Foundry probes need no waiver.
+there remains a blocker, not a completion waiver.
 
 ```
 **Waivers:**
@@ -319,12 +276,6 @@ python scripts/generate_golden.py --level L5 --filter '<model>*'
 
 # L5 – run generation golden test
 python -m pytest tests/e2e_golden_test.py -m generation -k "<model>" -v
-
-# Optional ORT GenAI runtime probe
-python -m pytest tests/ort_genai_test.py -m integration_slow -k "<model>" -sv
-
-# When changing or claiming quantization support (not a model-addition gate)
-python -m pytest tests/quantization_integration_test.py -v
 
 # CLI build
 mobius build --model <hf-model-id> --output /tmp/out
