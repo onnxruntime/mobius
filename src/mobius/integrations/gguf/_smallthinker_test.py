@@ -303,6 +303,6 @@ def test_smallthinker_reglu_experts_reject_export() -> None:
         type=ir.TensorType(ir.DataType.FLOAT),
     )
     graph = ir.Graph([expert_input, router_input], [], nodes=[], opset_imports={"": 29})
-    with pytest.raises(SparseMoEExportError, match="SmallThinker ReGLU experts"):
+    with pytest.raises(SparseMoEExportError, match=r"No exact native route.*'default'"):
         moe(GraphBuilder(graph).op, expert_input, router_input)
     assert len(graph) == 0

@@ -1468,7 +1468,9 @@ class TestGemma4BlockSequenceIds:
         from mobius.models.gemma4 import Gemma4Model
         from mobius.tasks._gemma4 import Gemma4Task
 
-        config = _tiny_gemma4_config(use_bidirectional_attention="vision", image_token_id=255)
+        config = _tiny_gemma4_config(
+            use_bidirectional_attention="vision", image_token_id=255, enable_moe_block=False
+        )
         pkg = Gemma4Task().build(Gemma4Model(config), config)
 
         emb_outputs = {o.name for o in pkg["embedding"].graph.outputs}
@@ -1505,7 +1507,7 @@ class TestGemma4BlockSequenceIds:
         from mobius.models.gemma4 import Gemma4Model
         from mobius.tasks._gemma4 import Gemma4Task
 
-        config = _tiny_gemma4_config(use_bidirectional_attention=None)
+        config = _tiny_gemma4_config(use_bidirectional_attention=None, enable_moe_block=False)
         pkg = Gemma4Task().build(Gemma4Model(config), config)
 
         emb_outputs = {o.name for o in pkg["embedding"].graph.outputs}

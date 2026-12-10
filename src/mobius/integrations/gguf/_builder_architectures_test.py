@@ -14,10 +14,13 @@ from typing import ClassVar
 from unittest import mock
 
 import numpy as np
+import onnx
 import onnx_ir as ir
 import onnxruntime as ort
 import pytest
 
+from mobius._moe_policy import SparseMoEExportError
+from mobius.integrations.gguf._builder_core_test import _build_grouped_gguf
 from mobius.integrations.gguf._builder_test_utils import (
     _write_encoder_gguf,
     _write_falcon_h1_gguf,
@@ -675,6 +678,7 @@ class TestT5GGUFBuild:
             build_from_gguf(path)
 
 
+@pytest.mark.opset29
 class TestHybridGGUFBuild:
     @staticmethod
     def _run_lfm2(model) -> list[dict[str, np.ndarray]]:
@@ -775,11 +779,10 @@ class TestHybridGGUFBuild:
 
     def test_lfm2moe_float_prefill_decode_threads_mixed_state(self, tmp_path: Path) -> None:
         from mobius._model_package import ModelPackage
-        from mobius.integrations.gguf import build_from_gguf
 
         path = tmp_path / "lfm2moe-f32.gguf"
         _write_lfm2moe_gguf(path, quantized=False)
-        package = build_from_gguf(path)
+        package = _build_grouped_gguf(path)
         model = package["model"]
 
         assert [value.name for value in model.graph.inputs if "past_" in value.name] == [
@@ -808,20 +811,18 @@ class TestHybridGGUFBuild:
 
         path = tmp_path / "lfm2moe-q4.gguf"
         _write_lfm2moe_gguf(path, quantized=True)
-        with pytest.raises(ValueError, match="keep_quantized=False"):
+        with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
             build_from_gguf(path)
 
-        explicit_float = build_from_gguf(path, keep_quantized=False)["model"]
-        outputs = self._run_lfm2(explicit_float)
-        assert all(np.isfinite(output["logits"]).all() for output in outputs)
+        with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
+            build_from_gguf(path, keep_quantized=False)
 
     def test_lfm2moe_state_rollback_and_batch_reorder(self, tmp_path: Path) -> None:
         from mobius._testing.ort_inference import OnnxModelSession
-        from mobius.integrations.gguf import build_from_gguf
 
         path = tmp_path / "lfm2moe-state.gguf"
         _write_lfm2moe_gguf(path, quantized=False)
-        session = OnnxModelSession(build_from_gguf(path)["model"])
+        session = OnnxModelSession(_build_grouped_gguf(path)["model"])
         try:
             prefill = session.run(
                 {
@@ -1449,6 +1450,7 @@ class TestPlamo2GGUFBuild:
         assert not graph_build_started
 
 
+@pytest.mark.opset29
 class TestJambaGGUFBuild:
     """Jamba GGUF import preserves mixed mixers, routed experts, and state."""
 
@@ -1471,11 +1473,10 @@ class TestJambaGGUFBuild:
     def test_float_import_preserves_expert_order_and_round_trips(self, tmp_path: Path) -> None:
         from mobius._model_package import ModelPackage
         from mobius._testing.ort_inference import OnnxModelSession
-        from mobius.integrations.gguf import build_from_gguf
 
         path = tmp_path / "jamba-f32.gguf"
         _write_jamba_gguf(path, quantized=False)
-        package = build_from_gguf(path)
+        package = _build_grouped_gguf(path)
         model = package["model"]
         assert model.metadata_props["mobius.runtime_support"].endswith(
             "onnxruntime/mobius/issues/605"
@@ -1490,7 +1491,7 @@ class TestJambaGGUFBuild:
         for expert in range(2):
             for projection in ("gate_proj", "up_proj", "down_proj"):
                 value = model.graph.initializers[
-                    f"model.layers.1.feed_forward.experts.{expert}.{projection}.weight_t"
+                    f"model.layers.1.feed_forward.experts.{expert}.{projection}.weight"
                 ].const_value.numpy()
                 np.testing.assert_array_equal(value, expert + 1)
         output_dir = tmp_path / "saved-jamba"
@@ -1502,11 +1503,10 @@ class TestJambaGGUFBuild:
 
     def test_prefill_decode_reorder_and_snapshot_replay(self, tmp_path: Path) -> None:
         from mobius._testing.ort_inference import OnnxModelSession
-        from mobius.integrations.gguf import build_from_gguf
 
         path = tmp_path / "jamba-state.gguf"
         _write_jamba_gguf(path, quantized=False)
-        session = OnnxModelSession(build_from_gguf(path)["model"])
+        session = OnnxModelSession(_build_grouped_gguf(path)["model"])
         histories = np.asarray([[1, 2], [3, 4]], np.int64)
         prefill = session.run(self._inputs(histories))
 
@@ -1576,6 +1576,7 @@ class TestJambaGGUFBuild:
         assert not graph_build_started
 
 
+@pytest.mark.opset29
 class TestMiniMaxGGUFBuild:
     """MiniMax-01 GGUF import preserves hybrid state and expert tensor order."""
 
@@ -1603,11 +1604,10 @@ class TestMiniMaxGGUFBuild:
     def test_float_import_runtime_save_reload_and_expert_order(self, tmp_path: Path) -> None:
         from mobius._model_package import ModelPackage
         from mobius._testing.ort_inference import OnnxModelSession
-        from mobius.integrations.gguf import build_from_gguf
 
         path = tmp_path / "minimax-f32.gguf"
         _write_minimax_gguf(path, quantized=False)
-        package = build_from_gguf(path)
+        package = _build_grouped_gguf(path)
         model = package["model"]
         assert [value.name for value in model.graph.inputs if "past_" in value.name] == [
             "past_key_values.0.recurrent_state",
@@ -1618,19 +1618,15 @@ class TestMiniMaxGGUFBuild:
             for expert in range(2):
                 prefix = f"model.layers.{layer}.mlp.experts.{expert}"
                 np.testing.assert_array_equal(
-                    model.graph.initializers[
-                        f"{prefix}.gate_proj.weight_t"
-                    ].const_value.numpy(),
+                    model.graph.initializers[f"{prefix}.gate_proj.weight"].const_value.numpy(),
                     11.0 + expert,
                 )
                 np.testing.assert_array_equal(
-                    model.graph.initializers[f"{prefix}.up_proj.weight_t"].const_value.numpy(),
+                    model.graph.initializers[f"{prefix}.up_proj.weight"].const_value.numpy(),
                     21.0 + expert,
                 )
                 np.testing.assert_array_equal(
-                    model.graph.initializers[
-                        f"{prefix}.down_proj.weight_t"
-                    ].const_value.numpy(),
+                    model.graph.initializers[f"{prefix}.down_proj.weight"].const_value.numpy(),
                     31.0 + expert,
                 )
 
@@ -1663,55 +1659,26 @@ class TestMiniMaxGGUFBuild:
             value.name for value in model.graph.outputs
         ]
 
-    def test_quantized_source_preserves_exact_projection_roles(self, tmp_path: Path) -> None:
-        from mobius._testing.ort_inference import OnnxModelSession
+    @pytest.mark.parametrize("keep_quantized", [True, False])
+    def test_packed_experts_reject_projection_fallback(
+        self, tmp_path: Path, keep_quantized: bool
+    ) -> None:
         from mobius.integrations.gguf import build_from_gguf
 
         path = tmp_path / "minimax-q4.gguf"
         _write_minimax_gguf(path, quantized=True, quantized_embedding=True)
-        model = build_from_gguf(path, keep_quantized=True)["model"]
-        assert sum(node.op_type == "GatherBlockQuantized" for node in model.graph) == 1
-        expected_projection_weights = {
-            "model.layers.0.self_attn.qkv_proj.weight",
-            "model.layers.0.self_attn.output_gate.weight",
-            "model.layers.0.self_attn.o_proj.weight",
-            "model.layers.1.self_attn.q_proj.weight",
-            "model.layers.1.self_attn.k_proj.weight",
-            "model.layers.1.self_attn.v_proj.weight",
-            "model.layers.1.self_attn.o_proj.weight",
-            *{
-                f"model.layers.{layer}.mlp.experts.{expert}.{projection}_proj.weight"
-                for layer in range(2)
-                for expert in range(2)
-                for projection in ("gate", "up", "down")
-            },
-        }
-        assert {
-            node.inputs[1].name for node in model.graph if node.op_type == "MatMulNBits"
-        } == expected_projection_weights
-        assert all(
-            "norm" not in node.inputs[1].name
-            for node in model.graph
-            if node.op_type == "MatMulNBits"
-        )
-        session = OnnxModelSession(model)
-        try:
-            outputs = session.run(self._inputs(np.asarray([[1, 2]], np.int64)))
-        finally:
-            session.close()
-        assert np.isfinite(outputs["logits"]).all()
+        with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
+            build_from_gguf(path, keep_quantized=keep_quantized)
 
     def test_tied_output_uses_embedding_storage(self, tmp_path: Path) -> None:
-        from mobius.integrations.gguf import build_from_gguf
 
         path = tmp_path / "minimax-tied.gguf"
         _write_minimax_gguf(path, quantized=False, omit="output.weight")
-        model = build_from_gguf(path)["model"]
+        model = _build_grouped_gguf(path)["model"]
         assert "lm_head.weight" not in model.graph.initializers
         assert "model.embed_tokens.weight" in model.graph.initializers
 
-    def test_quantized_tied_output_uses_embedding_storage(self, tmp_path: Path) -> None:
-        from mobius._testing.ort_inference import OnnxModelSession
+    def test_tied_output_does_not_enable_packed_expert_fallback(self, tmp_path: Path) -> None:
         from mobius.integrations.gguf import build_from_gguf
 
         path = tmp_path / "minimax-q4-tied.gguf"
@@ -1721,26 +1688,8 @@ class TestMiniMaxGGUFBuild:
             quantized_embedding=True,
             omit="output.weight",
         )
-        model = build_from_gguf(path, keep_quantized=True)["model"]
-        op_types = [node.op_type for node in model.graph]
-        assert op_types.count("GatherBlockQuantized") == 1
-        assert op_types.count("MatMulNBits") == 20
-        assert (
-            sum(name.endswith("embed_tokens.qweight") for name in model.graph.initializers)
-            == 1
-        )
-        assert not any(name.startswith("lm_head.") for name in model.graph.initializers)
-        tied_head = next(
-            node for node in reversed(model.graph) if node.op_type == "MatMulNBits"
-        )
-        assert tied_head.inputs[2].name == "model.embed_tokens.scales"
-        assert tied_head.inputs[3].name == "model.embed_tokens.zero_points"
-        session = OnnxModelSession(model)
-        try:
-            outputs = session.run(self._inputs(np.asarray([[1, 2]], np.int64)))
-        finally:
-            session.close()
-        assert np.isfinite(outputs["logits"]).all()
+        with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
+            build_from_gguf(path, keep_quantized=True)
 
     def test_cli_build(self, tmp_path: Path) -> None:
         from mobius.__main__ import main
@@ -1749,7 +1698,22 @@ class TestMiniMaxGGUFBuild:
         path = tmp_path / "minimax-cli.gguf"
         output = tmp_path / "minimax-cli-output"
         _write_minimax_gguf(path, quantized=False)
-        main(["build-gguf", str(path), "--output", str(output), "--dequantize"])
+        if not onnx.defs.has("GroupedMatMul", 29):
+            pytest.skip("Requires the opset-29 GroupedMatMul schema")
+        from mobius._flags import override_flags
+
+        with override_flags(experimental_opset29=True):
+            main(
+                [
+                    "build-gguf",
+                    str(path),
+                    "--output",
+                    str(output),
+                    "--dequantize",
+                    "--execution-provider",
+                    "onnx-standard",
+                ]
+            )
         assert "model" in ModelPackage.load(output)
 
     @pytest.mark.parametrize(
@@ -1804,6 +1768,7 @@ class TestMiniMaxGGUFBuild:
         graph_build.assert_not_called()
 
 
+@pytest.mark.opset29
 class TestKimiLinearGGUFBuild:
     """Kimi Linear GGUF import preserves its heterogeneous state and tensor roles."""
 
@@ -1844,11 +1809,10 @@ class TestKimiLinearGGUFBuild:
     ) -> None:
         from mobius._model_package import ModelPackage
         from mobius._testing.ort_inference import OnnxModelSession
-        from mobius.integrations.gguf import build_from_gguf
 
         path = tmp_path / "kimi-linear-f32.gguf"
         _write_kimi_linear_gguf(path, quantized=False)
-        package = build_from_gguf(path)
+        package = _build_grouped_gguf(path)
         model = package["model"]
         assert package.config.layer_types == ["kimi_linear_attention", "full_attention"]
         assert model.metadata_props["mobius.cache_abi"].startswith(
@@ -1895,11 +1859,10 @@ class TestKimiLinearGGUFBuild:
 
     def test_left_padding_does_not_change_valid_logits_or_states(self, tmp_path: Path) -> None:
         from mobius._testing.ort_inference import OnnxModelSession
-        from mobius.integrations.gguf import build_from_gguf
 
         path = tmp_path / "kimi-linear-padding.gguf"
         _write_kimi_linear_gguf(path, quantized=False)
-        session = OnnxModelSession(build_from_gguf(path)["model"])
+        session = OnnxModelSession(_build_grouped_gguf(path)["model"])
         try:
             unpadded = session.run(self._inputs(np.asarray([[7, 8]], np.int64)))
             padded = session.run(
@@ -1923,11 +1886,10 @@ class TestKimiLinearGGUFBuild:
 
     def test_right_padding_preserves_state_for_cached_decode(self, tmp_path: Path) -> None:
         from mobius._testing.ort_inference import OnnxModelSession
-        from mobius.integrations.gguf import build_from_gguf
 
         path = tmp_path / "kimi-linear-right-padding.gguf"
         _write_kimi_linear_gguf(path, quantized=False)
-        session = OnnxModelSession(build_from_gguf(path)["model"])
+        session = OnnxModelSession(_build_grouped_gguf(path)["model"])
         try:
             unpadded = session.run(self._inputs(np.asarray([[7, 8]], np.int64)))
             padded = session.run(
@@ -1997,7 +1959,22 @@ class TestKimiLinearGGUFBuild:
         path = tmp_path / "kimi-linear-cli.gguf"
         output = tmp_path / "kimi-linear-cli-output"
         _write_kimi_linear_gguf(path, quantized=False)
-        main(["build-gguf", str(path), "--output", str(output), "--dequantize"])
+        if not onnx.defs.has("GroupedMatMul", 29):
+            pytest.skip("Requires the opset-29 GroupedMatMul schema")
+        from mobius._flags import override_flags
+
+        with override_flags(experimental_opset29=True):
+            main(
+                [
+                    "build-gguf",
+                    str(path),
+                    "--output",
+                    str(output),
+                    "--dequantize",
+                    "--execution-provider",
+                    "onnx-standard",
+                ]
+            )
         package = ModelPackage.load(output)
         assert "model" in package
         assert "KDA:q_conv_state" in package["model"].metadata_props["mobius.cache_abi"]
@@ -2035,6 +2012,7 @@ class TestKimiLinearGGUFBuild:
         graph_build.assert_not_called()
 
 
+@pytest.mark.opset29
 class TestGraniteHybridMoEGGUFBuild:
     """GraniteHybrid GGUF import preserves mixed state and routed expert order."""
 
@@ -2057,11 +2035,10 @@ class TestGraniteHybridMoEGGUFBuild:
     def test_float_import_preserves_expert_order_and_round_trips(self, tmp_path: Path) -> None:
         from mobius._model_package import ModelPackage
         from mobius._testing.ort_inference import OnnxModelSession
-        from mobius.integrations.gguf import build_from_gguf
 
         path = tmp_path / "granitehybrid-moe-f32.gguf"
         _write_granitehybrid_moe_gguf(path, quantized=False)
-        package = build_from_gguf(path)
+        package = _build_grouped_gguf(path)
         model = package["model"]
         assert [value.name for value in model.graph.outputs] == [
             "logits",
@@ -2092,11 +2069,10 @@ class TestGraniteHybridMoEGGUFBuild:
 
     def test_prefill_decode_reorder_rollback_and_replay(self, tmp_path: Path) -> None:
         from mobius._testing.ort_inference import OnnxModelSession
-        from mobius.integrations.gguf import build_from_gguf
 
         path = tmp_path / "granitehybrid-moe-state.gguf"
         _write_granitehybrid_moe_gguf(path, quantized=False)
-        session = OnnxModelSession(build_from_gguf(path)["model"])
+        session = OnnxModelSession(_build_grouped_gguf(path)["model"])
         histories = np.asarray([[1, 2], [3, 4]], np.int64)
         prefill = session.run(self._inputs(histories))
         snapshot = {name: np.array(value, copy=True) for name, value in prefill.items()}
@@ -2127,19 +2103,17 @@ class TestGraniteHybridMoEGGUFBuild:
         )
 
     def test_optional_shared_expert_can_be_absent(self, tmp_path: Path) -> None:
-        from mobius.integrations.gguf import build_from_gguf
 
         path = tmp_path / "granitehybrid-moe-no-shared.gguf"
         _write_granitehybrid_moe_gguf(path, quantized=False, shared_width=0)
-        model = build_from_gguf(path)["model"]
+        model = _build_grouped_gguf(path)["model"]
         assert not any("shared_mlp" in name for name in model.graph.initializers)
 
     def test_attention_biases_can_be_absent(self, tmp_path: Path) -> None:
-        from mobius.integrations.gguf import build_from_gguf
 
         path = tmp_path / "granitehybrid-moe-no-attention-bias.gguf"
         _write_granitehybrid_moe_gguf(path, quantized=False, attention_biases=False)
-        model = build_from_gguf(path)["model"]
+        model = _build_grouped_gguf(path)["model"]
         assert not any(
             name.startswith("model.layers.1.self_attn.")
             and name.endswith((".q_proj.bias", ".k_proj.bias", ".v_proj.bias"))
@@ -2177,14 +2151,11 @@ class TestGraniteHybridMoEGGUFBuild:
 
         path = tmp_path / "granitehybrid-moe-q4.gguf"
         _write_granitehybrid_moe_gguf(path, quantized=True)
-        with pytest.raises(ValueError, match=r"keep_quantized=False"):
+        with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
             build_from_gguf(path, keep_quantized=True)
 
-        model = build_from_gguf(path, keep_quantized=False)["model"]
-        assert all(node.op_type != "MatMulNBits" for node in model.graph)
-        assert model.graph.initializers[
-            "model.layers.0.block_sparse_moe.input_linear.weight"
-        ].shape == [2, 64, 32]
+        with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
+            build_from_gguf(path, keep_quantized=False)
 
     def test_cli_builds_dequantized_package(self, tmp_path: Path) -> None:
         from mobius.__main__ import main
@@ -2194,7 +2165,22 @@ class TestGraniteHybridMoEGGUFBuild:
         output_dir = tmp_path / "cli-output"
         _write_granitehybrid_moe_gguf(path, quantized=False)
 
-        main(["build-gguf", str(path), "--output", str(output_dir), "--dequantize"])
+        if not onnx.defs.has("GroupedMatMul", 29):
+            pytest.skip("Requires the opset-29 GroupedMatMul schema")
+        from mobius._flags import override_flags
+
+        with override_flags(experimental_opset29=True):
+            main(
+                [
+                    "build-gguf",
+                    str(path),
+                    "--output",
+                    str(output_dir),
+                    "--dequantize",
+                    "--execution-provider",
+                    "onnx-standard",
+                ]
+            )
 
         package = ModelPackage.load(output_dir)
         assert set(package) == {"model"}
@@ -2237,6 +2223,7 @@ class TestGraniteHybridMoEGGUFBuild:
         graph_build.assert_not_called()
 
 
+@pytest.mark.opset29
 class TestNemotronHMoEGGUFBuild:
     """Nemotron-H GGUF import preserves hybrid state and exact expert semantics."""
 
@@ -2261,11 +2248,10 @@ class TestNemotronHMoEGGUFBuild:
     ) -> None:
         from mobius._model_package import ModelPackage
         from mobius._testing.ort_inference import OnnxModelSession
-        from mobius.integrations.gguf import build_from_gguf
 
         path = tmp_path / "nemotron-h-moe-f32.gguf"
         _write_nemotron_h_moe_gguf(path, quantized=False)
-        package = build_from_gguf(path)
+        package = _build_grouped_gguf(path)
         model = package["model"]
         runtime_support = model.metadata_props["mobius.runtime_support"]
         assert "discovers sparse KV and conv/recurrent slots" in runtime_support
@@ -2282,7 +2268,7 @@ class TestNemotronHMoEGGUFBuild:
         for expert in range(2):
             for projection in ("up_proj", "down_proj"):
                 value = model.graph.initializers[
-                    f"model.layers.1.moe.experts.{expert}.{projection}.weight_t"
+                    f"model.layers.1.moe.experts.{expert}.{projection}.weight"
                 ].const_value.numpy()
                 np.testing.assert_array_equal(value, expert + 1)
         np.testing.assert_array_equal(
@@ -2310,11 +2296,11 @@ class TestNemotronHMoEGGUFBuild:
     def test_runtime_package_exports_with_unvalidated_state_contract(
         self, tmp_path: Path
     ) -> None:
-        from mobius.integrations.gguf import build_from_gguf, write_gguf_runtime_package
+        from mobius.integrations.gguf import write_gguf_runtime_package
 
         path = tmp_path / "nemotron-h-moe-f32.gguf"
         _write_nemotron_h_moe_gguf(path, quantized=False)
-        package = build_from_gguf(path)
+        package = _build_grouped_gguf(path)
 
         output = tmp_path / "runtime-package"
         artifacts = write_gguf_runtime_package(
@@ -2347,11 +2333,11 @@ class TestNemotronHMoEGGUFBuild:
     def test_runtime_unvalidated_fallback_rejects_source_mutation(
         self, tmp_path: Path
     ) -> None:
-        from mobius.integrations.gguf import build_from_gguf, write_gguf_runtime_package
+        from mobius.integrations.gguf import write_gguf_runtime_package
 
         path = tmp_path / "nemotron-h-moe-mutated.gguf"
         _write_nemotron_h_moe_gguf(path, quantized=False)
-        package = build_from_gguf(path)
+        package = _build_grouped_gguf(path)
         with path.open("r+b") as stream:
             stream.seek(-1, os.SEEK_END)
             value = stream.read(1)
@@ -2371,11 +2357,10 @@ class TestNemotronHMoEGGUFBuild:
 
     def test_latent_projection_imports_and_executes(self, tmp_path: Path) -> None:
         from mobius._testing.ort_inference import OnnxModelSession
-        from mobius.integrations.gguf import build_from_gguf
 
         path = tmp_path / "nemotron-h-moe-latent.gguf"
         _write_nemotron_h_moe_gguf(path, quantized=False, latent=True)
-        model = build_from_gguf(path)["model"]
+        model = _build_grouped_gguf(path)["model"]
         assert model.graph.initializers[
             "model.layers.1.moe.fc1_latent_proj.weight_t"
         ].shape == [32, 32]
@@ -2386,11 +2371,10 @@ class TestNemotronHMoEGGUFBuild:
 
     def test_prefill_decode_threads_all_state_families(self, tmp_path: Path) -> None:
         from mobius._testing.ort_inference import OnnxModelSession
-        from mobius.integrations.gguf import build_from_gguf
 
         path = tmp_path / "nemotron-h-moe-state.gguf"
         _write_nemotron_h_moe_gguf(path, quantized=False)
-        session = OnnxModelSession(build_from_gguf(path)["model"])
+        session = OnnxModelSession(_build_grouped_gguf(path)["model"])
         histories = np.asarray([[1, 2], [3, 4]], np.int64)
         prefill = session.run(self._inputs(histories))
         order = np.asarray([1, 0], np.int64)
@@ -2424,17 +2408,11 @@ class TestNemotronHMoEGGUFBuild:
 
         path = tmp_path / "nemotron-h-moe-q4.gguf"
         _write_nemotron_h_moe_gguf(path, quantized=True)
-        with pytest.raises(ValueError, match=r"keep_quantized=False"):
+        with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
             build_from_gguf(path, keep_quantized=True)
 
-        model = build_from_gguf(path, keep_quantized=False)["model"]
-        assert all(node.op_type != "MatMulNBits" for node in model.graph)
-        assert (
-            model.graph.initializers[
-                "model.layers.1.moe.experts.0.up_proj.weight_t"
-            ].const_value.dtype
-            == ir.DataType.FLOAT
-        )
+        with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
+            build_from_gguf(path, keep_quantized=False)
 
     def test_quantized_expert_only_requires_explicit_dequantization(
         self, tmp_path: Path
@@ -2447,7 +2425,7 @@ class TestNemotronHMoEGGUFBuild:
             quantized=True,
             quantized_only="blk.1.ffn_up_exps.weight",
         )
-        with pytest.raises(ValueError, match=r"keep_quantized=False"):
+        with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
             build_from_gguf(path, keep_quantized=True)
 
     @pytest.mark.parametrize(

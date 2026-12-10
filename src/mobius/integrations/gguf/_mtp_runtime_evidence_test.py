@@ -140,6 +140,7 @@ def test_cache_topologies_keep_every_slot_component_qualified() -> None:
 
 @pytest.mark.ort_genai_fast
 def test_pinned_ort_genai_0152_public_abi_has_no_mtp_orchestration() -> None:
+    pytest.importorskip("onnxruntime_genai", reason="Requires optional ORT GenAI runtime")
     if importlib.metadata.version("onnxruntime-genai") != "0.15.2":
         pytest.skip("This discriminator is pinned to onnxruntime-genai 0.15.2")
     if importlib.metadata.version("onnxruntime") != "1.29.0":

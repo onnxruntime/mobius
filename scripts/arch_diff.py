@@ -372,6 +372,15 @@ _BUILDER_SCRIPT = textwrap.dedent("""\
             task = CausalLMTask(static_cache=True)
         else:
             task = get_task(task_name)
+        if model_type in {"qwen3_5_moe", "qwen3_next", "qwen2_moe", "qwen3_moe"}:
+            from mobius._build_context import build_context
+            from mobius._execution_providers import ep_registry
+            from mobius._flags import override_flags
+            with (
+                override_flags(experimental_opset29=True),
+                build_context(ep_registry.require("onnx-standard")),
+            ):
+                return task.build(module, config)
         return task.build(module, config)
 
     def _build_whisper():
