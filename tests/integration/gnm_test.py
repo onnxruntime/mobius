@@ -24,7 +24,16 @@ from mobius.tasks import MeshGenerationTask
 def test_gnm_synthetic_gpu_parity(tmp_path):
     """All nonzero synthetic tensors exercise rotations, hierarchy and correctives."""
     import onnxruntime as ort
-    from gnm.shape import gnm_pytorch
+
+    gnm_pytorch = pytest.importorskip(
+        "gnm.shape.gnm_pytorch",
+        reason="Optional pinned google/gnm reference is required for synthetic parity",
+    )
+    if (
+        not torch.cuda.is_available()
+        or "CUDAExecutionProvider" not in ort.get_available_providers()
+    ):
+        pytest.skip("Synthetic CUDA qualification requires CUDA PyTorch and ORT CUDA")
 
     reference_file = Path(gnm_pytorch.__file__).resolve()
     root = next(parent for parent in reference_file.parents if (parent / ".git").exists())

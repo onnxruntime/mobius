@@ -280,6 +280,9 @@ def _cmd_build(args: argparse.Namespace) -> None:
     )
 
     is_personaplex = bool(args.model and _is_personaplex_checkpoint(args.model))
+    is_gnm = bool(
+        args.model and (args.model == "google/gnm-v3" or args.model.endswith("gnm_head.npz"))
+    )
     if is_personaplex:
         revision = _personaplex_revision(args.model, revision)
     if args.model == "nvidia/RE-USE" and revision is None:
@@ -307,7 +310,13 @@ def _cmd_build(args: argparse.Namespace) -> None:
     # that flag only applies to transformers decoder exports, so we let the
     # central build() validation reject a diffusers/unsupported repo rather
     # than silently exporting a diffusion pipeline and ignoring the flag.
-    if args.model and not args.config and not args.text_only and not is_personaplex:
+    if (
+        args.model
+        and not args.config
+        and not args.text_only
+        and not is_personaplex
+        and not is_gnm
+    ):
         pipeline_index = _load_diffusers_pipeline_index(args.model, revision=revision)
         if pipeline_index is not None:
             if input_sampling_rate is not None or bwe_sampling_rate is not None:

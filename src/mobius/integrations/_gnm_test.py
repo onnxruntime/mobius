@@ -73,6 +73,50 @@ def test_gnm_bf16_native_weights_and_package_roundtrip(gnm_archive, tmp_path):
     assert not np.array_equal(loaded.astype(np.float32), original)
 
 
+@pytest.mark.parametrize(
+    "dtype,expected", [("f32", ir.DataType.FLOAT), ("bf16", ir.DataType.BFLOAT16)]
+)
+def test_gnm_cli_bypasses_mutable_pipeline_discovery(
+    gnm_archive, tmp_path, monkeypatch, dtype, expected
+):
+    from mobius.__main__ import main
+
+    calls = []
+
+    def download(model_id, filename, *, revision):
+        calls.append((model_id, filename, revision))
+        return str(gnm_archive)
+
+    def discover(*args, **kwargs):
+        pytest.fail("Native GNM must not probe a mutable Diffusers pipeline index")
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    monkeypatch.setattr(
+        "mobius.integrations._gnm.GNM_SHA256",
+        hashlib.sha256(gnm_archive.read_bytes()).hexdigest(),
+    )
+    monkeypatch.setattr(
+        "mobius.integrations.diffusers._builder._load_diffusers_pipeline_index", discover
+    )
+    directory = tmp_path / "cli-output"
+    main(
+        [
+            "build",
+            "--model",
+            "google/gnm-v3",
+            "--dtype",
+            dtype,
+            "--output",
+            str(directory),
+            "--max-workers",
+            "1",
+        ]
+    )
+    assert calls == [("google/gnm-v3", "v3_0/gnm_head.npz", GNM_REVISION)]
+    restored = ModelPackage.load(directory)
+    assert all(v.dtype == expected for v in restored["model"].graph.inputs)
+
+
 def test_gnm_native_revision_and_checksum_are_enforced(gnm_archive, monkeypatch):
     calls = []
 
