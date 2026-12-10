@@ -25,8 +25,10 @@ from mobius.models.kimi_k3_test import _config as _k3_config
 from mobius.models.kimi_k3_test import _text_config
 from mobius.models.kimi_k31 import (
     KimiK31CausalLMModel,
+    KimiK31DeltaAttention,
     KimiK31DSAAttention,
     KimiK31RoutedMoE,
+    OriginalDecayKimiK31DeltaAttention,
 )
 from mobius.tasks import KimiK31CausalLMTask
 from mobius.tasks._base import _make_graph, _make_model
@@ -94,6 +96,74 @@ def test_nested_config_preserves_k31_dsa_schedule_and_norm(as_object) -> None:
     text.dsa_config = dsa
     with pytest.raises(ValueError, match="all-full NoPE"):
         KimiK31Config.from_transformers(parent)
+
+
+@pytest.mark.parametrize(
+    "attention_class", [KimiK31DeltaAttention, OriginalDecayKimiK31DeltaAttention]
+)
+def test_kda_qk_normalization_uses_configured_epsilon(attention_class) -> None:
+    from mobius.functions import causal_conv_nd_with_state
+
+    config = _config(rms_norm_eps=0.02)
+    with (
+        override_flags(experimental_opset29=True),
+        build_context(ep_registry.require("onnx-standard")),
+    ):
+        graph, builder = _make_graph()
+        module = attention_class(config)
+        heads, dim = config.linear_num_key_heads, config.linear_key_head_dim
+        width = heads * dim
+        hidden = builder.input(
+            "hidden", dtype=ir.DataType.FLOAT, shape=[1, 2, config.hidden_size]
+        )
+        mask = builder.input("mask", dtype=ir.DataType.INT64, shape=[1, 2])
+        conv = builder.input(
+            "conv",
+            dtype=ir.DataType.FLOAT,
+            shape=[1, width, config.linear_conv_kernel_dim - 1],
+        )
+        recurrent = builder.input(
+            "recurrent",
+            dtype=ir.DataType.FLOAT,
+            shape=[1, heads, dim, config.linear_value_head_dim],
+        )
+        module(builder.op, hidden, mask, conv, conv, conv, recurrent)
+        normalizations = [
+            node
+            for node in graph
+            if node.op_type == "Div"
+            and node.inputs[1].producer() is not None
+            and node.inputs[1].producer().op_type == "Sqrt"
+        ]
+        assert len(normalizations) == 2
+        for index, node in enumerate(normalizations):
+            builder.add_output(node.inputs[0], f"raw{index}")
+            builder.add_output(node.outputs[0], f"normalized{index}")
+        model = _make_model(graph)
+        convolution = causal_conv_nd_with_state(
+            opset_version=29,
+            kernel_size=config.linear_conv_kernel_dim,
+            channels=width,
+            activation="silu",
+        )
+        model.functions[convolution.identifier()] = convolution
+    _weights(model)
+    feeds = {
+        "hidden": np.random.default_rng(42)
+        .normal(size=(1, 2, config.hidden_size))
+        .astype(np.float32),
+        "mask": np.ones((1, 2), np.int64),
+        "conv": np.zeros((1, width, config.linear_conv_kernel_dim - 1), np.float32),
+        "recurrent": np.zeros((1, heads, dim, config.linear_value_head_dim), np.float32),
+    }
+    results = ReferenceEvaluator(ir.serde.serialize_model(model)).run(None, feeds)
+    for raw, actual in zip(results[::2], results[1::2], strict=True):
+        expected = raw / np.sqrt(
+            np.sum(raw * raw, axis=-1, keepdims=True) + config.rms_norm_eps
+        )
+        np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-7)
+        old = raw / np.sqrt(np.sum(raw * raw, axis=-1, keepdims=True) + 1e-6)
+        assert not np.allclose(actual, old, rtol=1e-4, atol=1e-5)
 
 
 def test_dsa_prefill_decode_and_index_cache_match_pinned_equations() -> None:
