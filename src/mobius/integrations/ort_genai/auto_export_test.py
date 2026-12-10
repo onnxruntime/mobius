@@ -385,7 +385,10 @@ class TestWriteProcessorConfig:
         )
         assert set(normalize["attrs"]) == {"mean", "std"}
 
-    @pytest.mark.parametrize("model_type", ["qwen2_5_vl_text", "qwen3_vl", "qwen3_5_text"])
+    @pytest.mark.parametrize(
+        "model_type",
+        ["qwen2_5_vl_text", "qwen3_vl", "qwen3_5_text", "qwen4_moe", "qwen4_moe_text"],
+    )
     def test_qwen_rgb_decode_uses_ordinary_normalize(self, tmp_path, model_type):
         """RGB decoding must not be followed by a BGR-to-RGB Normalize swap."""
         config = types.SimpleNamespace(
@@ -405,10 +408,13 @@ class TestWriteProcessorConfig:
             "PatchImage",
         ]
         assert transforms[0]["operation"]["attrs"] == {"color_space": "RGB"}
-        assert transforms[3]["operation"]["attrs"] == {
-            "mean": [0.48145466, 0.4578275, 0.40821073],
-            "std": [0.26862954, 0.26130258, 0.27577711],
-        }
+        if model_type in {"qwen4_moe", "qwen4_moe_text"}:
+            assert transforms[3]["operation"]["attrs"] == {"mean": [0.5] * 3, "std": [0.5] * 3}
+        else:
+            assert transforms[3]["operation"]["attrs"] == {
+                "mean": [0.48145466, 0.4578275, 0.40821073],
+                "std": [0.26862954, 0.26130258, 0.27577711],
+            }
         assert transforms[4]["operation"]["attrs"] == {
             "patch_size": 16,
             "temporal_patch_size": 2,

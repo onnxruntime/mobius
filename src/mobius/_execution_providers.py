@@ -70,7 +70,7 @@ class EpCapabilities:
             lowering (DML).
         supports_skip_layer_norm: ``False`` expands SkipLayerNormalization /
             SkipSimplifiedLayerNormalization via InlinePass (TRT-RTX).
-        supports_fused_moe: ``False`` decomposes fused MoE ops.
+        supports_fused_moe: The runtime provides native ORT MoE kernels.
         supports_packed_multi_head_attention: ``False`` expands
             ``PackedMultiHeadAttention`` via InlinePass to a
             block-diagonal attention bias + standard ``Attention``.
@@ -166,7 +166,7 @@ class EpCapabilities:
     qkv_pack_dtypes: frozenset[ir.DataType] = dataclasses.field(default_factory=frozenset)
     supports_fused_rope: bool = True
     supports_skip_layer_norm: bool = True
-    supports_fused_moe: bool = True
+    supports_fused_moe: bool = False
     supports_packed_multi_head_attention: bool = False
     supports_rank4_rmsnorm: bool = True
     supports_attention: bool = True
@@ -299,6 +299,7 @@ def _register_builtins() -> None:
         # them portable, so decomposition would be counterproductive.
         EpCapabilities(
             name="default",
+            supports_fused_moe=True,  # ORT CPU fallback
             gqa_dtypes=frozenset(),  # no GQA fusion — keep standard Attention ops
             qkv_pack_dtypes=frozenset(),  # no QKV packing
         ),
@@ -325,6 +326,7 @@ def _register_builtins() -> None:
         ),
         EpCapabilities(
             name="cpu",
+            supports_fused_moe=True,
             gqa_dtypes=frozenset({ir.DataType.FLOAT}),
             qkv_pack_dtypes=frozenset({ir.DataType.FLOAT}),
             default_int4_accuracy_level=4,
@@ -333,6 +335,7 @@ def _register_builtins() -> None:
         ),
         EpCapabilities(
             name="cuda",
+            supports_fused_moe=True,
             gqa_dtypes=frozenset({ir.DataType.FLOAT16, ir.DataType.BFLOAT16}),
             qkv_pack_dtypes=frozenset(
                 {ir.DataType.FLOAT, ir.DataType.FLOAT16, ir.DataType.BFLOAT16}

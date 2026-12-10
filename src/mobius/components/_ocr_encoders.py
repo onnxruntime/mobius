@@ -14,6 +14,7 @@ from onnxscript import OpBuilder, nn
 
 from mobius._build_context import ep_capabilities
 from mobius._configs import ArchitectureConfig
+from mobius._moe_policy import require_grouped_moe
 from mobius.components._common import LayerNorm, Linear
 from mobius.components._conv import Conv2d
 from mobius.components._mlp import FCMLP, GatedMLP
@@ -198,10 +199,12 @@ class SigmoidTopKVisionMoE(nn.Module):
         self.ffn_up_exps = nn.Parameter([num_experts, intermediate_size, hidden_size])
         self.ffn_down_exps = nn.Parameter([num_experts, hidden_size, intermediate_size])
         self.exp_probs_b = nn.Parameter([num_experts])
-        self._num_experts = num_experts
+        self._hidden_size = hidden_size
+        self._intermediate_size = intermediate_size
         self._top_k = top_k
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value) -> ir.Value:
+        require_grouped_moe()
         # The router and correction-biased selection run in float32.
         router_input = op.Cast(hidden_states, to=ir.DataType.FLOAT)
         router = op.MatMul(
@@ -227,34 +230,17 @@ class SigmoidTopKVisionMoE(nn.Module):
             op.ReduceSum(selected_weights, [1], keepdims=True),
         )
 
-        # Evaluate every explicit-float expert, then mask to the selected top-k.
-        hidden_by_expert = op.Unsqueeze(hidden_states, [0])
-        gate = op.MatMul(
-            hidden_by_expert,
-            op.Transpose(self.ffn_gate_exps, perm=[0, 2, 1]),
-        )
-        up = op.MatMul(
-            hidden_by_expert,
-            op.Transpose(self.ffn_up_exps, perm=[0, 2, 1]),
-        )
+        gate = op.GroupedMatMul(hidden_states, self.ffn_gate_exps, expert_indices, transB=1)
+        up = op.GroupedMatMul(hidden_states, self.ffn_up_exps, expert_indices, transB=1)
         activated = op.Mul(op.Mul(gate, op.Sigmoid(gate)), up)
-        expert_output = op.MatMul(
-            activated,
-            op.Transpose(self.ffn_down_exps, perm=[0, 2, 1]),
+        expert_output = op.GroupedMatMul(
+            op.Reshape(activated, [-1, self._intermediate_size]),
+            self.ffn_down_exps,
+            op.Reshape(expert_indices, [-1, 1]),
+            transB=1,
         )
-        expert_output = op.Transpose(expert_output, perm=[1, 0, 2])  # (N, E, H)
-
-        one_hot = op.OneHot(
-            expert_indices,
-            op.Constant(value_int=self._num_experts),
-            op.Constant(value_floats=[0.0, 1.0]),
-        )
-        routing = op.ReduceSum(
-            op.Mul(one_hot, op.Unsqueeze(selected_weights, [-1])),
-            [1],
-            keepdims=False,
-        )
-        routing = op.CastLike(op.Unsqueeze(routing, [-1]), expert_output)
+        expert_output = op.Reshape(expert_output, [-1, self._top_k, self._hidden_size])
+        routing = op.CastLike(op.Unsqueeze(selected_weights, [-1]), expert_output)
         return op.ReduceSum(op.Mul(expert_output, routing), [1], keepdims=False)
 
 

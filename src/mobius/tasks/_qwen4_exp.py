@@ -181,8 +181,15 @@ def _finalize_qwen4_decoder(
         "qsa=key,value,index_key"
     )
     model.metadata_props["mobius.semantic_reference_revision"] = (
-        "Qwen/Qwen3.8-Flash-Next@f5d08274bafd880402bd16f5e3e6c514136ec06c;"
-        "transformers@598d8ba8baaec7fec5a22da0e2844c7bf4ea20e1"
+        (
+            "Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920;"
+            "transformers@c7dbc44b01662fbf53f9e39bd0ab1902f3e4a20c"
+        )
+        if config.model_type in {"qwen4_moe", "qwen4_moe_text"}
+        else (
+            "Qwen/Qwen3.8-Flash-Next@f5d08274bafd880402bd16f5e3e6c514136ec06c;"
+            "transformers@598d8ba8baaec7fec5a22da0e2844c7bf4ea20e1"
+        )
     )
     layer_types = _require_layer_types(config)
     layers = []
@@ -324,7 +331,7 @@ class Qwen4ExpVisionLanguageTask(QwenVLTask):
             builder, config, batch, past_seq_len, past_position_ids
         )
 
-        logits, presents, present_position_ids = decoder(
+        outputs = decoder(
             builder.op,
             input_ids=None,
             inputs_embeds=inputs_embeds,
@@ -334,9 +341,15 @@ class Qwen4ExpVisionLanguageTask(QwenVLTask):
             past_position_ids=past_position_ids,
             past_key_values=states,
         )
+        logits, presents, present_position_ids = outputs[:3]
         _register_qwen4_outputs(builder, config, logits, presents, present_position_ids)
-        return _finalize_qwen4_decoder(
+        if len(outputs) == 4:
+            builder.add_output(outputs[3], "mtp_seed")
+        model = _finalize_qwen4_decoder(
             graph,
             config,
             position_axes=["text", "temporal", "height", "width"],
         )
+        if len(outputs) == 4:
+            model.metadata_props["mobius.mtp_seed"] = "unmixed-hyper-connection-residual"
+        return model

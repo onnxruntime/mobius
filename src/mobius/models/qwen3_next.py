@@ -34,7 +34,7 @@ from mobius.components._common import (
 )
 from mobius.components._gated_deltanet import GatedDeltaNet
 from mobius.components._mlp import MLP
-from mobius.components._moe import SoftmaxTopKGate
+from mobius.components._moe import MoELayer, SoftmaxTopKGate
 from mobius.components._rms_norm import OffsetRMSNorm
 from mobius.components._rotary_embedding import initialize_rope
 from mobius.models.base import CausalLMModel
@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     import onnx_ir as ir
 
 
-class Qwen3NextMoEBlock(nn.Module):
+class Qwen3NextMoEBlock(MoELayer):
     """Qwen3-Next sparse MoE block with shared expert.
 
     Uses softmax-first routing (SoftmaxTopKGate): softmax over all
@@ -59,23 +59,19 @@ class Qwen3NextMoEBlock(nn.Module):
     """
 
     def __init__(self, config: ArchitectureConfig):
-        super().__init__()
         assert config.num_local_experts is not None
         assert config.num_experts_per_tok is not None
         num_experts = config.num_local_experts
         top_k = config.num_experts_per_tok
 
-        self.gate = SoftmaxTopKGate(
+        gate = SoftmaxTopKGate(
             config.hidden_size,
             num_experts,
             top_k,
             norm_topk_prob=config.norm_topk_prob,
         )
 
-        expert_config = dataclasses.replace(
-            config, intermediate_size=config.moe_intermediate_size
-        )
-        self.experts = nn.ModuleList([MLP(expert_config) for _ in range(num_experts)])
+        super().__init__(dataclasses.replace(config, disable_qmoe=True), gate=gate)
 
         shared_config = dataclasses.replace(
             config,
@@ -91,28 +87,7 @@ class Qwen3NextMoEBlock(nn.Module):
         # Route tokens to experts via softmax top-k gating
         # routing_weights: (B, T, top_k) — gating weights per selected expert
         # selected_experts: (B, T, top_k) — indices of selected experts
-        routing_weights, selected_experts = self.gate(op, hidden_states)
-
-        # Loop-over-experts dispatch: run each expert on all tokens,
-        # then zero out contributions for tokens not routed to it
-        result = None
-        for expert_idx, expert in enumerate(self.experts):
-            # expert_output: (B, T, hidden_size)
-            expert_output = expert(op, hidden_states)
-            expert_id = op.Constant(value_int=expert_idx)
-            # match: (B, T, top_k) — True where this expert was selected
-            match = op.Equal(selected_experts, expert_id)
-            match_float = op.Cast(match, to=1)  # FLOAT
-            # Sum matched routing weights across top_k dimension → (B, T, 1)
-            weighted = op.Mul(routing_weights, match_float)
-            weight = op.ReduceSum(weighted, [-1], keepdims=False)
-            weight = op.Unsqueeze(weight, [-1])
-            # Scale expert output by routing weight
-            contribution = op.Mul(expert_output, weight)
-            if result is None:
-                result = contribution
-            else:
-                result = op.Add(result, contribution)
+        result = self._grouped_forward(op, hidden_states)
 
         # Shared expert with sigmoid gating (always active, not routed)
         shared_output = self.shared_expert(op, hidden_states)

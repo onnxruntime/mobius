@@ -31,10 +31,8 @@ to the matching architecture-specific multimodal builder.
 
 from __future__ import annotations
 
-from mobius.integrations.gguf._builder import (
-    SparseMoEExportError,
-    build_from_gguf,
-)
+from mobius._moe_policy import SparseMoEExportError
+from mobius.integrations.gguf._builder import build_from_gguf
 from mobius.integrations.gguf._config_mapping import (
     GgufArchResolutionError,
     resolve_model_type,

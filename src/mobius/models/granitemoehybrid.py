@@ -34,6 +34,7 @@ import torch
 from onnxscript import OpBuilder, nn
 
 from mobius._configs import GraniteMoeHybridConfig
+from mobius._moe_policy import require_grouped_moe
 from mobius.components import (
     Attention,
     Embedding,
@@ -58,19 +59,15 @@ class _Linear3D(nn.Module):
     """3D stacked-expert linear layer.
 
     Stores a single weight tensor ``[n_experts, out_features, in_features]``.
-    ``forward`` selects one expert slice by index and applies ``x @ W[e].T``,
-    equivalent to a per-expert :class:`Linear` without bias.
+    ``forward`` applies the bank only to the requested expert selections.
     """
 
     def __init__(self, n_experts: int, out_features: int, in_features: int):
         super().__init__()
         self.weight = nn.Parameter([n_experts, out_features, in_features])
 
-    def forward(self, op: OpBuilder, x: ir.Value, expert_index: int) -> ir.Value:
-        """Select expert *expert_index* and compute ``x @ W[expert_index].T``."""
-        # W[e]: [out_features, in_features]
-        w_e = op.Squeeze(op.Gather(self.weight, [expert_index], axis=0), [0])
-        return op.MatMul(x, op.Transpose(w_e))
+    def forward(self, op: OpBuilder, x: ir.Value, expert_indices: ir.Value) -> ir.Value:
+        return op.GroupedMatMul(x, self.weight, expert_indices, transB=1)
 
 
 class _FusedMoEBlock(nn.Module):
@@ -83,9 +80,6 @@ class _FusedMoEBlock(nn.Module):
     * ``output_linear.weight`` — shape ``[n_experts, hidden, intermediate]``
       (down projection per expert)
 
-    Dispatch: loop over static expert indices, Gather from 3D tensors,
-    apply gated SiLU MLP, accumulate routing-weighted results.
-
     This avoids splitting fused weights in ``preprocess_weights``.
     """
 
@@ -93,7 +87,7 @@ class _FusedMoEBlock(nn.Module):
         super().__init__()
         assert config.num_local_experts is not None
         assert config.num_experts_per_tok is not None
-        self._num_experts = config.num_local_experts
+        self._hidden_size = config.hidden_size
         self._intermediate_size = config.intermediate_size
         self._top_k = config.num_experts_per_tok
         self._act_fn = get_activation(config.hidden_act)
@@ -122,33 +116,20 @@ class _FusedMoEBlock(nn.Module):
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value):
         """Route tokens to experts and accumulate weighted outputs."""
-        # routing_weights: [batch*seq, top_k], selected_experts: [batch*seq, top_k]
+        require_grouped_moe()
         routing_weights, selected_experts = self.gate(op, hidden_states)
-
-        result = None
-        for e_idx in range(self._num_experts):
-            # Gated MLP per expert:
-            # input_linear selects expert e → x @ W[e].T → [T, 2*inter]
-            proj = self.input_linear(op, hidden_states, e_idx)
-            gate, up = op.Split(proj, axis=-1, num_outputs=2, _outputs=2)
-            activated = op.Mul(self._act_fn(op, gate), up)  # [T, inter]
-            # output_linear selects expert e → activated @ W[e].T → [T, hidden]
-            expert_output = self.output_linear(op, activated, e_idx)
-
-            # Mask and weight: accumulate only for tokens routed to this expert
-            expert_id = op.Constant(value_int=e_idx)
-            match = op.Equal(selected_experts, expert_id)
-            match_float = op.CastLike(match, routing_weights)
-            weighted = op.Mul(routing_weights, match_float)
-            weight = op.ReduceSum(weighted, [-1], keepdims=True)
-            contribution = op.Mul(expert_output, weight)
-
-            if result is None:
-                result = contribution
-            else:
-                result = op.Add(result, contribution)
-
-        return result
+        flat = op.Reshape(hidden_states, [-1, self._hidden_size])
+        ids = op.Reshape(selected_experts, [-1, self._top_k])
+        proj = self.input_linear(op, flat, ids)
+        gate, up = op.Split(proj, axis=-1, num_outputs=2, _outputs=2)
+        activated = op.Mul(self._act_fn(op, gate), up)
+        output = self.output_linear(
+            op, op.Reshape(activated, [-1, self._intermediate_size]), op.Reshape(ids, [-1, 1])
+        )
+        output = op.Reshape(output, [-1, self._top_k, self._hidden_size])
+        weights = op.Reshape(routing_weights, [-1, self._top_k, 1])
+        result = op.ReduceSum(op.Mul(output, weights), [1], keepdims=False)
+        return op.Reshape(result, op.Shape(hidden_states))
 
 
 class _FusedSharedMLP(nn.Module):

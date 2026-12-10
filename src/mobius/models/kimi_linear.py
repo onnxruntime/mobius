@@ -44,11 +44,13 @@ class _KimiExpertMLP(nn.Module):
     def forward(self, op: OpBuilder, hidden_states: ir.Value):
         return self.down_proj(
             op,
-            op.Mul(
-                op.Swish(self.gate_proj(op, hidden_states)),
-                self.up_proj(op, hidden_states),
+            self.grouped_activation(
+                op, self.gate_proj(op, hidden_states), self.up_proj(op, hidden_states)
             ),
         )
+
+    def grouped_activation(self, op: OpBuilder, gate: ir.Value, up: ir.Value) -> ir.Value:
+        return op.Mul(op.Swish(gate), up)
 
 
 class _KimiSparseMoeBlock(nn.Module):

@@ -16,6 +16,7 @@ from typing import NamedTuple
 import onnx_ir as ir
 from onnxscript import GraphBuilder
 
+from mobius._build_context import has_standard_op_schema
 from mobius._configs import BaseModelConfig, FalconH1Config
 
 _FUNCTIONS_DOMAIN = "com.microsoft"
@@ -248,7 +249,7 @@ def _make_hybrid_cache_inputs(
     Uses ``builder.input()`` to create and register graph inputs directly.
 
     Supported layer types:
-        ``"full_attention"`` — standard KV cache (key + value).
+        ``"full_attention"`` / ``"sliding_attention"`` — growing KV cache (key + value).
         ``"lightning_attention"`` — single recurrent state only; no conv_state.
         ``"conv"`` — ShortConv conv_state only; no SSM state.
         ``"linear_attention"`` (DeltaNet) — conv_state + recurrent_state.
@@ -266,6 +267,7 @@ def _make_hybrid_cache_inputs(
         raise ValueError("Hybrid layer_types must contain exactly num_hidden_layers entries")
     supported_layer_types = {
         "full_attention",
+        "sliding_attention",
         "lightning_attention",
         "conv",
         "linear_attention",
@@ -366,7 +368,7 @@ def _make_hybrid_cache_inputs(
                 shape=[batch, mamba2_n_heads, mamba2_d_state, mamba2_d_head],
             )
             pairs.append((conv_state, ssm_state))
-        elif ltype == "full_attention":
+        elif ltype in ("full_attention", "sliding_attention"):
             past_key = builder.input(
                 f"{prefix}.{i}.key",
                 dtype=dtype,
@@ -428,7 +430,7 @@ def _register_hybrid_cache_outputs(
             elif ltype in ("mamba", "mamba2"):
                 builder.add_output(state_a, f"{prefix}.{i}.conv_state")
                 builder.add_output(state_b, f"{prefix}.{i}.ssm_state")
-            elif ltype == "full_attention":
+            elif ltype in ("full_attention", "sliding_attention"):
                 builder.add_output(state_a, f"{prefix}.{i}.key")
                 builder.add_output(state_b, f"{prefix}.{i}.value")
             else:
@@ -451,7 +453,9 @@ def _register_linear_attention_functions(
     has_lightning = "lightning_attention" in layer_types
     has_mamba = "mamba" in layer_types
     has_mamba2 = "mamba2" in layer_types or isinstance(config, FalconH1Config)
-    has_short_conv = "conv" in layer_types
+    has_short_conv = "conv" in layer_types and not has_standard_op_schema(
+        "CausalConvWithState", model.graph.opset_imports[""]
+    )
 
     if (
         not has_deltanet
@@ -476,10 +480,12 @@ def _register_linear_attention_functions(
             ndim=1,
             activation="silu",
         )
+        linear_opset = model.graph.opset_imports[""]
         attn_func = linear_attention(
-            opset_version=model.graph.opset_imports[""],
+            opset_version=linear_opset,
             q_num_heads=dims.num_k_heads,
-            kv_num_heads=dims.num_v_heads,
+            kv_num_heads=(dims.num_k_heads if linear_opset >= 29 else dims.num_v_heads),
+            v_num_heads=dims.num_v_heads if linear_opset >= 29 else 0,
             update_rule="gated_delta",
             scale=1.0 / (dims.head_k_dim**0.5),
             stash_type=getattr(config, "mamba_ssm_dtype", None) or config.dtype,
