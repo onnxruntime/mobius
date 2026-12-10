@@ -28,6 +28,20 @@ from mobius.integrations.gguf._glm_dsa_mtp import validate_glm_dsa_mtp
 
 _EVIDENCE = Path(__file__).parents[4] / "tests" / "data" / "glm53_gguf_headers.json.xz"
 
+pytestmark = pytest.mark.opset29
+
+
+def _has_schema29(name: str) -> bool:
+    return onnx.defs.has(name, 29) and onnx.defs.get_schema(name, 29).since_version == 29
+
+
+requires_packed_schema = pytest.mark.skipif(
+    not _has_schema29("DequantizePacked"), reason="DequantizePacked-29 is required."
+)
+requires_grouped_schema = pytest.mark.skipif(
+    not _has_schema29("GroupedMatMul"), reason="GroupedMatMul-29 is required."
+)
+
 
 def _inventory():
     return json.loads(lzma.decompress(_EVIDENCE.read_bytes()))
@@ -51,6 +65,13 @@ class Swish(OpRun):
 def glm_source(tmp_path_factory):
     source = tmp_path_factory.mktemp("glm53_original") / "source.gguf"
     _write_glm(source)
+    return source
+
+
+@pytest.fixture(scope="module", autouse=True)
+def glm_without_trunk_bias(tmp_path_factory):
+    source = tmp_path_factory.mktemp("glm53_no_trunk_bias") / "source.gguf"
+    _write_glm(source, trunk_bias=False)
     return source
 
 
@@ -87,6 +108,7 @@ def real_blocks(tmp_path_factory):
 
 
 @pytest.mark.parametrize("codec", _BLOCKS)
+@requires_packed_schema
 def test_real_codec_bytes_bind_save_reload_and_infer(real_blocks, codec):
     from types import SimpleNamespace
 
@@ -253,7 +275,7 @@ def test_glm53_tensor_and_semantic_contracts_reject_malformed_artifacts(defect):
         _validate_glm_dsa(source)
 
 
-def _write_glm(path: Path, *, variant: str | None = None):
+def _write_glm(path: Path, *, variant: str | None = None, trunk_bias: bool = True):
     """Reduce dimensions while retaining dense/shared-index/routed/NextN families."""
     writer = gguf.GGUFWriter(str(path), "glm-dsa")
     values = {
@@ -373,6 +395,8 @@ def _write_glm(path: Path, *, variant: str | None = None):
         for tensor in shard["tensors"]
     }
     for name, shape in shapes.items():
+        if not trunk_bias and name == "blk.1.exp_probs_b.bias":
+            continue
         if variant is not None:
             if len(shape) == 3:
                 shape = (shape[0], shape[1] * 16, shape[2] * 16)
@@ -423,6 +447,8 @@ def _write_glm(path: Path, *, variant: str | None = None):
         "UD-Q6_K_XL",
     ],
 )
+@requires_packed_schema
+@requires_grouped_schema
 def test_public_mixed_codec_variant_preserves_external_expert_banks(
     quantized_sources, variant
 ):
@@ -462,9 +488,13 @@ def test_public_mixed_codec_variant_preserves_external_expert_banks(
     assert not list(source.parent.glob("*.data"))
 
 
-@pytest.mark.parametrize("dtype", ["f32", None])
-def test_public_glm53_import_original_bytes_and_independent_mtp(glm_source, dtype):
-    source = glm_source
+@pytest.mark.parametrize("dtype,trunk_bias", [("f32", True), (None, True), (None, False)])
+@requires_packed_schema
+@requires_grouped_schema
+def test_public_glm53_import_original_bytes_and_independent_mtp(
+    glm_source, glm_without_trunk_bias, dtype, trunk_bias
+):
+    source = glm_source if trunk_bias else glm_without_trunk_bias
     tmp_path = source.parent
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
     with override_flags(experimental_opset29=True):
@@ -483,6 +513,8 @@ def test_public_glm53_import_original_bytes_and_independent_mtp(glm_source, dtyp
     expected_dtype = ir.DataType.FLOAT if dtype == "f32" else ir.DataType.BFLOAT16
     assert package.config.dtype == expected_dtype
     assert package.mtp_head.config.dtype == expected_dtype
+    assert package.mtp_head.config.use_expert_bias is True
+    assert package.config.use_expert_bias is trunk_bias
     assert restored.mtp_head["model"].graph.inputs[0].dtype == expected_dtype
     for model in (restored["model"], restored.mtp_head["model"]):
         router_projections = [
@@ -496,6 +528,11 @@ def test_public_glm53_import_original_bytes_and_independent_mtp(glm_source, dtyp
         for value in [*model.graph.inputs, *model.graph.outputs]:
             if value.name.startswith(("past_key_values.", "present.")):
                 assert value.dtype == expected_dtype
+    attention = [
+        node for node in restored.mtp_head["model"].graph if node.op_type == "Attention"
+    ]
+    assert len(attention) == 1
+    assert attention[0].attributes["softmax_precision"].as_int() == int(ir.DataType.FLOAT)
     _assert_upstream_prefill_decode(tmp_path, source, manifest, bf16=dtype is None)
 
 
@@ -522,6 +559,7 @@ def test_glm_default_and_explicit_source_dtype_precedence(glm_source):
 
 
 @pytest.mark.parametrize("use_dsa", [True, False])
+@requires_grouped_schema
 def test_bf16_public_model_module_path(glm_source, tmp_path, use_dsa):
     import dataclasses
 
@@ -695,13 +733,20 @@ def _assert_upstream_prefill_decode(directory, source, manifest, *, bf16=False):
                 dim=1,
             )
             weights[target + "mlp.experts.down_proj"] = raw[prefix + "ffn_down_exps.weight"]
-            weights[target + "mlp.gate.e_score_correction_bias"] = raw[
-                prefix + "exp_probs_b.bias"
-            ]
+            weights[target + "mlp.gate.e_score_correction_bias"] = raw.get(
+                prefix + "exp_probs_b.bias", torch.zeros(4)
+            )
     reference.load_state_dict(weights, strict=True)
     if bf16:
+        router_state = {
+            name: value.clone()
+            for name, value in reference.model.layers[1].mlp.gate.state_dict().items()
+        }
         reference.to(torch.bfloat16)
         reference.model.layers[1].mlp.gate.float()
+        reference.model.layers[1].mlp.gate.load_state_dict(router_state)
+        for name, value in reference.model.layers[1].mlp.gate.state_dict().items():
+            torch.testing.assert_close(value, router_state[name], rtol=0, atol=0)
     evaluator = ReferenceEvaluator(
         str(directory / manifest["models"][0]["file"]), new_ops=[Swish]
     )
@@ -916,7 +961,7 @@ def _torch_glm_mtp(raw, feeds, *, bf16=False):
         f.silu(linear(hidden, "ffn_gate_shexp")) * linear(hidden, "ffn_up_shexp"),
         "ffn_down_shexp",
     )
-    output = norm(residual + experts + shared, "nextn.shared_head_norm")
+    output = norm(residual + (experts + shared), "nextn.shared_head_norm")
     return {
         "mtp_hidden": output.float().numpy(),
         "present.0.key": key.float().numpy(),

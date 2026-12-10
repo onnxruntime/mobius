@@ -111,6 +111,7 @@ def build_glm_dsa_mtp(
         config,
         num_hidden_layers=1,
         first_k_dense_replace=0,
+        use_expert_bias=True,
         output_layer_indices=None,
         output_final_hidden_state=False,
         indexer_types=["full"],
@@ -136,7 +137,13 @@ def build_glm_dsa_mtp(
     def preprocess(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         state = process_tensors(state, head_config)
         state = _normalize_gguf_weights(state, "glm-dsa", head_config)
-        return module.preprocess_weights(state)
+        # GGUF normalization already separates expert banks; only module nesting differs.
+        return {
+            key.replace(".mlp.gate.", ".mlp.moe.gate.").replace(
+                ".mlp.experts.", ".mlp.moe.experts."
+            ): value
+            for key, value in state.items()
+        }
 
     bind_packed_weights(
         package, source, module, head_config, name_mapper=mapper, preprocess=preprocess

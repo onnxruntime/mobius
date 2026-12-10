@@ -819,6 +819,8 @@ machine review; see [`build_from_gguf()`](api/build_from_gguf.md) for user instr
 The [model catalog](model-catalog.md) covers HuggingFace model registrations. It does not
 imply GGUF import or runtime support; those capability-specific claims live only here.
 
+See [GLM-5.3 GGUF import](glm53-gguf.md) for its pinned artifacts and original-byte NextN route; this census is not full-checkpoint runtime qualification.
+
 {_lossless_survey()}
 
 <!-- BEGIN GGUF CLOSURE SUMMARY -->
