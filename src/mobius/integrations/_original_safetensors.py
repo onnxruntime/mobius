@@ -66,6 +66,13 @@ def _digest(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _source_name(value: object) -> str:
+    name = _name(value)
+    if name.casefold() in {_MANIFEST, ".original-safetensors.lock"}:
+        raise ValueError(f"Reserved original-safetensors source filename: {name}")
+    return name
+
+
 def _bindings(model: ir.Model) -> dict[str, _Binding]:
     result: dict[str, _Binding] = {}
     for index, graph in enumerate(model.graphs()):
@@ -73,7 +80,7 @@ def _bindings(model: ir.Model) -> dict[str, _Binding]:
             tensor = value.const_value
             if not isinstance(tensor, ir.ExternalTensor):
                 continue
-            location = _name(str(tensor.location))
+            location = _source_name(str(tensor.location))
             shape = []
             for dimension in tensor.shape:
                 if not isinstance(dimension, int) or dimension < 0:
@@ -101,7 +108,10 @@ def attach_original_safetensors(package: ModelPackage, paths: list[Path]) -> Non
     for path in paths:
         if not path.is_file():
             raise ValueError(f"Missing original safetensors: {path}")
-        sources[_name(path.name)] = {"size": path.stat().st_size, "sha256": _digest(path)}
+        sources[_source_name(path.name)] = {
+            "size": path.stat().st_size,
+            "sha256": _digest(path),
+        }
     for model in package.values():
         bindings = _bindings(model)
         for binding in bindings.values():
@@ -111,6 +121,7 @@ def attach_original_safetensors(package: ModelPackage, paths: list[Path]) -> Non
         model.metadata_props[_SOURCES] = json.dumps(sources, sort_keys=True)
         model.metadata_props[_BINDINGS] = json.dumps(bindings, sort_keys=True)
     package.original_safetensors_directory = str(next(iter(roots)))
+    package.register_lazy_source_artifacts(files=paths, directories=list(roots))
 
 
 def is_original_safetensors(package: ModelPackage) -> bool:
@@ -136,7 +147,7 @@ def _validate(package: ModelPackage, root: Path) -> dict[str, _Source]:
     if not sources:
         raise ValueError("Original safetensors source records are missing")
     for name, record in sources.items():
-        path = root / _name(name)
+        path = root / _source_name(name)
         if (
             not isinstance(record, dict)
             or set(record) != {"size", "sha256"}
@@ -241,6 +252,10 @@ def load_original_safetensors(
     if _validate(package, root) != manifest["sources"]:
         raise ValueError("Original-safetensors manifest and graph source identities differ")
     package.original_safetensors_directory = str(root)
+    package.register_lazy_source_artifacts(
+        files=[root / _source_name(name) for name in manifest["sources"]],
+        directories=[root],
+    )
     reports = manifest.get("reports", {})
     if reports.get("quantization") is not None:
         from mobius.integrations.gguf._quantization_report import GGUFQuantizationReport
