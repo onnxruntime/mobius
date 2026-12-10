@@ -22,7 +22,7 @@ jobs:
       MAX_JOBS: "2"
       CUDA_VISIBLE_DEVICES: ""
       HF_HUB_OFFLINE: "1"
-      MOBIUS_HY4_ANGELSPEC_SOURCE: ${{ runner.temp }}/hy4-oracle
+      MOBIUS_HY4_ANGELSPEC_SOURCE: .hy4-reference-oracle
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -60,6 +60,7 @@ jobs:
           assert cases
           assert not any(c.find("skipped") is not None for c in cases), "Reference tests skipped"
           assert not any(c.find("failure") is not None or c.find("error") is not None for c in cases)
+          assert any(c.attrib["name"] == "test_metadata_only_primary_shard_remains_sealed" for c in cases)
           for name, count in (
               ("test_prefill_cached_decode_and_original_bytes", 16),
               ("test_original_draft_components_and_read_only_state", 4),

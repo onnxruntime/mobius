@@ -483,11 +483,18 @@ def _native_weights(reference, *, interleaved=False):
     return weights
 
 
-def _write(path, reference, *, quantized=False, interleaved=False):
+def _write(
+    path, reference, *, quantized=False, interleaved=False, metadata_only_primary=False
+):
     import gguf
 
     c = reference.config
-    writer = gguf.GGUFWriter(str(path), "hy_v4")
+    writer = gguf.GGUFWriter(
+        str(path),
+        "hy_v4",
+        small_first_shard=metadata_only_primary,
+        split_max_tensors=10_000 if metadata_only_primary else 0,
+    )
     if not interleaved:
         writer.add_array("hy_v4.rope.dimension_sections", [1, 1, 0, 0])
     integers = {
@@ -540,6 +547,55 @@ def _write(path, reference, *, quantized=False, interleaved=False):
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
     writer.close()
+
+
+@requires_schemas
+def test_metadata_only_primary_shard_remains_sealed(tmp_path):
+    from onnx.reference import ReferenceEvaluator
+
+    from mobius.integrations.gguf._reader import GGUFModel
+
+    reference = _reference()
+    _write(tmp_path / "split", reference, metadata_only_primary=True)
+    shards = sorted(tmp_path.glob("split-*.gguf"))
+    assert len(shards) == 2
+    assert GGUFModel(shards[0]).num_tensors == 0
+    hashes = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in shards}
+    with override_flags(experimental_opset29=True):
+        package = build_from_gguf(shards[0], dtype="f32", execution_provider="onnx-standard")
+    assert set(package.gguf_packed_sources) == set(hashes)
+    package.save(tmp_path)
+    restored = ModelPackage.load(tmp_path)
+    restored.save(tmp_path)
+    manifest = json.loads((tmp_path / "gguf-packed.json").read_text())
+    assert {name: info["sha256"] for name, info in manifest["sources"].items()} == hashes
+    model_path = tmp_path / manifest["models"][0]["file"]
+    evaluator = ReferenceEvaluator(str(model_path))
+    ids = np.array([[1, 2]], dtype=np.int64)
+    feeds = {
+        "input_ids": ids,
+        "position_ids": np.array([[0, 1]], dtype=np.int64),
+        "attention_mask": np.ones((1, 2), dtype=np.int64),
+    }
+    for i, indexer in enumerate(reference.config.indexer_types):
+        feeds[f"past_key_values.{i}.key"] = np.zeros(
+            (1, 1, 0, 8 + (8 if indexer == "full" else 0)), dtype=np.float32
+        )
+        feeds[f"past_key_values.{i}.value"] = np.zeros((1, 1, 0, 4), dtype=np.float32)
+    with torch.no_grad():
+        expected = reference(
+            input_ids=torch.from_numpy(ids),
+            position_ids=torch.from_numpy(feeds["position_ids"]),
+            attention_mask=torch.from_numpy(feeds["attention_mask"]),
+        ).logits.numpy()
+    np.testing.assert_allclose(evaluator.run(None, feeds)[0], expected, atol=1e-5, rtol=1e-4)
+    assert {
+        path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in shards
+    } == hashes
+    with shards[0].open("ab") as stream:
+        stream.write(b"\x00")
+    with pytest.raises(ValueError, match="changed"):
+        ModelPackage.load(tmp_path)
 
 
 def _bf16_reference_ops():
