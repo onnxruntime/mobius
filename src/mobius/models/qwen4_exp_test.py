@@ -19,14 +19,18 @@ import onnxruntime as ort
 import pytest
 import safetensors.torch
 import torch
+from onnx.reference import ReferenceEvaluator
 from onnxruntime.capi.onnxruntime_pybind11_state import (
     NotImplemented as OrtNotImplemented,
 )
+from onnxscript import OpBuilder
 
 from mobius._build_context import build_context
 from mobius._builder import _cast_module_dtype, build_from_module
 from mobius._configs import Qwen4ExpConfig, VisionConfig
 from mobius._execution_providers import EpCapabilities, ep_registry
+from mobius._flags import override_flags
+from mobius._moe_policy import SparseMoEExportError
 from mobius._optimizations import optimize_model, validate_standard_onnx
 from mobius._registry import registry
 from mobius._testing import create_test_builder, create_test_input
@@ -35,6 +39,7 @@ from mobius._testing.ort_inference import (
     _numpy_to_ort_value,
     _ort_value_to_numpy,
 )
+from mobius.components._scan_utils import create_body_graph, rename_subgraph_values
 from mobius.integrations._block_quant import BlockQuantScheme
 from mobius.integrations._weight_loading import (
     apply_weights,
@@ -46,11 +51,130 @@ from mobius.models.qwen4_exp import (
     Qwen4ExpCausalLMModel,
     Qwen4ExpExperts,
     Qwen4ExpForConditionalGeneration,
+    Qwen4ExpGroupedRMSNorm,
     Qwen4ExpQSAIndexer,
     Qwen4ExpVisionEncoderModel,
     Qwen4ExpVLDecoderModel,
+    _Qwen4ExpDepthwiseConv1d,
+    _Qwen4ExpPostGatedRMSNorm,
 )
-from mobius.tasks._qwen4_exp import Qwen4ExpVisionLanguageTask
+from mobius.tasks._base import _make_graph, _make_model
+from mobius.tasks._qwen4_exp import Qwen4ExpCausalLMTask, Qwen4ExpVisionLanguageTask
+
+
+def _require_standard_export_schemas(dtype):
+    required = ["GroupedMatMul", "CausalConvWithState", "LinearAttention"]
+    if dtype == ir.DataType.FLOAT:
+        required.append("SwiGLU")
+    missing = [f"{op}-29" for op in required if not onnx.defs.has(op, 29)]
+    if onnx.defs.has("LinearAttention", 29):
+        if "v_num_heads" not in onnx.defs.get_schema("LinearAttention", 29).attributes:
+            missing.append("LinearAttention-29.v_num_heads")
+    if missing:
+        pytest.skip(f"Requires ONNX schemas: {', '.join(missing)}.")
+
+
+def _component_graph(module, dtype, feeds, *, experimental=False):
+    _cast_module_dtype(module, dtype)
+    with (
+        override_flags(experimental_opset29=experimental),
+        build_context(ep_registry.require("onnx-standard"), dtype),
+    ):
+        graph, builder = _make_graph()
+        values = [
+            create_test_input(builder, name, list(x.shape), dtype) for name, x in feeds.items()
+        ]
+        result = module(builder.op, *values)
+        outputs = (result,) if isinstance(result, ir.Value) else result
+        for output, feed in zip(outputs, feeds.values()):
+            output.type = ir.TensorType(dtype)
+            output.shape = ir.Shape(list(feed.shape))
+            graph.outputs.append(output)
+        model = _make_model(graph)
+    return model
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize(
+    "dtype", [ir.DataType.FLOAT, ir.DataType.FLOAT16, ir.DataType.BFLOAT16]
+)
+def test_direct_qwen4_norm_preserves_rounding(grouped, dtype):
+    rng = np.random.default_rng(42)
+    np_dtype = dtype.numpy()
+    feeds = {"x": rng.normal(size=(2, 3, 8)).astype(np_dtype)}
+    if not grouped:
+        feeds["gate"] = rng.normal(size=(2, 3, 8)).astype(np_dtype)
+    module = (
+        Qwen4ExpGroupedRMSNorm(8, 4, 1e-6)
+        if grouped
+        else _Qwen4ExpPostGatedRMSNorm(8, 1e-6, "silu")
+    )
+    model = _component_graph(module, dtype, feeds)
+    weight = rng.uniform(-0.7, 0.8, size=8).astype(np_dtype)
+    model.graph.initializers["weight"].const_value = ir.tensor(weight)
+    serialized = ir.serde.serialize_model(model)
+    onnx.checker.check_model(serialized)
+    graph = ir.serde.deserialize_model(serialized)
+    assert not graph.functions
+    assert any((n.domain, n.op_type) == ("", "RMSNormalization") for n in graph.graph)
+    (actual,) = ReferenceEvaluator(serialized).run(None, feeds)
+    x = feeds["x"].astype(np.float32)
+    grouped_x = x.reshape(-1, 2, 4) if grouped else x
+    normalized = grouped_x / np.sqrt(
+        np.mean(grouped_x**2, axis=-1, keepdims=True) + np.float32(1e-6)
+    )
+    if grouped:
+        expected = (normalized * (1 + weight.astype(np.float32)).reshape(2, 4)).reshape(
+            x.shape
+        )
+    else:
+        gate = feeds["gate"].astype(np.float32)
+        expected = (normalized.astype(np_dtype) * weight).astype(np.float32)
+        expected *= gate / (1 + np.exp(-gate))
+    np.testing.assert_allclose(
+        actual.astype(np.float32), expected.astype(np_dtype).astype(np.float32), atol=2e-6
+    )
+
+
+@pytest.mark.opset29
+@pytest.mark.skipif(
+    not onnx.defs.has("CausalConvWithState", 29), reason="Requires ONNX opset 29"
+)
+def test_direct_qwen4_convolution_preserves_full_cache_across_decode():
+    rng = np.random.default_rng(42)
+    feeds = {
+        "x": rng.normal(size=(2, 3, 3)).astype(np.float32),
+        "state": rng.normal(size=(2, 3, 4)).astype(np.float32),
+    }
+    weight = rng.normal(size=(3, 1, 4)).astype(np.float32)
+
+    def evaluator(experimental, op_type):
+        model = _component_graph(
+            _Qwen4ExpDepthwiseConv1d(3, 4, "silu"),
+            ir.DataType.FLOAT,
+            feeds,
+            experimental=experimental,
+        )
+        model.graph.initializers["weight"].const_value = ir.tensor(weight)
+        serialized = ir.serde.serialize_model(model)
+        onnx.checker.check_model(serialized)
+        restored = ir.serde.deserialize_model(serialized)
+        assert not restored.functions
+        assert any((n.domain, n.op_type) == ("", op_type) for n in restored.graph)
+        return ReferenceEvaluator(serialized)
+
+    fused = evaluator(True, "CausalConvWithState")
+    fallback = evaluator(False, "Conv")
+    for x in (feeds["x"], feeds["x"][:, :, :1]):
+        chunk = feeds | {"x": x}
+        output, state = fused.run(None, chunk)
+        expected, fallback_state = fallback.run(None, chunk)
+        np.testing.assert_allclose(output, expected, atol=2e-6)
+        np.testing.assert_array_equal(state, fallback_state)
+        np.testing.assert_array_equal(
+            state, np.concatenate([feeds["state"], x], axis=2)[:, :, -4:]
+        )
+        feeds["state"] = state
 
 
 def _config(**overrides) -> Qwen4ExpConfig:
@@ -141,7 +265,8 @@ def _vl_config(**overrides) -> Qwen4ExpConfig:
     return _config(**values)
 
 
-def test_pinned_config_fields_extract_and_normalize_schedule():
+@pytest.mark.parametrize("qsa_layer_type", ["full_attention", "indexed_attention"])
+def test_pinned_config_fields_extract_and_normalize_schedule(qsa_layer_type):
     text = SimpleNamespace(
         model_type="qwen4_exp_text",
         vocab_size=248320,
@@ -166,7 +291,7 @@ def test_pinned_config_fields_extract_and_normalize_schedule():
             "linear_attention",
             "linear_attention",
             "linear_attention",
-            "full_attention",
+            qsa_layer_type,
         ],
         linear_conv_kernel_dim=4,
         linear_key_head_dim=128,
@@ -275,6 +400,11 @@ def test_pinned_config_fields_extract_and_normalize_schedule():
     parent.video_token_id = 42
     with pytest.raises(ValueError, match="video_token_id 248057"):
         Qwen4ExpConfig.from_transformers(parent)
+
+
+def test_direct_config_normalizes_indexed_attention():
+    config = _config(layer_types=["linear_attention", "indexed_attention"])
+    assert config.layer_types == ["linear_attention", "qwen_sparse_attention"]
 
 
 def test_immutable_fp8_schema_fixture_matches_integration_contract():
@@ -714,6 +844,7 @@ def test_bfloat16_vision_graph_casts_float_processor_input_and_loads_in_ort():
         Qwen4ExpForConditionalGeneration(config),
         config,
         task="qwen4-exp-vision-language",
+        execution_provider="cuda",
     )["vision_encoder"]
     pixel_values = next(value for value in vision.graph.inputs if value.name == "pixel_values")
     assert pixel_values.dtype == ir.DataType.FLOAT
@@ -915,7 +1046,7 @@ def test_graph_exposes_exact_heterogeneous_state_abi():
 
 
 def test_bfloat16_graph_keeps_only_recurrent_math_and_state_in_float32():
-    config, _module, model = _build(_config(dtype=ir.DataType.BFLOAT16))
+    config, _module, model = _build(_config(dtype=ir.DataType.BFLOAT16), ep="cuda")
     inputs = {value.name: value for value in model.graph.inputs}
     assert inputs["past_key_values.0.conv_state"].dtype == ir.DataType.BFLOAT16
     assert inputs["past_key_values.0.recurrent_state"].dtype == ir.DataType.FLOAT
@@ -926,8 +1057,8 @@ def test_bfloat16_graph_keeps_only_recurrent_math_and_state_in_float32():
     assert linear_attention.outputs[1].dtype == config.mamba_ssm_dtype
 
 
-def test_bfloat16_router_projects_before_float32_softmax():
-    _config_value, _module, model = _build(_config(dtype=ir.DataType.BFLOAT16))
+def test_bfloat16_native_router_passes_logits_without_softmax():
+    _config_value, _module, model = _build(_config(dtype=ir.DataType.BFLOAT16), ep="cuda")
     router_matmul = next(
         node
         for node in model.graph
@@ -939,11 +1070,11 @@ def test_bfloat16_router_projects_before_float32_softmax():
         ir.DataType.BFLOAT16,
         ir.DataType.BFLOAT16,
     ]
-    router_cast = router_matmul.outputs[0].consumers()[0]
-    assert router_cast.op_type == "Cast"
-    assert router_cast.outputs[0].dtype == ir.DataType.FLOAT
-    assert router_cast.outputs[0].consumers()[0].op_type == "Softmax"
     moe = next(node for node in model.graph if node.op_type == "MoE")
+    router = moe.inputs[1]
+    while router.producer().op_type in {"Cast", "Reshape"}:
+        router = router.producer().inputs[0]
+    assert router is router_matmul.outputs[0]
     assert moe.inputs[0].dtype == ir.DataType.BFLOAT16
     assert moe.inputs[1].dtype == ir.DataType.BFLOAT16
     assert moe.inputs[2].dtype == ir.DataType.BFLOAT16
@@ -1009,8 +1140,11 @@ def test_moe_graph_size_does_not_scale_with_expert_count():
 
 def test_moe_custom_capabilities_preserve_fused_path():
     signatures = []
-    for capabilities in [ep_registry.require("default"), EpCapabilities(name="custom")]:
-        config = _config(num_experts_per_tok=2, dtype=ir.DataType.FLOAT16)
+    for capabilities in [
+        ep_registry.require("default"),
+        EpCapabilities(name="custom", supports_fused_moe=True),
+    ]:
+        config = _config(num_experts_per_tok=2)
         module = Qwen4ExpExperts(config)
         _cast_module_dtype(module, config.dtype)
         builder, op, graph = create_test_builder()
@@ -1027,7 +1161,7 @@ def test_moe_custom_capabilities_preserve_fused_path():
         )
         fused = next(n for n in graph if n.op_type == "MoE")
         assert fused.domain == "com.microsoft"
-        assert fused.inputs[1].producer().attributes["to"].value == ir.DataType.FLOAT16
+        assert fused.inputs[1].producer().attributes["to"].value == ir.DataType.FLOAT
         assert fused.attributes["k"].value == 2
         assert module.gate_up_proj.shape == ir.Shape([2, 16, 16])
         assert module.down_proj.shape == ir.Shape([2, 16, 8])
@@ -1035,8 +1169,96 @@ def test_moe_custom_capabilities_preserve_fused_path():
     assert signatures[0] == signatures[1]
 
 
-def _standard_experts(config, shape):
-    module = Qwen4ExpExperts(config)
+def _standard_experts(config, shape, *, scan_oracle=True):
+    class ScanOracle(Qwen4ExpExperts):
+        def _scan_dispatch_reference(
+            self, op: OpBuilder, hidden: ir.Value, probabilities: ir.Value
+        ) -> ir.Value:
+            assert self._top_k is not None
+            weights, selected = op.TopK(
+                op.Cast(probabilities, to=ir.DataType.FLOAT),
+                op.Constant(value_ints=[self._top_k]),
+                axis=-1,
+                _outputs=2,
+            )
+            if self._normalize:
+                weights = op.Div(weights, op.ReduceSum(weights, [-1], keepdims=1))
+            weights = op.Cast(weights, to=self._dtype)
+            # Resolve parameters in the parent module scope; bodies capture these banks,
+            # rather than carrying or expanding expert weights through Scan.
+            gate_up_bank = op.Identity(self.gate_up_proj)
+            down_bank = op.Identity(self.down_proj)
+            accumulator = ir.Value(name="moe_accumulator", type=ir.TensorType(self._dtype))
+            expert_id = ir.Value(
+                name="moe_expert_id", type=ir.TensorType(ir.DataType.INT64), shape=ir.Shape([])
+            )
+            body, builder = create_body_graph([accumulator], [expert_id], name="moe_dispatch")
+            bop = builder.op
+            pairs = bop.Transpose(bop.NonZero(bop.Equal(selected, expert_id)), perm=[1, 0])
+            nonempty = bop.Greater(bop.Gather(bop.Shape(pairs), 0), 0)
+            active, active_builder = create_body_graph([], [], name="moe_nonempty")
+            aop = active_builder.op
+            tokens = aop.Gather(pairs, 0, axis=1)
+            token_indices = aop.Unsqueeze(tokens, [1])
+            inputs = aop.Gather(hidden, tokens, axis=0)
+            route_weights = aop.Unsqueeze(aop.GatherND(weights, pairs), [1])
+            gate_up = aop.Gather(gate_up_bank, expert_id, axis=0)
+            down = aop.Gather(down_bank, expert_id, axis=0)
+            projected = aop.MatMul(inputs, aop.Transpose(gate_up, perm=[1, 0]))
+            gate, up = aop.Split(
+                projected,
+                [self._intermediate_size, self._intermediate_size],
+                axis=-1,
+                _outputs=2,
+            )
+            # Match Torch SiLU's FP32 opmath, rounding before the model-dtype up product.
+            # ORT 1.31 CPU does not reproduce SiLU's negative tails with Swish here.
+            gate_f32 = aop.Cast(gate, to=ir.DataType.FLOAT)
+            silu_f32 = aop.Div(
+                gate_f32,
+                aop.Add(aop.Constant(value_float=1.0), aop.Exp(aop.Neg(gate_f32))),
+            )
+            activated = aop.Mul(aop.Cast(silu_f32, to=self._dtype), up)
+            contribution = aop.Mul(
+                aop.MatMul(activated, aop.Transpose(down, perm=[1, 0])), route_weights
+            )
+            # TopK selects each expert at most once per token, so replacement scatter
+            # after gathering the old rows is a sum without duplicate-index ambiguity.
+            updated = aop.ScatterND(
+                accumulator,
+                token_indices,
+                aop.Add(aop.Gather(accumulator, tokens, axis=0), contribution),
+            )
+            updated.name = "moe_updated"
+            active.outputs.append(updated)
+            rename_subgraph_values(active, "moe_active_")
+            empty, empty_builder = create_body_graph([], [], name="moe_empty")
+            unchanged = empty_builder.op.Identity(accumulator)
+            unchanged.name = "moe_unchanged"
+            empty.outputs.append(unchanged)
+            rename_subgraph_values(empty, "moe_empty_")
+            result = bop.If(nonempty, then_branch=active, else_branch=empty)
+            result.name = "moe_next_accumulator"
+            body.outputs.append(result)
+            rename_subgraph_values(body, "moe_body_")
+            zero = op.Expand(op.CastLike(0.0, hidden), op.Shape(hidden))
+            return op.Scan(
+                zero,
+                op.Constant(value_ints=list(range(self._num_experts))),
+                body=body,
+                num_scan_inputs=1,
+            )
+
+        def forward(self, op, hidden_states, router_probabilities):
+            shape = op.Shape(hidden_states)
+            hidden = op.Reshape(hidden_states, [-1, self._hidden_size])
+            probabilities = op.Reshape(router_probabilities, [-1, self._num_experts])
+            output = self._scan_dispatch_reference(op, hidden, probabilities)
+            if self._routing_scale != 1.0:  # noqa: RUF069
+                output = op.Mul(output, op.CastLike(self._routing_scale, output))
+            return op.Reshape(output, shape)
+
+    module = (ScanOracle if scan_oracle else Qwen4ExpExperts)(config)
     _cast_module_dtype(module, config.dtype)
     builder, op, graph = create_test_builder()
     hidden = create_test_input(builder, "hidden", shape, config.dtype)
@@ -1044,12 +1266,106 @@ def _standard_experts(config, shape):
         builder, "probabilities", [*shape[:-1], config.num_local_experts]
     )
     with build_context(ep_registry.require("onnx-standard"), config.dtype):
-        output = module(op, hidden, probabilities)
+        output = module(op, hidden, probabilities if scan_oracle else op.Log(probabilities))
     output.name = "output"
     output.type = ir.TensorType(config.dtype)
     output.shape = ir.Shape(shape)
     graph.outputs.append(output)
     return ir.Model(graph, ir_version=11)
+
+
+def _grouped_experts(config, shape):
+    with override_flags(experimental_opset29=True):
+        model = _standard_experts(config, shape, scan_oracle=False)
+    model.graph.opset_imports[""] = 29
+    return model
+
+
+@pytest.mark.parametrize("ep", ["onnx-standard", "qnn", "dml"])
+def test_qwen4_fails_closed_without_native_ep_or_opset29(ep):
+    with (
+        override_flags(experimental_opset29=False),
+        pytest.raises(SparseMoEExportError, match="No exact native route"),
+    ):
+        _build(ep=ep)
+
+
+@pytest.mark.opset29
+def test_opset29_standard_moe_uses_exact_grouped_banks():
+    model = _grouped_experts(_config(num_local_experts=8), [2, 3, 16])
+    model = ir.serde.deserialize_model(ir.serde.serialize_model(model))
+    assert not model.functions
+    nodes = list(model.graph.all_nodes())
+    grouped = [node for node in nodes if node.op_type == "GroupedMatMul"]
+    assert len(grouped) == 2
+    assert all(node.attributes["transB"].value == 1 for node in grouped)
+    assert grouped[0].inputs[1].name == "gate_up_proj"
+    assert grouped[1].inputs[1].name == "down_proj"
+    assert grouped[0].inputs[1].shape == ir.Shape([8, 16, 16])
+    assert grouped[1].inputs[1].shape == ir.Shape([8, 16, 8])
+    selected = grouped[0].inputs[2]
+    assert selected is selected.producer().outputs[1]
+    assert selected.producer().op_type == "TopK"
+    down_indices = grouped[1].inputs[2].producer()
+    assert down_indices.op_type == "Reshape"
+    assert down_indices.inputs[0] is selected
+    assert all(not node.domain for node in nodes)
+    assert sum(node.op_type == "SwiGLU" for node in nodes) == 1
+    assert not any(node.op_type in {"Scan", "NonZero", "Exp", "Swish"} for node in nodes)
+
+
+@pytest.mark.opset29
+@pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16, ir.DataType.BFLOAT16])
+def test_opset29_grouped_swiglu_preserves_float32_activation_opmath(dtype):
+    model = _grouped_experts(_config(dtype=dtype), [2, 3, 16])
+    assert not any(node.op_type == "SwiGLU" for node in model.graph)
+    swish = next(node for node in model.graph if node.op_type == "Swish")
+    cast_in = swish.inputs[0].producer()
+    assert cast_in.op_type == "Cast"
+    assert cast_in.attributes["to"].value == ir.DataType.FLOAT
+    (cast_out,) = swish.outputs[0].consumers()
+    assert cast_out.op_type == "Cast"
+    assert cast_out.attributes["to"].value == dtype
+    (product,) = cast_out.outputs[0].consumers()
+    assert product.op_type == "Mul"
+
+
+@pytest.mark.opset29
+@pytest.mark.skipif(
+    not onnx.defs.has("GroupedMatMul", 29), reason="Requires GroupedMatMul-29."
+)
+def test_opset29_grouped_moe_matches_existing_standard_dispatch(tmp_path):
+    config = _config(
+        num_local_experts=4,
+        num_experts_per_tok=2,
+        norm_topk_prob=True,
+        routed_scaling_factor=1.7,
+    )
+    shape = [2, 3, 16]
+    standard = _standard_experts(config, shape, scan_oracle=True)
+    grouped = _grouped_experts(config, shape)
+    rng = np.random.default_rng(42)
+    state = {
+        "gate_up_proj": rng.normal(0, 0.2, (4, 16, 16)).astype(np.float32),
+        "down_proj": rng.normal(0, 0.2, (4, 16, 8)).astype(np.float32),
+    }
+    for model in (standard, grouped):
+        for name, values in state.items():
+            model.graph.initializers[name].const_value = ir.tensor(values)
+    hidden = rng.normal(0, 0.2, shape).astype(np.float32)
+    logits = rng.normal(0, 1.0, [*shape[:-1], 4]).astype(np.float32)
+    exp = np.exp(logits - logits.max(axis=-1, keepdims=True))
+    feeds = {"hidden": hidden, "probabilities": exp / exp.sum(axis=-1, keepdims=True)}
+    session = OnnxModelSession(standard)
+    try:
+        expected = session.run(feeds)["output"]
+    finally:
+        session.close()
+    path = tmp_path / "grouped.onnx"
+    ir.save(grouped, path)
+    onnx.checker.check_model(str(path), full_check=True)
+    (actual,) = ReferenceEvaluator(str(path)).run(None, feeds)
+    np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=1e-7)
 
 
 @pytest.mark.parametrize("experts", [2, 512])
@@ -1183,6 +1499,7 @@ def test_standard_moe_independent_reference(top_k, normalize, shape, routes):
     np.testing.assert_allclose(actual, expected.reshape(shape), rtol=2e-5, atol=1e-7)
 
 
+@pytest.mark.opset29
 @pytest.mark.parametrize(
     "multimodal,dtype",
     [
@@ -1191,9 +1508,12 @@ def test_standard_moe_independent_reference(top_k, normalize, shape, routes):
         (False, ir.DataType.BFLOAT16),
         (True, ir.DataType.FLOAT),
         (True, ir.DataType.FLOAT16),
+        (True, ir.DataType.BFLOAT16),
     ],
 )
+@override_flags(experimental_opset29=True)
 def test_standard_all_components_before_after_weights(multimodal, dtype):
+    _require_standard_export_schemas(dtype)
     config = (_vl_config if multimodal else _config)(dtype=dtype, num_experts_per_tok=2)
     module = (Qwen4ExpForConditionalGeneration if multimodal else Qwen4ExpCausalLMModel)(
         config
@@ -1225,21 +1545,46 @@ def test_standard_all_components_before_after_weights(multimodal, dtype):
         onnx.checker.check_model(ir.to_proto(model), full_check=True)
 
 
-def test_standard_bfloat16_multimodal_export_rejects_unqualified_vision():
+@pytest.mark.opset29
+@override_flags(experimental_opset29=True)
+def test_standard_bfloat16_multimodal_export_preserves_dtype(caplog):
+    _require_standard_export_schemas(ir.DataType.BFLOAT16)
     config = _vl_config(dtype=ir.DataType.BFLOAT16)
     module = Qwen4ExpForConditionalGeneration(config)
-    with pytest.raises(ValueError, match=r"BF16 vision export.*official-weight vision parity"):
-        build_from_module(
-            module,
-            config,
-            task="qwen4-exp-vision-language",
-            execution_provider="onnx-standard",
+    package = build_from_module(
+        module,
+        config,
+        task="qwen4-exp-vision-language",
+        execution_provider="onnx-standard",
+    )
+    assert set(package) == {"decoder", "vision_encoder", "embedding"}
+    assert "known official-weight numerical discrepancies" in caplog.text
+    vision = package["vision_encoder"]
+    pixels = next(value for value in vision.graph.inputs if value.name == "pixel_values")
+    assert pixels.dtype == ir.DataType.FLOAT
+    cast = next(
+        node for node in vision.graph if node.op_type == "Cast" and node.inputs[0] is pixels
+    )
+    assert cast.outputs[0].dtype == ir.DataType.BFLOAT16
+    for component, output in (
+        ("decoder", "logits"),
+        ("vision_encoder", "image_features"),
+        ("embedding", "inputs_embeds"),
+    ):
+        model = package[component]
+        assert next(value for value in model.graph.outputs if value.name == output).dtype == (
+            ir.DataType.BFLOAT16
         )
+        weights = [
+            value for value in model.graph.initializers.values() if value.const_value is None
+        ]
+        assert weights
+        assert all(value.dtype == ir.DataType.BFLOAT16 for value in weights)
 
 
 @pytest.mark.parametrize("config_dtype", [ir.DataType.FLOAT, ir.DataType.BFLOAT16])
 @pytest.mark.parametrize("ep", ["onnx-standard", "default", "cuda"])
-def test_bfloat16_vision_export_guard_uses_cast_weight_dtype(config_dtype, ep):
+def test_bfloat16_vision_export_caveat_uses_cast_weight_dtype(config_dtype, ep, caplog):
     config = _vl_config(dtype=config_dtype)
     module = Qwen4ExpVisionEncoderModel(config)
     _cast_module_dtype(module, ir.DataType.BFLOAT16)
@@ -1247,15 +1592,12 @@ def test_bfloat16_vision_export_guard_uses_cast_weight_dtype(config_dtype, ep):
     pixels = create_test_input(builder, "pixel_values", [4, 1536])
     grid = create_test_input(builder, "image_grid_thw", [1, 3], ir.DataType.INT64)
     with build_context(ep_registry.require(ep), ir.DataType.BFLOAT16):
-        if ep == "onnx-standard":
-            with pytest.raises(
-                ValueError, match=r"BF16 vision export.*official-weight vision parity"
-            ):
-                module(op, pixels, grid)
-        else:
-            features = module(op, pixels, grid)
-            assert features.producer() is not None
-            assert module.visual.patch_embed.weight.dtype == ir.DataType.BFLOAT16
+        features = module(op, pixels, grid)
+    assert features.producer() is not None
+    assert module.visual.patch_embed.weight.dtype == ir.DataType.BFLOAT16
+    assert ("known official-weight numerical discrepancies" in caplog.text) == (
+        ep == "onnx-standard"
+    )
 
 
 @pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16, ir.DataType.BFLOAT16])
@@ -1413,13 +1755,13 @@ def test_standard_moe_node_count_independent_of_expert_count():
         )
 
 
-def test_standard_nonzero_image_features_pipeline():
+def test_native_nonzero_image_features_pipeline():
     config = _vl_config(num_experts_per_tok=2)
     package = build_from_module(
         Qwen4ExpForConditionalGeneration(config),
         config,
         task="qwen4-exp-vision-language",
-        execution_provider="onnx-standard",
+        execution_provider="default",
     )
     rng = np.random.default_rng(93)
     for model in package.values():
@@ -1428,7 +1770,6 @@ def test_standard_nonzero_image_features_pipeline():
                 value.const_value = ir.tensor(
                     rng.normal(0, 0.02, [int(d) for d in value.shape]).astype(np.float32)
                 )
-        validate_standard_onnx(model)
         onnx.checker.check_model(ir.to_proto(model), full_check=True)
     vision = OnnxModelSession(package["vision_encoder"])
     embedding = OnnxModelSession(package["embedding"])
@@ -1466,11 +1807,14 @@ def test_standard_nonzero_image_features_pipeline():
         decoder.close()
 
 
+@pytest.mark.opset29
+@override_flags(experimental_opset29=True)
 def test_standard_rejects_custom_node_inserted_by_qdq_binding(monkeypatch):
     from mobius.integrations.transformers import _builder as transformers_builder
     from mobius.integrations.transformers import _config_resolver
 
     config = _fp8_config()
+    _require_standard_export_schemas(config.dtype)
     package = build_from_module(
         Qwen4ExpCausalLMModel(config),
         config,
@@ -1774,6 +2118,8 @@ def _independent_tile_major_qdq(weight: torch.Tensor, scales: torch.Tensor) -> t
 
 def _reduced_fp8_checkpoint(
     module: Qwen4ExpCausalLMModel,
+    *,
+    packed_experts: bool = True,
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
     torch.manual_seed(41)
     source: dict[str, torch.Tensor] = {}
@@ -1800,28 +2146,32 @@ def _reduced_fp8_checkpoint(
                     ("gate_proj", value[expert_index, :split]),
                     ("up_proj", value[expert_index, split:]),
                 ):
-                    quantized, scale = _quantize_blocks(projection)
                     weight_name = f"{prefix}experts.{expert_index}.{projection_name}.weight"
-                    source[weight_name] = quantized
-                    source[weight_name[: -len(".weight")] + ".weight_scale_inv"] = scale
                     row = 0 if projection_name == "gate_proj" else split
-                    reconstructed[
-                        expert_index,
-                        row : row + projection.shape[0],
-                    ] = _independent_dequantize_blocks(quantized, scale)
+                    if packed_experts:
+                        quantized, scale = _quantize_blocks(projection)
+                        source[weight_name] = quantized
+                        source[weight_name[: -len(".weight")] + ".weight_scale_inv"] = scale
+                        projection = _independent_dequantize_blocks(quantized, scale)
+                    else:
+                        source[weight_name] = projection.contiguous().clone()
+                    reconstructed[expert_index, row : row + projection.shape[0]] = projection
             dense_targets[target_name] = reconstructed
         elif target_name.endswith(".mlp.experts.down_proj"):
             prefix = source_name[: -len("experts.down_proj")]
             reconstructed = torch.empty_like(value)
             for expert_index in range(value.shape[0]):
-                quantized, scale = _quantize_blocks(value[expert_index])
                 weight_name = f"{prefix}experts.{expert_index}.down_proj.weight"
-                source[weight_name] = quantized
-                source[weight_name[: -len(".weight")] + ".weight_scale_inv"] = scale
-                reconstructed[expert_index] = _independent_dequantize_blocks(
-                    quantized,
-                    scale,
-                )
+                if packed_experts:
+                    quantized, scale = _quantize_blocks(value[expert_index])
+                    source[weight_name] = quantized
+                    source[weight_name[: -len(".weight")] + ".weight_scale_inv"] = scale
+                    reconstructed[expert_index] = _independent_dequantize_blocks(
+                        quantized, scale
+                    )
+                else:
+                    source[weight_name] = value[expert_index].clone()
+                    reconstructed[expert_index] = value[expert_index]
             dense_targets[target_name] = reconstructed
         elif ".mlp.experts." in target_name and target_name.endswith(".weight"):
             quantized, scale = _quantize_blocks(value)
@@ -1888,14 +2238,14 @@ def test_fp8_streaming_plan_prefers_composite_keys_and_classifies_sidecars():
     assert plan.report["excluded_tensors"]["visual"]["count"] == 1
 
 
-@pytest.mark.parametrize("ep", ["default", "onnx-standard"])
-def test_fp8_streaming_dense_fallback_matches_independent_reconstruction(tmp_path, ep):
+def test_fp8_streaming_dense_fallback_matches_independent_reconstruction(tmp_path):
+    ep = "default"
     config = _fp8_config()
     module = Qwen4ExpCausalLMModel(config)
     model = build_from_module(
         module, config, task="qwen4-exp-text-generation", execution_provider=ep
     )["model"]
-    source, dense_targets = _reduced_fp8_checkpoint(module)
+    source, dense_targets = _reduced_fp8_checkpoint(module, packed_experts=False)
     safetensors.torch.save_file(source, str(tmp_path / "model.safetensors"))
 
     report = stream_preprocessed_safetensors_to_model(
@@ -1930,7 +2280,7 @@ def test_fp8_streaming_dense_fallback_matches_independent_reconstruction(tmp_pat
     np.testing.assert_allclose(streamed, expected, rtol=1e-5, atol=1e-6)
     assert report["native_fp8"] is False
     assert report["output_weight_format"] == "dense"
-    assert report["scaled_fp8_tensors"] > 0
+    assert report["scaled_fp8_tensors"] == 0  # The routed expert sources are floating.
     assert report["scalar_scaled_fp8_tensors"] == config.split_ngram_parts
     assert report["checkpoint_scalar_scaled_fp8_tensors"] == config.split_ngram_parts
     assert report["mtp_exported"] is False
@@ -1941,6 +2291,7 @@ def test_fp8_streaming_dense_fallback_matches_independent_reconstruction(tmp_pat
     )
 
 
+@pytest.mark.opset29
 @pytest.mark.parametrize(
     ("dtype", "torch_dtype"),
     [
@@ -1948,19 +2299,22 @@ def test_fp8_streaming_dense_fallback_matches_independent_reconstruction(tmp_pat
         (ir.DataType.FLOAT, torch.float32),
     ],
 )
+@override_flags(experimental_opset29=True)
 def test_fp8_dense_fallback_reconstructs_bf16_before_output_cast(
     tmp_path,
     dtype,
     torch_dtype,
 ):
+    _require_standard_export_schemas(dtype)
     config = _fp8_config(dtype=dtype)
     module = Qwen4ExpCausalLMModel(config)
     model = build_from_module(
         module,
         config,
         task="qwen4-exp-text-generation",
+        execution_provider="onnx-standard",
     )["model"]
-    source, _dense_targets = _reduced_fp8_checkpoint(module)
+    source, _dense_targets = _reduced_fp8_checkpoint(module, packed_experts=False)
     safetensors.torch.save_file(source, str(tmp_path / "model.safetensors"))
 
     stream_preprocessed_safetensors_to_model(
@@ -2036,8 +2390,8 @@ def test_fp8_qdq_source_recipe_matches_all_dense_fallback_targets():
         np.testing.assert_array_equal(actual.numpy(), expected.numpy())
 
 
-@pytest.mark.parametrize("ep", ["default", "onnx-standard"])
-def test_fp8_qdq_preserves_storage_and_roundtrips_multishard(tmp_path, ep):
+def test_fp8_qdq_preserves_storage_and_roundtrips_multishard(tmp_path):
+    ep = "default"
     config = _fp8_config()
     module = Qwen4ExpCausalLMModel(config)
     package = build_from_module(
@@ -2046,7 +2400,7 @@ def test_fp8_qdq_preserves_storage_and_roundtrips_multishard(tmp_path, ep):
         task="qwen4-exp-text-generation",
         execution_provider=ep,
     )
-    source, _dense_targets = _reduced_fp8_checkpoint(module)
+    source, _dense_targets = _reduced_fp8_checkpoint(module, packed_experts=False)
     names = sorted(source)
     weight_map = {}
     for shard_index, shard_names in enumerate((names[::2], names[1::2]), start=1):
@@ -2085,8 +2439,10 @@ def test_fp8_qdq_preserves_storage_and_roundtrips_multishard(tmp_path, ep):
     assert all(
         model.graph.initializers[name].dtype == ir.DataType.BFLOAT16 for name in scale_names
     )
-    assert "model.layers.0.mlp.experts.gate_up_proj" not in model.graph.initializers
-    assert "model.layers.0.mlp.experts.down_proj" not in model.graph.initializers
+    for projection in ("gate_up_proj", "down_proj"):
+        bank = model.graph.initializers[f"model.layers.0.mlp.experts.{projection}"]
+        assert bank.dtype == ir.DataType.FLOAT
+        assert bank.const_value is not None
     assert not any(
         name.startswith("model.layers.")
         and ".ple.ple_embedding.ngram_embedding.shard_" in name
@@ -2298,6 +2654,7 @@ def test_bfloat16_fp8_qdq_reaches_only_declared_ort_capability_gap(tmp_path):
         session.close()
 
 
+@pytest.mark.opset29
 @pytest.mark.parametrize(
     ("dtype", "target_bytes"),
     [
@@ -2306,19 +2663,22 @@ def test_bfloat16_fp8_qdq_reaches_only_declared_ort_capability_gap(tmp_path):
         (ir.DataType.FLOAT, 4),
     ],
 )
+@override_flags(experimental_opset29=True)
 def test_fp8_qdq_reports_only_real_source_cast_overlap(
     tmp_path,
     dtype,
     target_bytes,
 ):
+    _require_standard_export_schemas(dtype)
     config = _fp8_config(dtype=dtype)
     module = Qwen4ExpCausalLMModel(config)
     model = build_from_module(
         module,
         config,
         task="qwen4-exp-text-generation",
+        execution_provider="onnx-standard",
     )["model"]
-    source, _dense_targets = _reduced_fp8_checkpoint(module)
+    source, _dense_targets = _reduced_fp8_checkpoint(module, packed_experts=False)
     safetensors.torch.save_file(source, str(tmp_path / "model.safetensors"))
 
     report = stream_qdq_safetensors_to_model(
@@ -2369,7 +2729,7 @@ def test_fp8_qdq_rejects_logical_shape_before_graph_mutation(tmp_path):
     assert _graph_mutation_snapshot(model) == snapshot_before
 
 
-def test_fp8_qdq_rejects_packed_expert_rows_before_graph_mutation(tmp_path):
+def test_fp8_qdq_rejects_packed_experts_before_graph_mutation(tmp_path):
     config = _fp8_config()
     module = Qwen4ExpCausalLMModel(config)
     model = build_from_module(
@@ -2378,25 +2738,10 @@ def test_fp8_qdq_rejects_packed_expert_rows_before_graph_mutation(tmp_path):
         task="qwen4-exp-text-generation",
     )["model"]
     source, _dense_targets = _reduced_fp8_checkpoint(module)
-    source_name = "model.language_model.layers.0.mlp.experts.0.gate_proj.weight"
-    original = source[source_name]
-    malformed = torch.cat(
-        [original, torch.zeros((1, original.shape[1]), dtype=original.dtype)],
-        dim=0,
-    )
-    source[source_name] = malformed
-    scale_name = source_name[: -len(".weight")] + ".weight_scale_inv"
-    source[scale_name] = torch.ones(
-        (
-            (malformed.shape[0] + 127) // 128,
-            (malformed.shape[1] + 127) // 128,
-        ),
-        dtype=torch.bfloat16,
-    )
     safetensors.torch.save_file(source, str(tmp_path / "model.safetensors"))
     snapshot_before = _graph_mutation_snapshot(model)
 
-    with pytest.raises(ValueError, match="source row sum"):
+    with pytest.raises(SparseMoEExportError, match=r"experts.*requires packed decoding"):
         stream_qdq_safetensors_to_model(
             model,
             str(tmp_path),
@@ -2414,7 +2759,7 @@ def test_fp8_qdq_rejects_changed_constant_before_graph_mutation(tmp_path):
         config,
         task="qwen4-exp-text-generation",
     )["model"]
-    source, _dense_targets = _reduced_fp8_checkpoint(module)
+    source, _dense_targets = _reduced_fp8_checkpoint(module, packed_experts=False)
     constant_name = "model.language_model.layers.0.ple.ple_embedding.layer_multipliers"
     source[constant_name] = source[constant_name] + 2
     safetensors.torch.save_file(source, str(tmp_path / "model.safetensors"))
@@ -2438,7 +2783,7 @@ def test_fp8_qdq_rejects_unclassified_source_before_graph_mutation(tmp_path):
         config,
         task="qwen4-exp-text-generation",
     )["model"]
-    source, _dense_targets = _reduced_fp8_checkpoint(module)
+    source, _dense_targets = _reduced_fp8_checkpoint(module, packed_experts=False)
     source["model.language_model.unclassified.weight"] = torch.ones(
         (1, 1),
         dtype=torch.bfloat16,
@@ -2464,7 +2809,7 @@ def test_fp8_dense_rejects_unclassified_source_before_graph_mutation(tmp_path):
         config,
         task="qwen4-exp-text-generation",
     )["model"]
-    source, _dense_targets = _reduced_fp8_checkpoint(module)
+    source, _dense_targets = _reduced_fp8_checkpoint(module, packed_experts=False)
     source["model.language_model.unclassified.weight"] = torch.ones(
         (1, 1),
         dtype=torch.bfloat16,
@@ -2677,9 +3022,15 @@ def _initial_states() -> dict[str, np.ndarray]:
     }
 
 
-@pytest.mark.parametrize("ep", ["default", "onnx-standard"])
-def test_random_weight_prefill_matches_token_by_token_decode(ep):
-    _config_value, _module, model = _build(_config(num_experts_per_tok=2), ep=ep)
+@pytest.mark.parametrize("direct_task", [False, True])
+def test_random_weight_prefill_matches_token_by_token_decode(direct_task):
+    config = _config(num_experts_per_tok=2)
+    if direct_task:
+        module = Qwen4ExpCausalLMModel(config)
+        with build_context(ep_registry.require("default")):
+            model = Qwen4ExpCausalLMTask().build(module, config)["model"]
+    else:
+        _config_value, _module, model = _build(config, ep="default")
     rng = np.random.default_rng(0)
     for value in model.graph.initializers.values():
         if value.const_value is None:
@@ -2736,13 +3087,14 @@ def test_random_weight_prefill_matches_token_by_token_decode(ep):
             np.testing.assert_allclose(outputs[name], full_outputs[name], rtol=1e-5, atol=1e-6)
 
 
-@pytest.mark.parametrize("ep", ["default", "onnx-standard"])
-def test_multimodal_decoder_matches_text_route_with_identical_positions(ep):
+def test_multimodal_decoder_matches_text_route_with_identical_positions():
+    ep = "default"
     text_config, _text_module, text_model = _build(_config(num_experts_per_tok=2), ep=ep)
     vl_config = _vl_config(num_experts_per_tok=2)
     vl_decoder = Qwen4ExpVLDecoderModel(vl_config)
     with build_context(ep_registry.require(ep), vl_config.dtype):
         vl_model = Qwen4ExpVisionLanguageTask._build_decoder(vl_decoder, vl_config)
+    optimize_model(vl_model, ep=ep, dtype=vl_config.dtype)
 
     rng = np.random.default_rng(7)
     values: dict[str, np.ndarray] = {}
@@ -2851,8 +3203,8 @@ def test_multimodal_decoder_matches_text_route_with_identical_positions(ep):
     assert text_config.hidden_size == vl_config.hidden_size
 
 
-@pytest.mark.parametrize("ep", ["default", "onnx-standard"])
-def test_left_padding_matches_unpadded_prefill_and_following_decode(ep):
+def test_left_padding_matches_unpadded_prefill_and_following_decode():
+    ep = "default"
     _config_value, _module, model = _build(_config(num_experts_per_tok=2), ep=ep)
     rng = np.random.default_rng(1)
     for value in model.graph.initializers.values():
@@ -3217,13 +3569,18 @@ def _assert_reduced_huggingface_states(outputs, cache, *, multimodal=False, tole
                 outputs[name], reference, tolerance=tolerance, err_msg=name
             )
     positions = outputs["present_position_ids"]
+    reference_positions = (
+        attention.indexer_position_ids
+        if hasattr(attention, "indexer_position_ids")
+        else cache.position_ids
+    )
     if multimodal:
-        np.testing.assert_array_equal(positions[1:], cache.position_ids.numpy(), strict=True)
+        np.testing.assert_array_equal(positions[1:], reference_positions.numpy(), strict=True)
         np.testing.assert_array_equal(
             positions[0], np.arange(positions.shape[-1], dtype=np.int64)[None], strict=True
         )
     else:
-        np.testing.assert_array_equal(positions, cache.position_ids[0].numpy(), strict=True)
+        np.testing.assert_array_equal(positions, reference_positions[0].numpy(), strict=True)
 
 
 @pytest.mark.integration

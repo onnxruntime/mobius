@@ -57,6 +57,7 @@ __all__ = [
     "OPSET_VERSION",
     "Sam2Config",
     "SegformerConfig",
+    "SparseMoEExportError",
     "SpeechToTextConfig",
     "VisionConfig",
     "VisionLanguageConfig",
@@ -137,6 +138,7 @@ from mobius._inspect import (
     inspect_components,
 )
 from mobius._model_package import ModelPackage
+from mobius._moe_policy import SparseMoEExportError
 from mobius._optimizations import optimize_model
 from mobius._registry import (
     ModelRegistration,

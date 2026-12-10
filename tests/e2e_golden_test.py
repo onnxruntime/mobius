@@ -471,12 +471,14 @@ def _discover_cases(
     for case in cases:
         marks: list[pytest.MarkDecorator] = []
         test_id = f"{case.task_type}/{case.case_id}"
+        if case.task_type == "lfm3-audio":
+            marks.append(pytest.mark.timeout(1800))
 
         if case.skip_reason:
             marks.append(pytest.mark.skip(reason=case.skip_reason))
         elif case.ci_skip_reason and _IN_CI:
             marks.append(pytest.mark.skip(reason=f"[CI] {case.ci_skip_reason}"))
-        elif not has_golden(case):
+        elif not has_golden(case) and case.task_type != "lfm3-audio":
             marks.append(
                 pytest.mark.skip(reason=(f"Golden file missing: {golden_path_for_case(case)}"))
             )
@@ -2371,11 +2373,16 @@ class TestL4CheckpointVerified:
     """
 
     @pytest.mark.parametrize("case", _L4_CASES)
-    def test_prefill_argmax_matches_golden(self, case: GoldenTestCase) -> None:
+    def test_prefill_argmax_matches_golden(self, case: GoldenTestCase, tmp_path) -> None:
         if case.task_type == "mesh-generation":
             from mobius._testing.gnm import assert_gnm_golden
 
             assert_gnm_golden(case, "L4")
+            return
+        if case.task_type == "lfm3-audio":
+            from tests._lfm3_audio_golden import run_lfm3_audio_l4
+
+            run_lfm3_audio_l4(tmp_path)
             return
         if case.task_type == "text-to-speech":
             pytest.skip(
@@ -2581,6 +2588,7 @@ def _run_causal_lm_generation(
             input_ids,
             max_new_tokens=max_new_tokens,
             eos_token_id=eos_token_id,
+            repetition_penalty=case.generation_params.get("repetition_penalty", 1.0),
         )
     finally:
         session.close()
@@ -3192,11 +3200,16 @@ class TestL5GenerationE2E:
     """
 
     @pytest.mark.parametrize("case", _L5_CASES)
-    def test_generation_matches_golden(self, case: GoldenTestCase) -> None:
+    def test_generation_matches_golden(self, case: GoldenTestCase, tmp_path) -> None:
         if case.task_type == "mesh-generation":
             from mobius._testing.gnm import assert_gnm_golden
 
             assert_gnm_golden(case, "L5")
+            return
+        if case.task_type == "lfm3-audio":
+            from tests._lfm3_audio_golden import run_lfm3_audio_l5
+
+            run_lfm3_audio_l5(tmp_path)
             return
         # --- Guard: skip unsupported task types ---
         if case.task_type not in _GENERATION_SUPPORTED_TASKS:

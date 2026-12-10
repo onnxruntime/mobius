@@ -32,6 +32,7 @@ import onnx_ir as ir
 
 from mobius._constants import OPSET_VERSION
 from mobius._flags import flags
+from mobius._moe_policy import unsupported_moe
 from mobius.functions._moe_utils import float32_parameters
 from mobius.functions.causal_conv import (
     causal_conv1d_with_state,
@@ -146,6 +147,11 @@ def _config_identity(config: MoEFunctionConfig | QMoEFunctionConfig) -> str:
     # Encode floats as exact strings, including +inf (the native default limit).
     # RFC8785 and strict JSON numbers intentionally cannot represent infinity.
     fields = dataclasses.asdict(config)
+    if isinstance(config, QMoEFunctionConfig):
+        # Do not reuse old specializations that decoded the entire bank.
+        fields["lowering"] = "selected-expert-qdq"
+        if config.fc1_bits == config.fc2_bits == 4:
+            del fields["fc1_bits"], fields["fc2_bits"]
     fields.update(
         zip(
             ("alpha", "beta", "limit"),
@@ -164,7 +170,7 @@ def _config_identity(config: MoEFunctionConfig | QMoEFunctionConfig) -> str:
     )
 
 
-def _register_moe_bodies(model: ir.Model) -> None:
+def _register_moe_bodies(model: ir.Model, *, qmoe_fallback: bool) -> None:
     if not flags.experimental_opset29:
         raise ValueError("MoE fallback requires experimental_opset29=True")
     if _core_opset_version(model.graph.opset_imports) != 29:
@@ -172,6 +178,7 @@ def _register_moe_bodies(model: ir.Model) -> None:
     specializations: dict[
         ir.OperatorIdentifier, tuple[MoEFunctionConfig | QMoEFunctionConfig, str]
     ] = {}
+    config: MoEFunctionConfig | QMoEFunctionConfig
     calls: list[tuple[ir.Node, str]] = []
     # Validate every target before any function construction.
     roots = [model.graph, *(fn.graph for fn in model.functions.values())]
@@ -189,14 +196,22 @@ def _register_moe_bodies(model: ir.Model) -> None:
             # Unknown user overloads are not native operator calls.
             if node.overload and source is None:
                 continue
+            if node.op_type == "QMoE" and not qmoe_fallback:
+                raise unsupported_moe(
+                    "QMoE requires selected-expert QDQ registration or a qualified native kernel."
+                )
             if _core_opset_version(root.opset_imports) != 29:
                 raise ValueError(
                     f"{node.op_type} fallback: containing function must use opset 29; "
                     "rebuild under experimental opset29"
                 )
-            config = (
-                validate_moe_call(node) if node.op_type == "MoE" else validate_qmoe_call(node)
-            )
+            if node.op_type == "MoE":
+                config = validate_moe_call(node)
+            else:
+                try:
+                    config = validate_qmoe_call(node)
+                except ValueError as exc:
+                    raise unsupported_moe(str(exc)) from exc
             identity = _config_identity(config)
             overload = "mobius_" + hashlib.sha256(identity.encode()).hexdigest()
             identifier = (_DOMAIN, node.op_type, overload)
@@ -248,7 +263,9 @@ def _register_moe_bodies(model: ir.Model) -> None:
             output.shape = x.shape.copy() if x.shape is not None else None
 
 
-def register_function_bodies(model: ir.Model, *, moe_fallback: bool = False) -> None:
+def register_function_bodies(
+    model: ir.Model, *, moe_fallback: bool = False, qmoe_fallback: bool = False
+) -> None:
     """Add standard-ONNX function bodies to *model* for all known ops.
 
     After calling this, :class:`onnx_ir.passes.common.InlinePass` can
@@ -269,18 +286,22 @@ def register_function_bodies(model: ir.Model, *, moe_fallback: bool = False) -> 
     With ``moe_fallback=True``, ``flags.experimental_opset29`` must be enabled
     and the model root must already use opset 29, even without native targets;
     rebuild existing opset-24 models rather than converting their imports.
-    Native MoE/QMoE calls receive
+    Native floating MoE calls receive
     configuration-specialized overloads and matching function bodies, without
     changing their inputs or attributes. Caller-owned or conflicting source
     and destination functions are rejected rather than overwritten.
+    With both options enabled, validated raw INT4 QMoE calls receive an
+    opset-29 QDQ body that gathers selected packed experts before dequantizing.
 
-    All MoE/QMoE targets are validated and all needed bodies are constructed
+    All MoE targets are validated and all needed bodies are constructed
     before changing their call overloads, output annotations, or registered
     functions. This target-specific guarantee does not cover subsequent failures
     in the ordinary function registry.
     """
+    if qmoe_fallback and not moe_fallback:
+        raise ValueError("qmoe_fallback requires moe_fallback")
     if moe_fallback:
-        _register_moe_bodies(model)
+        _register_moe_bodies(model, qmoe_fallback=qmoe_fallback)
     opset_version = _core_opset_version(model.graph.opset_imports)
     if opset_version is None:
         opset_version = OPSET_VERSION

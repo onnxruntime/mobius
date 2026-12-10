@@ -5,7 +5,7 @@
 
 JetMoE uses expert-routed Q and O projections with shared KV, called
 Mixture-of-Attention (MoA). Each of the top_k expert slots produces a
-separate Q by conditionally accumulating per-expert input_linear projections,
+separate Q using the selected expert's projection,
 then runs standard GQA attention, and applies the O projection from the same
 selected expert scaled by the routing gate.
 
@@ -23,16 +23,19 @@ import torch
 from onnxscript import OpBuilder, nn
 
 from mobius._configs import ArchitectureConfig
+from mobius._moe_policy import require_grouped_moe
 from mobius.components import (
     Embedding,
     Linear,
     MoELayer,
     RMSNorm,
+    apply_rotary_pos_emb,
     create_attention_bias,
+    grouped_linear,
     initialize_rope,
+    mix_expert_slots,
 )
 from mobius.components._attention import _apply_attention
-from mobius.components._rotary_embedding import apply_rotary_pos_emb
 from mobius.models.base import CausalLMModel
 
 if TYPE_CHECKING:
@@ -136,84 +139,40 @@ class _JetMoeAttention(nn.Module):
         Returns:
             tuple[ir.Value, tuple]: (output [bsz, seq, hidden], (present_key, present_value))
         """
-        # --- Step 1: Route tokens to top_k expert slots ---
-        # routing_weights: [bsz, seq, top_k]  (softmax-normalized)
-        # selected_experts: [bsz, seq, top_k]  (int64 expert indices)
-        routing_weights, selected_experts = self.router(op, hidden_states)
-
-        # --- Step 2: Precompute all expert Q projections ---
-        # q_e: [bsz, seq, q_size]  for each expert e
-        q_per_expert = [
-            self.q_proj_experts[e](op, hidden_states) for e in range(self.num_experts)
-        ]
-
-        # --- Step 3: Gather Q for each top_k slot via conditional accumulation ---
-        q_slots = []
-        for k in range(self.top_k):
-            k_scalar = op.Constant(value_int=k)
-            # sel_k: [bsz, seq]  — which expert index was selected for slot k
-            sel_k = op.Gather(selected_experts, k_scalar, axis=2)
-            # Accumulate weighted expert Qs: q_k[b,s] = q_{sel_k[b,s]}[b,s]
-            q_k = None
-            for e in range(self.num_experts):
-                e_id = op.Constant(value_int=e)
-                # match: [bsz, seq] bool  — tokens where slot k chose expert e
-                match = op.Equal(sel_k, e_id)
-                # mask_3d: [bsz, seq, 1] float  — for broadcasting over q_size
-                mask_3d = op.Unsqueeze(op.Cast(match, to=1), op.Constant(value_ints=[-1]))
-                weighted_q = op.Mul(q_per_expert[e], mask_3d)  # [bsz, seq, q_size]
-                q_k = weighted_q if q_k is None else op.Add(q_k, weighted_q)
-            # q_k: [bsz, seq, q_size] — Q for slot k
-            # Unsqueeze along slot dim for later Concat → [bsz, seq, 1, q_size]
-            q_slots.append(op.Unsqueeze(q_k, op.Constant(value_ints=[2])))
-
-        # --- Step 4: Stack Q slots, rearrange heads for ONNX GQA, and reshape ---
-        # Concat → [bsz, seq, top_k, q_size]  where q_size = num_kv_heads * head_dim
-        query_4d = op.Concat(*q_slots, axis=2)
-        # Expand to 5D: [bsz, seq, top_k, num_kv_heads, head_dim]
-        query_5d = op.Reshape(query_4d, [0, 0, self.top_k, self.num_kv_heads, self.head_dim])
-        # Transpose from [slot, kv_head] to [kv_head, slot] order.
-        # ONNX GQA groups Q heads in contiguous blocks of size top_k and maps each
-        # block to one KV head.  Without this transpose the grouping would be
-        # [q_s0_h0, q_s0_h1, q_s1_h0, q_s1_h1] → groups {h0,h1} and {h0,h1} (wrong),
-        # while HF JetMoE pairs Q[i] with K[i % num_kv_heads] via repeat().
-        # After transpose the order becomes [q_s0_h0, q_s1_h0, q_s0_h1, q_s1_h1]:
-        #   group 0 → K head 0 and group 1 → K head 1 (correct GQA pairing).
-        # [bsz, seq, top_k, num_kv_heads, head_dim] → [bsz, seq, num_kv_heads, top_k, head_dim]
-        query_5d = op.Transpose(query_5d, perm=[0, 1, 3, 2, 4])
-        # Flatten to [bsz, seq, num_q_heads * head_dim]
-        query_states = op.Reshape(query_5d, [0, 0, -1])
-
-        # --- Step 5: Shared KV projection ---
-        # kv: [bsz, seq, 2*q_size]
-        kv = self.kv_proj(op, hidden_states)
-        # Split into K and V: each [bsz, seq, q_size] = [bsz, seq, num_kv_heads * head_dim]
-        key_states, value_states = op.Split(kv, num_outputs=2, axis=-1, _outputs=2)
-
-        # --- Step 6: Apply RoPE to Q (num_q_heads) and K (num_kv_heads) ---
-        query_states = apply_rotary_pos_emb(
+        require_grouped_moe()
+        weights, selected = self.router(op, hidden_states)
+        ids = op.Reshape(selected, [-1, self.top_k])
+        batch_seq = op.Shape(hidden_states, end=2)
+        query = grouped_linear(
+            op, self.q_proj_experts, op.Reshape(hidden_states, [-1, self.hidden_size]), ids
+        )
+        # GQA expects the slots for each shared KV head to be contiguous.
+        query = op.Reshape(
+            query, op.Concat(batch_seq, [self.top_k, self.num_kv_heads, self.head_dim], axis=0)
+        )
+        query = op.Reshape(op.Transpose(query, perm=[0, 1, 3, 2, 4]), [0, 0, -1])
+        key, value = op.Split(
+            self.kv_proj(op, hidden_states), num_outputs=2, axis=-1, _outputs=2
+        )
+        query = apply_rotary_pos_emb(
             op,
-            query_states,
+            query,
             position_embeddings,
             num_heads=self.num_q_heads,
-            rotary_embedding_dim=self.head_dim,  # full head_dim used for RoPE
+            rotary_embedding_dim=self.head_dim,
         )
-        key_states = apply_rotary_pos_emb(
+        key = apply_rotary_pos_emb(
             op,
-            key_states,
+            key,
             position_embeddings,
             num_heads=self.num_kv_heads,
             rotary_embedding_dim=self.head_dim,
         )
-
-        # --- Step 7: Standard GQA attention ---
-        # attn_output: [bsz, seq, num_q_heads * head_dim]
-        # present_key/value: [bsz, num_kv_heads, total_seq, head_dim]
-        attn_output, present_key, present_value = _apply_attention(
+        attended, present_key, present_value = _apply_attention(
             op,
-            query_states,
-            key_states,
-            value_states,
+            query,
+            key,
+            value,
             attention_bias,
             past_key_value[0] if past_key_value is not None else None,
             past_key_value[1] if past_key_value is not None else None,
@@ -221,48 +180,12 @@ class _JetMoeAttention(nn.Module):
             num_key_value_heads=self.num_kv_heads,
             scale=self.scale,
         )
-
-        # --- Step 8: Reverse-transpose attn output back to [slot, kv_head] order ---
-        # [bsz, seq, num_q_heads * head_dim] → [bsz, seq, num_kv_heads, top_k, head_dim]
-        attn_out_5d = op.Reshape(
-            attn_output, [0, 0, self.num_kv_heads, self.top_k, self.head_dim]
-        )
-        # Transpose back from [kv_head, slot] to [slot, kv_head]:
-        # [bsz, seq, num_kv_heads, top_k, head_dim] → [bsz, seq, top_k, num_kv_heads, head_dim]
-        attn_out_5d = op.Transpose(attn_out_5d, perm=[0, 1, 3, 2, 4])
-        # Reshape to [bsz, seq, top_k, q_size] for per-slot O projection
-        attn_output_4d = op.Reshape(attn_out_5d, [0, 0, self.top_k, self.q_size])
-
-        # --- Step 9: Apply expert O projections with routing gate weighting ---
-        # For each slot k and expert e, accumulate: gate_k * (sel_k == e) * o_e(attn_k)
-        output = None
-        for k in range(self.top_k):
-            k_scalar = op.Constant(value_int=k)
-            # sel_k: [bsz, seq]  (expert index selected for slot k)
-            sel_k = op.Gather(selected_experts, k_scalar, axis=2)
-            # gate_k: [bsz, seq, 1]  (routing weight for slot k)
-            gate_k = op.Unsqueeze(
-                op.Gather(routing_weights, k_scalar, axis=2),
-                op.Constant(value_ints=[-1]),
-            )
-            # attn_k: [bsz, seq, q_size]  (attention output for slot k)
-            attn_k = op.Gather(attn_output_4d, k_scalar, axis=2)
-
-            for e in range(self.num_experts):
-                e_id = op.Constant(value_int=e)
-                # match_3d: [bsz, seq, 1]  (1 where slot k chose expert e)
-                match_3d = op.Unsqueeze(
-                    op.Cast(op.Equal(sel_k, e_id), to=1),
-                    op.Constant(value_ints=[-1]),
-                )
-                # o_e: [bsz, seq, hidden]
-                o_e = self.o_proj_experts[e](op, attn_k)
-                contribution = op.Mul(op.Mul(gate_k, match_3d), o_e)
-                output = contribution if output is None else op.Add(output, contribution)
-
-        # Add shared output bias: [hidden] broadcasts over [bsz, seq, hidden]
-        output = op.Add(output, self.bias)
-        return output, (present_key, present_value)
+        attended = op.Reshape(attended, [0, 0, self.num_kv_heads, self.top_k, self.head_dim])
+        rows = op.Reshape(op.Transpose(attended, perm=[0, 1, 3, 2, 4]), [-1, self.q_size])
+        slots = grouped_linear(op, self.o_proj_experts, rows, op.Reshape(ids, [-1, 1]))
+        slots = op.Reshape(slots, [-1, self.top_k, self.hidden_size])
+        output = mix_expert_slots(op, slots, weights, hidden_states, self.top_k)
+        return op.Add(output, self.bias), (present_key, present_value)
 
 
 class _JetMoeMLP(nn.Module):

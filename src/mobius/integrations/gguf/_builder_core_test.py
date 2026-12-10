@@ -14,10 +14,15 @@ from typing import ClassVar
 from unittest import mock
 
 import numpy as np
+import onnx
 import onnx_ir as ir
 import onnxruntime as ort
 import pytest
 
+from mobius._flags import override_flags
+from mobius._moe_policy import SparseMoEExportError
+from mobius.functions._lowering_test_utils import expand_grouped_matmul
+from mobius.functions.causal_conv import causal_conv_nd_with_state
 from mobius.integrations.gguf._builder_test_utils import (
     _run_gather_block_quantized,
     _symlink_or_skip,
@@ -55,6 +60,46 @@ from mobius.integrations.gguf._builder_test_utils import (
 from mobius.integrations.gguf._builder_test_utils import (
     q8_0_projection_q4_head_gguf as q8_0_projection_q4_head_gguf,
 )
+
+
+def _build_grouped_gguf(path: Path, **kwargs):
+    """Qualify floating experts, then expand a test copy for opset-24 ORT."""
+    from mobius.integrations.gguf import build_from_gguf
+
+    if not onnx.defs.has("GroupedMatMul", 29):
+        pytest.skip("Requires the opset-29 GroupedMatMul schema")
+    kwargs.setdefault("keep_quantized", False)
+    with override_flags(experimental_opset29=True):
+        package = build_from_gguf(path, execution_provider="onnx-standard", **kwargs)
+    assert any(node.op_type == "GroupedMatMul" for node in package["model"].graph)
+    model = package["model"].clone()
+    for node in model.graph:
+        if (node.domain, node.op_type) != ("", "CausalConvWithState"):
+            continue
+        weight = node.inputs[1]
+        assert weight is not None and weight.shape is not None
+        channels, _, kernel_size = weight.shape
+        function = causal_conv_nd_with_state(
+            channels=int(channels),
+            kernel_size=int(kernel_size),
+            activation="none",
+            opset_version=29,
+        )
+        function.domain = "test.gguf"
+        function.overload = str(channels)
+        model.functions[function.identifier()] = function
+        model.graph.opset_imports[function.domain] = 1
+        node.domain = function.domain
+        node.overload = function.overload
+        if node.inputs[2] is None:
+            bias = ir.Value(
+                name=f"{node.name}.bias",
+                const_value=ir.Tensor(np.zeros(int(channels), dtype=np.float32)),
+            )
+            model.graph.initializers[bias.name] = bias
+            node.replace_input_with(2, bias)
+    package["model"] = expand_grouped_matmul(model)
+    return package
 
 
 @pytest.mark.parametrize("architecture", ["llama", "qwen2", "lfm2", "qwen35moe"])
@@ -1162,33 +1207,6 @@ class TestBuildQuantizedGguf:
             is not None
         )
 
-    def test_decoder_backed_qtype_warns_and_persists_lossy_report(
-        self, q5_1_gguf: Path, tmp_path: Path, caplog
-    ) -> None:
-        """A Q5_1 source stays packed but is reported as lossy target quantization."""
-        from mobius._model_package import ModelPackage
-        from mobius.integrations.gguf import QuantizationDisposition, build_from_gguf
-
-        output_dir = tmp_path / "saved_q5_1"
-        with caplog.at_level("WARNING"):
-            package = build_from_gguf(q5_1_gguf)
-        assert caplog.text.count("GGUF QUANTIZATION FIDELITY WARNING") == 1
-        assert "Q5_1: 7 tensor(s)" in caplog.text
-        assert "Losslessly preserved/repacked qtypes in this artifact: none" in caplog.text
-        report = package.gguf_quantization_report
-        assert report.target_storage_format == "INT4 affine block-32"
-        assert report.storage_quantized is True
-        assert report.source_fidelity is False
-        assert {
-            record.disposition for record in report.tensor_records if record.qtype == "Q5_1"
-        } == {QuantizationDisposition.LOSSY_REQUANTIZE}
-        assert any(node.op_type == "MatMulNBits" for node in package["model"].graph)
-        package.save(str(output_dir), progress_bar=False)
-        reloaded = ModelPackage.load(str(output_dir))
-        assert (output_dir / "quantization_report.json").is_file()
-        assert reloaded.gguf_quantization_report == report
-        assert any(node.op_type == "MatMulNBits" for node in reloaded["model"].graph)
-
     def test_dequantize_reports_float_without_quantized_claim(self, q5_1_gguf: Path) -> None:
         from mobius.integrations.gguf import QuantizationDisposition, build_from_gguf
 
@@ -1201,45 +1219,6 @@ class TestBuildQuantizedGguf:
             record.disposition for record in report.tensor_records if record.qtype == "Q5_1"
         } == {QuantizationDisposition.DEQUANTIZED_FLOAT}
         assert all(node.op_type != "MatMulNBits" for node in package["model"].graph)
-
-    def test_mixed_k_quant_census_warns_once_and_remains_packed(
-        self, tmp_path: Path, caplog
-    ) -> None:
-        from mobius.integrations.gguf import QuantizationDisposition, build_from_gguf
-
-        path = tmp_path / "mixed.gguf"
-        _write_quantized_gguf(
-            path,
-            hidden_size=256,
-            intermediate_size=256,
-            vocab_size=256,
-            num_heads=8,
-            num_kv_heads=2,
-            projection_quantization="q4_k",
-            value_projection_quantization="q6_k",
-            embedding_quantization="q5_k",
-            output_quantization="q4_0",
-        )
-        with caplog.at_level("WARNING"):
-            package = build_from_gguf(path)
-        report = package.gguf_quantization_report
-        assert caplog.text.count("GGUF QUANTIZATION FIDELITY WARNING") == 1
-        assert all(name in caplog.text for name in ("Q4_K:", "Q5_K:", "Q6_K:"))
-        assert "Losslessly preserved/repacked qtypes in this artifact: Q4_0:" in caplog.text
-        assert report.converted_from == "Q4_K_M-like mixed GGUF"
-        assert {
-            record.qtype
-            for record in report.tensor_records
-            if record.disposition is QuantizationDisposition.LOSSY_REQUANTIZE
-        } == {"Q4_K", "Q5_K", "Q6_K"}
-        assert report.storage_quantized is True
-        packed = [
-            initializer
-            for model in package.values()
-            for initializer in model.graph.initializers.values()
-            if initializer.dtype == ir.DataType.UINT8
-        ]
-        assert packed
 
     def test_float_only_default_uses_float_path(self, float_only_gguf: Path):
         """F32/BF16-only GGUFs do not fail when preservation is the default."""
@@ -1404,6 +1383,10 @@ class TestBuildQuantizedGguf:
             lambda *_args, **_kwargs: pytest.fail("graph construction must not run"),
         )
 
+        if architecture != "dream":
+            with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
+                build_from_gguf(path)
+            return
         with pytest.raises(
             ValueError,
             match=rf"Quantization-preserving import of fused QKV.*{architecture}",
@@ -1416,6 +1399,7 @@ class TestBuildQuantizedGguf:
         ("projection_quantization", "keep_quantized"),
         [("f32", True), ("q4_0", False)],
     )
+    @pytest.mark.opset29
     def test_float_diffusion_fused_qkv_still_builds_and_runs(
         self,
         architecture: str,
@@ -1442,7 +1426,15 @@ class TestBuildQuantizedGguf:
                 fused_qkv_float=projection_quantization == "f32",
             )
 
-        package = build_from_gguf(path, keep_quantized=keep_quantized)
+        if architecture != "dream" and projection_quantization != "f32":
+            with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
+                _build_grouped_gguf(path, keep_quantized=keep_quantized)
+            return
+        package = (
+            build_from_gguf(path, keep_quantized=keep_quantized)
+            if architecture == "dream"
+            else _build_grouped_gguf(path)
+        )
         model = package["model"]
         assert "MatMulNBits" not in {node.op_type for node in model.graph}
         output_dir = tmp_path / f"{architecture}-fused-{projection_quantization}-onnx"
@@ -1461,6 +1453,7 @@ class TestBuildQuantizedGguf:
         "architecture", ["olmoe", "phimoe", "qwen2moe", "qwen3moe", "granitemoe"]
     )
     @pytest.mark.parametrize("projection_quantization", ["f32", "q4_0"])
+    @pytest.mark.opset29
     def test_moe_cohort_builds_complete_graphs(
         self,
         architecture: str,
@@ -1472,7 +1465,11 @@ class TestBuildQuantizedGguf:
 
         path = tmp_path / f"{architecture}-{projection_quantization}.gguf"
         _write_moe_gguf(path, architecture, projection_quantization)
-        package = build_from_gguf(path)
+        if projection_quantization != "f32":
+            with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
+                build_from_gguf(path)
+            return
+        package = _build_grouped_gguf(path)
         model = package["model"]
         initializer_names = set(model.graph.initializers)
 
@@ -1519,6 +1516,7 @@ class TestBuildQuantizedGguf:
 
     @pytest.mark.parametrize("architecture", ["bailingmoe", "deepseek", "dots1"])
     @pytest.mark.parametrize("projection_quantization", ["f32", "q4_0"])
+    @pytest.mark.opset29
     def test_promoted_shared_swiglu_moe_builds_and_runs(
         self,
         architecture: str,
@@ -1530,7 +1528,11 @@ class TestBuildQuantizedGguf:
 
         path = tmp_path / f"{architecture}-{projection_quantization}.gguf"
         _write_moe_gguf(path, architecture, projection_quantization)
-        package = build_from_gguf(path)
+        if projection_quantization != "f32":
+            with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
+                build_from_gguf(path)
+            return
+        package = _build_grouped_gguf(path)
         model = package["model"]
         names = set(model.graph.initializers)
 
@@ -1572,6 +1574,7 @@ class TestBuildQuantizedGguf:
 
     @pytest.mark.parametrize("architecture", ["bailingmoe", "deepseek", "dots1"])
     @pytest.mark.parametrize("projection_quantization", ["f32", "q4_0"])
+    @pytest.mark.opset29
     def test_promoted_moe_fused_biased_qkv_builds_and_runs(
         self,
         architecture: str,
@@ -1592,7 +1595,11 @@ class TestBuildQuantizedGguf:
             projection_quantization,
             phi_fused_qkv=True,
         )
-        package = build_from_gguf(path)
+        if projection_quantization != "f32":
+            with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
+                build_from_gguf(path)
+            return
+        package = _build_grouped_gguf(path)
         model = package["model"]
         names = set(model.graph.initializers)
         source = GGUFModel(path)
@@ -1655,7 +1662,7 @@ class TestBuildQuantizedGguf:
         ("quantize_embedding", "quantize_output"),
         [(True, True), (False, False)],
     )
-    def test_deepseek_quantization_flags_match_serialized_tensors(
+    def test_deepseek_packed_experts_reject_regardless_of_head_storage(
         self,
         quantize_embedding: bool,
         quantize_output: bool,
@@ -1671,12 +1678,10 @@ class TestBuildQuantizedGguf:
             quantize_tied_embedding=quantize_embedding,
             output_quantization="q4_0" if quantize_output else "f32",
         )
-        package = build_from_gguf(path)
-        names = set(package["model"].graph.initializers)
-        assert ("model.embed_tokens.scales" in names) is quantize_embedding
-        assert ("lm_head.scales" in names) is quantize_output
+        with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
+            build_from_gguf(path)
 
-    def test_deepseek_tied_quantized_head_reuses_embedding_storage(
+    def test_deepseek_tied_quantized_head_does_not_enable_packed_expert_fallback(
         self, tmp_path: Path
     ) -> None:
         from mobius.integrations.gguf import build_from_gguf
@@ -1689,14 +1694,12 @@ class TestBuildQuantizedGguf:
             quantize_tied_embedding=True,
             include_output=False,
         )
-        package = build_from_gguf(path)
-        model = package["model"]
-        assert model.graph.initializers["model.embed_tokens.qweight"].const_value is not None
-        assert not any(name.startswith("lm_head.") for name in model.graph.initializers)
-        package.save(tmp_path / "onnx", progress_bar=False)
+        with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
+            build_from_gguf(path)
 
     @pytest.mark.parametrize("architecture", ["llada-moe", "rnd1"])
     @pytest.mark.parametrize("projection_quantization", ["f32", "q4_0"])
+    @pytest.mark.opset29
     def test_diffusion_moe_cohort_builds_and_runs_masked_forward(
         self,
         architecture: str,
@@ -1707,7 +1710,11 @@ class TestBuildQuantizedGguf:
 
         path = tmp_path / f"{architecture}-{projection_quantization}.gguf"
         _write_moe_gguf(path, architecture, projection_quantization)
-        package = build_from_gguf(path)
+        if projection_quantization != "f32":
+            with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
+                build_from_gguf(path)
+            return
+        package = _build_grouped_gguf(path)
         model = package["model"]
         op_types = {node.op_type for node in model.graph}
         assert ("MatMulNBits" in op_types) is (projection_quantization == "q4_0")
@@ -1734,6 +1741,7 @@ class TestBuildQuantizedGguf:
         np.testing.assert_array_equal(first_proposal, second_proposal)
 
     @pytest.mark.parametrize("projection_quantization", ["f32", "q4_0"])
+    @pytest.mark.opset29
     def test_granitemoe_qk_rows_are_reverse_permuted_by_value(
         self, projection_quantization: str, tmp_path: Path
     ) -> None:
@@ -1747,7 +1755,11 @@ class TestBuildQuantizedGguf:
         path = tmp_path / f"granitemoe-qk-{projection_quantization}.gguf"
         _write_moe_gguf(path, "granitemoe", projection_quantization)
         source = GGUFModel(path)
-        model = build_from_gguf(path)["model"]
+        if projection_quantization != "f32":
+            with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
+                build_from_gguf(path)
+            return
+        model = _build_grouped_gguf(path)["model"]
 
         raw_tensors = {
             name: (raw, qtype, tuple(int(dim) for dim in shape))
@@ -1796,6 +1808,7 @@ class TestBuildQuantizedGguf:
         assert not any(name.startswith("lm_head.") for name in names)
 
     @pytest.mark.parametrize("projection_quantization", ["f32", "q4_0"])
+    @pytest.mark.opset29
     def test_phimoe_fused_qkv_is_split_without_loss(
         self, projection_quantization: str, tmp_path: Path
     ) -> None:
@@ -1808,7 +1821,11 @@ class TestBuildQuantizedGguf:
             projection_quantization,
             phi_fused_qkv=True,
         )
-        model = build_from_gguf(path)["model"]
+        if projection_quantization != "f32":
+            with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
+                build_from_gguf(path)
+            return
+        model = _build_grouped_gguf(path)["model"]
         names = set(model.graph.initializers)
         for projection in ("q_proj", "k_proj", "v_proj"):
             assert any(
@@ -1846,12 +1863,10 @@ class TestBuildQuantizedGguf:
                 offset = end
 
     @pytest.mark.parametrize("output_quantization", ["f32", "q4_0"])
-    def test_phimoe_output_head_honors_storage_and_values(
+    def test_phimoe_packed_experts_reject_regardless_of_output_storage(
         self, output_quantization: str, tmp_path: Path
     ) -> None:
         from mobius.integrations.gguf import build_from_gguf
-        from mobius.integrations.gguf._reader import GGUFModel
-        from mobius.integrations.gguf._repacker import repack_gguf_tensor
 
         path = tmp_path / f"phimoe-output-{output_quantization}.gguf"
         _write_moe_gguf(
@@ -1860,38 +1875,11 @@ class TestBuildQuantizedGguf:
             "q4_0",
             output_quantization=output_quantization,
         )
-        source = GGUFModel(path)
-        package = build_from_gguf(path, keep_quantized=True)
-        model = package["model"]
-        raw, qtype, shape = next(
-            (raw, qtype, shape)
-            for name, raw, qtype, shape in source.tensor_items_raw()
-            if name == "output.weight"
-        )
-
-        if output_quantization == "q4_0":
-            assert package.config.quantization is not None
-            assert package.config.quantization.quantize_lm_head
-            repacked = repack_gguf_tensor(raw, qtype.value, shape)
-            np.testing.assert_array_equal(
-                model.graph.initializers["lm_head.weight"].const_value.numpy(),
-                repacked.weight,
-            )
-            np.testing.assert_array_equal(
-                model.graph.initializers["lm_head.scales"].const_value.numpy(),
-                repacked.scales,
-            )
-        else:
-            assert package.config.quantization is not None
-            assert not package.config.quantization.quantize_lm_head
-            assert "lm_head.scales" not in model.graph.initializers
-            np.testing.assert_array_equal(
-                model.graph.initializers["lm_head.weight_t"].const_value.numpy(),
-                source.get_tensor("output.weight").T,
-            )
+        with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
+            build_from_gguf(path, keep_quantized=True)
 
     @pytest.mark.parametrize("architecture", ["qwen3moe", "granitemoe"])
-    def test_tied_quantized_embedding_is_shared_with_output_head(
+    def test_tied_quantized_embedding_does_not_enable_packed_expert_fallback(
         self, architecture: str, tmp_path: Path
     ) -> None:
         from mobius.integrations.gguf import build_from_gguf
@@ -1903,31 +1891,8 @@ class TestBuildQuantizedGguf:
             "q4_0",
             quantize_tied_embedding=True,
         )
-        package = build_from_gguf(path)
-        model = package["model"]
-        op_types = [node.op_type for node in model.graph]
-        assert op_types.count("GatherBlockQuantized") == 1
-        assert "MatMulNBits" in op_types
-        assert "model.embed_tokens.qweight" in model.graph.initializers
-        assert not any(name.startswith("lm_head.") for name in model.graph.initializers)
-        output_dir = tmp_path / f"{architecture}-tied-q4-onnx"
-        package.save(output_dir, progress_bar=False)
-        session = ort.InferenceSession(
-            str(output_dir / "model.onnx"),
-            providers=["CPUExecutionProvider"],
-        )
-        logits = session.run(
-            ["logits"],
-            {
-                "input_ids": np.array([[1, 2]], dtype=np.int64),
-                "attention_mask": np.ones((1, 2), dtype=np.int64),
-                "position_ids": np.array([[0, 1]], dtype=np.int64),
-                "past_key_values.0.key": np.empty((1, 2, 0, 16), dtype=np.float32),
-                "past_key_values.0.value": np.empty((1, 2, 0, 16), dtype=np.float32),
-            },
-        )[0]
-        assert logits.shape == (1, 2, 256)
-        assert np.isfinite(logits).all()
+        with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
+            build_from_gguf(path)
 
     @pytest.mark.parametrize("suffix", ["scale", "input_scale"])
     def test_qwen3moe_auxiliary_expert_scales_are_rejected_before_build(
@@ -1965,12 +1930,12 @@ class TestBuildQuantizedGguf:
         with pytest.raises(ValueError, match=r"expected shape \(4,\), got \(3,\)"):
             build_from_gguf(path)
 
+    @pytest.mark.opset29
     def test_qwen3moe_optional_expert_scales_may_be_absent(self, tmp_path: Path) -> None:
-        from mobius.integrations.gguf import build_from_gguf
 
         path = tmp_path / "qwen3moe-no-scale.gguf"
-        _write_moe_gguf(path, "qwen3moe", "q4_0")
-        assert build_from_gguf(path)["model"].graph.num_nodes() > 0
+        _write_moe_gguf(path, "qwen3moe", "f32")
+        assert _build_grouped_gguf(path)["model"].graph.num_nodes() > 0
 
     def test_q4_0_matmulnbits_has_explicit_zero_points(self, q4_0_gguf: Path):
         """GGUF Q4_0 projections explicitly encode zp=8 instead of EP defaults."""
@@ -2022,23 +1987,6 @@ class TestBuildQuantizedGguf:
         imports = {opset.domain: opset.version for opset in proto.opset_import}
         assert imports["pkg.nxrt"] == 1
 
-    def test_mixed_native_quantization_reports_lossy_affine_normalization(
-        self, mixed_native_q5_q8_gguf: Path, caplog
-    ):
-        """Native IQ bytes coexist with explicitly reported Q5/Q8 normalization."""
-        from mobius.integrations.gguf import QuantizationDisposition, build_from_gguf
-
-        with caplog.at_level("WARNING"):
-            package = build_from_gguf(mixed_native_q5_q8_gguf, keep_quantized=True)
-        report = package.gguf_quantization_report
-        assert caplog.text.count("GGUF QUANTIZATION FIDELITY WARNING") == 1
-        assert {
-            record.qtype
-            for record in report.tensor_records
-            if record.disposition is QuantizationDisposition.LOSSY_REQUANTIZE
-        } == {"Q5_1", "Q8_0"}
-        assert "native GGUF block storage" in report.target_storage_format
-
     def test_quantized_embedding_uses_gatherblockquantized(self, q4_0_embedding_gguf: Path):
         """A quantized GGUF embedding remains packed in the ONNX graph."""
         import onnx_ir as ir
@@ -2077,26 +2025,6 @@ class TestBuildQuantizedGguf:
         wrong = _run_gather_block_quantized(tmp_path, zero_point=0x00).astype(np.float32)
         assert not np.allclose(wrong, expected)
 
-    def test_native_projection_abi_embedding_is_lossily_normalized(
-        self, iq4_nl_embedding_gguf: Path, caplog
-    ) -> None:
-        from mobius.integrations.gguf import QuantizationDisposition, build_from_gguf
-
-        with caplog.at_level("WARNING"):
-            package = build_from_gguf(iq4_nl_embedding_gguf)
-        report = package.gguf_quantization_report
-        assert "IQ4_NL:" in caplog.text
-        assert any(
-            record.qtype == "IQ4_NL"
-            and record.disposition is QuantizationDisposition.LOSSY_REQUANTIZE
-            for record in report.tensor_records
-        )
-        assert any(node.op_type == "GatherBlockQuantized" for node in package["model"].graph)
-
-        model = build_from_gguf(iq4_nl_embedding_gguf, keep_quantized=False)["model"]
-        assert all(node.op_type != "GatherBlockQuantized" for node in model.graph)
-        assert "model.embed_tokens.weight" in model.graph.initializers
-
     def test_tied_quantized_embedding_drives_matmulnbits_head(
         self, q4_0_tied_embedding_gguf: Path
     ):
@@ -2110,68 +2038,6 @@ class TestBuildQuantizedGguf:
         assert "model.embed_tokens.qweight" in model.graph.initializers
         assert "model.embed_tokens.zero_points" in model.graph.initializers
         assert not any(name.startswith("lm_head.") for name in model.graph.initializers)
-
-    def test_untied_head_with_incompatible_affine_target_is_reported(
-        self, q4_0_embedding_q8_head_gguf: Path, caplog
-    ):
-        """An untied Q8 head is visibly requantized to the graph's Q4 layout."""
-        from mobius.integrations.gguf import QuantizationDisposition, build_from_gguf
-
-        with caplog.at_level("WARNING"):
-            package = build_from_gguf(q4_0_embedding_q8_head_gguf, keep_quantized=True)
-        assert "Q8_0: 1 tensor(s)" in caplog.text
-        assert any(
-            record.name == "output.weight"
-            and record.disposition is QuantizationDisposition.LOSSY_REQUANTIZE
-            for record in package.gguf_quantization_report.tensor_records
-        )
-
-    def test_mixed_affine_targets_select_supported_int4_normalization(
-        self, q8_0_projection_q4_head_gguf: Path, caplog
-    ):
-        """Mixed affine targets normalize to the supported INT4 target."""
-        from mobius.integrations.gguf import build_from_gguf
-
-        with caplog.at_level("WARNING"):
-            package = build_from_gguf(q8_0_projection_q4_head_gguf, keep_quantized=True)
-        assert package.gguf_quantization_report.target_storage_format == (
-            "INT4 affine block-32"
-        )
-        assert "Q8_0:" in caplog.text
-
-    def test_quantized_source_float_output_head_dequantizes_consistently(
-        self, tmp_path: Path
-    ) -> None:
-        from mobius.integrations.gguf import QuantizationDisposition, build_from_gguf
-
-        path = tmp_path / "olmo2-q6-output.gguf"
-        _write_quantized_gguf(
-            path,
-            architecture="olmo2",
-            hidden_size=256,
-            intermediate_size=256,
-            vocab_size=256,
-            num_heads=8,
-            num_kv_heads=2,
-            projection_quantization="q4_k",
-            output_quantization="q6_k",
-        )
-
-        package = build_from_gguf(path, keep_quantized=True)
-        report_record = next(
-            record
-            for record in package.gguf_quantization_report.tensor_records
-            if record.name == "output.weight"
-        )
-        assert report_record.disposition is QuantizationDisposition.DEQUANTIZED_FLOAT
-        assert report_record.target_storage == "float"
-        head_initializers = [
-            value
-            for name, value in package["model"].graph.initializers.items()
-            if name.startswith("lm_head.weight")
-        ]
-        assert len(head_initializers) == 1
-        assert head_initializers[0].dtype == ir.DataType.FLOAT
 
     @pytest.mark.parametrize(
         ("native_2bit", "expected_bits"),
@@ -2427,7 +2293,7 @@ class TestBuildQuantizedGguf:
 
         assert not _can_quantize_embedding(model, "llama", bits=4, block_size=128)
 
-    def test_decoder_backed_embedding_uses_affine_gather_target(self, monkeypatch):
+    def test_decoder_backed_embedding_cannot_requantize_to_affine_gather(self, monkeypatch):
         from gguf import GGMLQuantizationType
 
         from mobius.integrations.gguf import _tencent_q1_0
@@ -2444,7 +2310,7 @@ class TestBuildQuantizedGguf:
             reader_tensors=lambda: [tensor],
         )
 
-        assert _can_quantize_embedding(model, "llama", bits=4, block_size=32)
+        assert not _can_quantize_embedding(model, "llama", bits=4, block_size=32)
 
     def test_decoder_backed_output_head_is_not_claimed_as_preserved(self):
         from mobius.integrations.gguf._builder import _can_quantize_lm_head
@@ -2488,23 +2354,6 @@ class TestBuildQuantizedGguf:
             _MixedModel(), "llama", preserve_quantization=True
         )
 
-    def test_decoder_backed_qtype_selects_explicit_requantization_target(self):
-        """A decoder-backed qtype takes the declared 4-bit requantization route."""
-        from gguf import GGMLQuantizationType
-
-        from mobius.integrations.gguf._builder import _detect_quant_params
-
-        class _UnsupportedModel:
-            def tensor_items_raw(self):
-                yield (
-                    "blk.0.ffn_down.weight",
-                    np.empty(0, dtype=np.uint8),
-                    GGMLQuantizationType.Q5_K,
-                    (64, 128),
-                )
-
-        assert _detect_quant_params(_UnsupportedModel(), "llama") == (4, 32, False)
-
     def test_qtype_without_decoder_or_kernel_is_rejected_actionably(self):
         import enum
 
@@ -2524,7 +2373,7 @@ class TestBuildQuantizedGguf:
 
         with pytest.raises(
             ValueError,
-            match=r"Q2_0: gguf-py ships no Python dequantizer.*Re-quantize",
+            match=r"Q2_0: gguf-py ships no Python dequantizer.*MOBIUS_EXPERIMENTAL_OPSET29",
         ):
             _detect_quant_params(_Q20Model(), "llama")
 

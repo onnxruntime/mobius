@@ -45,6 +45,7 @@ __all__ = [
     "FCMLP",
     "FusedGateUpMLP",
     "GatedDeltaNet",
+    "OriginalDecayGatedDeltaNet",
     "GatedMLP",
     "GatedRMSNorm",
     "KimiDeltaAttention",
@@ -102,6 +103,12 @@ __all__ = [
     "Cosmos3EdgeMultiModalProjector",
     "MobileNetV5Encoder",
     "MoELayer",
+    "GroupedGatedSharedMoELayer",
+    "GroupedMoELayer",
+    "GroupedUngatedSharedMoELayer",
+    "grouped_expert_slots",
+    "grouped_linear",
+    "mix_expert_slots",
     "OffsetRMSNorm",
     "PatchEmbed",
     "PatchEmbedding",
@@ -153,6 +160,7 @@ __all__ = [
     "YouTuVLProjector",
     "YouTuVLVisionEncoder",
     "apply_rms_norm",
+    "ProportionalRope",
     "apply_rotary_pos_emb",
     "build_packed_token_offset",
     "create_attention_bias",
@@ -263,7 +271,7 @@ from mobius.components._fixed_siglip_sidecar import (
     FixedResolutionSiglipMLPSidecar,
     map_fixed_siglip_sidecar_weight,
 )
-from mobius.components._gated_deltanet import GatedDeltaNet
+from mobius.components._gated_deltanet import GatedDeltaNet, OriginalDecayGatedDeltaNet
 from mobius.components._gemma3n_audio import Gemma3nAudioEncoder
 from mobius.components._gemma3n_embedder import Gemma3nMultimodalEmbedder
 from mobius.components._gemma4_audio import ClippableLinear
@@ -303,11 +311,17 @@ from mobius.components._mimo_minimax_vision import (
 from mobius.components._mlp import FCMLP, MLP, FusedGateUpMLP, GatedMLP
 from mobius.components._mobilenetv5 import MobileNetV5Encoder
 from mobius.components._moe import (
+    GroupedGatedSharedMoELayer,
+    GroupedMoELayer,
+    GroupedUngatedSharedMoELayer,
     MoELayer,
     SigmoidTopKGate,
     SoftmaxTopKGate,
     SparseMixerGate,
     TopKGate,
+    grouped_expert_slots,
+    grouped_linear,
+    mix_expert_slots,
 )
 from mobius.components._multimodal import (
     Cosmos3EdgeMultiModalProjector as Cosmos3EdgeMultiModalProjector,
@@ -457,7 +471,11 @@ from mobius.components._rms_norm import (
     ScaleFreeRMSNorm,
     apply_rms_norm,
 )
-from mobius.components._rotary_embedding import apply_rotary_pos_emb, initialize_rope
+from mobius.components._rotary_embedding import (
+    ProportionalRope,
+    apply_rotary_pos_emb,
+    initialize_rope,
+)
 from mobius.components._sanm_attention import (
     SANMFFN as SANMFFN,
 )

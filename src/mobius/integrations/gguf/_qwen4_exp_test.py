@@ -246,8 +246,8 @@ def test_qwen4exp_header_fixture_matches_pinned_evidence():
 @pytest.mark.parametrize(
     ("keep_quantized", "message"),
     [
-        (True, r"IQ4_NL embedding.*rank-3 routed experts.*No GGUF tensor payload"),
-        (False, r"191 GiB.*bounded-memory route.*No GGUF tensor payload"),
+        (True, r"EXPERIMENTAL_OPSET29.*keep_quantized=True.*No GGUF tensor payload"),
+        (False, r"dense materialization.*bounded-memory route.*No GGUF tensor payload"),
     ],
 )
 def test_qwen4exp_payload_modes_fail_closed_before_raw_payload_access(
@@ -301,7 +301,7 @@ def test_qwen4exp_hub_preflight_is_source_independent_and_forwards_revision(monk
         ),
     )
 
-    with pytest.raises(Qwen4ExpGGUFImportError, match="intentionally fail-closed"):
+    with pytest.raises(Qwen4ExpGGUFImportError, match="requires original-byte"):
         _builder._preflight_hf_gguf_file(
             "other/Qwen4Exp-GGUF",
             "renamed-00001-of-00003.gguf",

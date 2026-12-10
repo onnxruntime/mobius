@@ -3,12 +3,8 @@
 Build an ONNX `ModelPackage` directly from GGUF metadata and tensors without
 tracing PyTorch.
 
-GGUF support is capability-specific: metadata parsing, tensor mapping, graph
-construction, quantized storage, tokenizer materialization, and runtime validation
-have independent verdicts. A successful graph import does not by itself mean that
-runtime packaging is validated. See the
-[GGUF capability and evidence catalog](../gguf-capability-catalog.md) for exhaustive,
-generated verdicts and immutable evidence.
+Metadata parsing, graph export, tokenizer packaging, and runtime validation have
+independent verdicts. See the [GGUF capability and evidence catalog](../gguf-capability-catalog.md).
 
 ## Python usage
 
@@ -21,6 +17,87 @@ package.save("output")
 
 Quantized target storage is requested by default. Use
 `keep_quantized=False` when the output must use float storage.
+
+## Original GGUF external data (opset 29)
+
+Enable `MOBIUS_EXPERIMENTAL_OPSET29=1`, retain `keep_quantized=True`, and select
+`execution_provider="onnx-standard"`. Save **beside the original GGUF file(s)**:
+The standard export requires the applicable opset-29 schemas, including
+`DequantizePacked`, `GroupedMatMul`, and Qwen4's independent-value-head `LinearAttention`.
+
+```bash
+MOBIUS_EXPERIMENTAL_OPSET29=1 mobius build-gguf weights/model.gguf \
+    --ep onnx-standard --output weights
+```
+
+The exporter binds original typed tensors and packed bytes as ONNX external
+data, without copying, repacking, or requantizing them. Compatible routed banks
+(including qualifying MTP sidecars) feed `DequantizePacked-29` into
+`GroupedMatMul-29`. Unfused decoding can materialize the full bank, but only
+selected experts are multiplied. Incompatible routes fail rather than eagerly
+decoding or repacking. Row-aligned packed embeddings decode only requested rows.
+
+Multi-component and MTP packages share immutable, little-endian GGUF shards.
+Keep uniquely named sources in the output directory. `gguf-packed.json` records
+source digests, graph files and MTP depth; saves publish atomically and load/save
+verify bindings. Transcoding, new sharding, and policy/adapter artifacts are unsupported.
+
+Standalone lossless mmproj supports `janus_pro`:
+
+```python
+from mobius.integrations.gguf import build_mmproj_from_gguf
+
+vision = build_mmproj_from_gguf(
+    "weights/mmproj.gguf",
+    projector_type="janus_pro",
+    target_architecture="llama",
+    execution_provider="onnx-standard",
+)
+vision.save("weights")
+```
+
+Paired Qwen4 `mmproj=` insertion is supported as described below; other lossless
+projectors and paired architectures remain unsupported.
+MTP retains its architecture-specific sharing contract, one physical prediction
+block and independent dynamic cache; speculative acceptance policy is not included.
+
+See [MoE lowering](../moe-lowering.md) for supported grouped and native routes.
+Grouped dispatch uses selected expert IDs and standard `GroupedMatMul`.
+Decoding packed weights can still require full-bank workspace.
+Flash-Next uses `SwiGLU` in FP32 and rounds FP32 `Swish` back to the model
+dtype before reduced-precision multiplication.
+Flash-Next uses the merged `LinearAttention-29` value-head ABI (onnx/onnx#8693);
+optional recurrence trajectories do not provide whole-model state rollback.
+The flag does **not** add runtime kernels. Schema checking and reference execution
+do not certify runtime kernels or fusion. See the
+[opset-29 survey](../gguf-capability-catalog.md#lossless-opset-29-survey).
+
+Former lossy affine/requantization routes now raise actionable errors when the
+flag is off. Exact legacy routes remain available. Explicit `--dequantize` is a
+separate float-storage choice, not source-byte preservation.
+
+## Qwen4-35B-A3B
+
+The [pinned Unsloth repository](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3ef64303abd0e81681d257437fc35d1ab0d49519)
+uses `qwen4exp` storage. Keep one **complete original split set**, including its engram shard:
+
+```python
+import os
+os.environ["MOBIUS_EXPERIMENTAL_OPSET29"] = "1"
+from mobius import build_from_gguf
+package = build_from_gguf(
+    "weights/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+    execution_provider="onnx-standard",
+)
+package.save("weights")
+```
+
+Original bytes and the attached `package.mtp_head` are preserved. Images are
+supported; video, standalone MTP and replacement engram imports are not.
+PLE uses the model's `qwen4exp.ple.eos_token_id` to reset its token history;
+the tokenizer can use a different generation stop token.
+See [Qwen4 contracts and official safetensors usage](build.md#qwen4-35b-a3b)
+for state/precision limitations. Full-checkpoint runtime inference is not qualified.
 
 ## Signature
 
@@ -36,7 +113,6 @@ def build_from_gguf(
     image_token_id: int | None = None,
     static_cache: bool = False,
     max_seq_len: int | None = None,
-    allow_dense_moe: bool | None = None,
     reuse_gguf_weights: bool = False,
     target_config: str | Path | Mapping[str, object] | None = None,
     output_layer_indices: Sequence[int] | None = None,
@@ -48,12 +124,11 @@ def build_from_gguf(
 | `gguf_path` | GGUF model path. |
 | `task` | Optional task override; otherwise selected from GGUF architecture metadata. |
 | `dtype` | Target float dtype, such as `"f32"`, `"f16"`, or `"bf16"`. |
-| `keep_quantized` | Request quantized target storage where the selected graph and qtype route support it. This does not promise source-byte or numerical fidelity. |
+| `keep_quantized` | Request supported exact legacy packed storage; with the opset-29 flag, retain original GGUF external payloads. Unsupported routes fail rather than requantize. |
 | `execution_provider` | Target EP for EP-aware graph optimization; `"default"` emits portable ONNX. |
 | `mmproj` | Companion projector GGUF for a registry-evidenced multimodal route. |
 | `image_token_id` | Processor-owned image placeholder ID for an `mmproj` package. |
 | `static_cache`, `max_seq_len` | Request a fixed-width KV cache and optionally set its length. |
-| `allow_dense_moe` | Opt in to a dense fallback for supported MoE imports. |
 | `reuse_gguf_weights` | Reuse compatible source tensor byte ranges in the saved package. |
 | `target_config` | Exact target configuration for a supported speculative draft model. |
 | `output_layer_indices` | Optional hidden-layer outputs to expose. |
@@ -88,8 +163,7 @@ Key options:
 | `--external-data {onnx,safetensors}`, `--max-shard-size SIZE` | Select and size external weight storage. |
 | `--release` | Strip build-only debug and provenance metadata. |
 
-See the [complete CLI reference](../cli_reference.md) for all options and
-compatibility constraints.
+See the [CLI reference](../cli_reference.md) for all options.
 
 ## Output and status behavior
 

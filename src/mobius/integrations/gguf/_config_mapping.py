@@ -1001,6 +1001,12 @@ def gguf_to_config(
 
     if canonical_arch in {"qwen2vl", "qwen35", "qwen35moe", "qwen4exp"}:
         mrope_section = metadata[f"{gguf_arch}.rope.dimension_sections"]
+        if canonical_arch == "qwen4exp" and len(mrope_section) == 4:
+            if mrope_section[-1] != 0:
+                raise ValueError(
+                    "qwen4exp.rope.dimension_sections reserved entry must be zero"
+                )
+            mrope_section = mrope_section[:3]
         expected_sections = 3 if canonical_arch == "qwen4exp" else 4
         if (
             not isinstance(mrope_section, (list, tuple, np.ndarray))
@@ -5259,11 +5265,13 @@ def _qwen4exp_postprocess(
     if not isinstance(ratios_raw, (list, tuple, np.ndarray)):
         raise TypeError(f"{prefix}attention.compress_ratios must be an integer array")
     ratios = [int(value) for value in ratios_raw]
-    if len(ratios) != config.num_hidden_layers:
+    source_layers = int(metadata[f"{prefix}block_count"])
+    if len(ratios) != source_layers:
         raise ValueError(
             f"{prefix}attention.compress_ratios must contain exactly "
-            f"{config.num_hidden_layers} entries, got {len(ratios)}"
+            f"{source_layers} entries, got {len(ratios)}"
         )
+    ratios = ratios[: config.num_hidden_layers]
     nonzero_ratios = {value for value in ratios if value > 0}
     if any(value < 0 for value in ratios) or len(nonzero_ratios) != 1:
         raise ValueError(
@@ -5284,7 +5292,11 @@ def _qwen4exp_postprocess(
 
     fields = _shallow_fields(config)
     fields.update(
-        model_type="qwen4_exp_text",
+        model_type=(
+            "qwen4_moe_text"
+            if len(metadata[f"{prefix}rope.dimension_sections"]) == 4
+            else "qwen4_exp_text"
+        ),
         layer_types=layer_types,
         hc_count=int(metadata[f"{prefix}hyper_connection.count"]),
         hc_lowrank=int(metadata[f"{prefix}hyper_connection.low_rank"]),
@@ -5295,10 +5307,16 @@ def _qwen4exp_postprocess(
         heads_per_ngram=int(metadata[f"{prefix}ple.heads_per_ngram"]),
         # These source-owned values are absent from GGUF because its concrete
         # hash arrays and combined PLE table already embody them.
-        ngram_vocab_size_base=20_000_000,
-        make_ngram_vocab_size_divisible_by=128,
+        ngram_vocab_size_base=(
+            int(metadata[f"{prefix}ple.head_vocab_sizes"][0])
+            if len(metadata[f"{prefix}rope.dimension_sections"]) == 4
+            else 20_000_000
+        ),
+        make_ngram_vocab_size_divisible_by=(
+            512 if len(metadata[f"{prefix}rope.dimension_sections"]) == 4 else 128
+        ),
         seed=1234,
-        split_ngram_parts=128,
+        split_ngram_parts=1,
         indexer_n_heads=int(metadata[f"{prefix}attention.indexer.head_count"]),
         indexer_kv_heads=1,
         indexer_head_dim=int(metadata[f"{prefix}attention.indexer.key_length"]),
@@ -5306,7 +5324,9 @@ def _qwen4exp_postprocess(
         indexer_compress_ratio=compress_ratio,
         output_gate_type="sigmoid",
         eos_token_id=int(metadata[f"{prefix}ple.eos_token_id"]),
-        mrope_section=[int(value) for value in metadata[f"{prefix}rope.dimension_sections"]],
+        mrope_section=[
+            int(value) for value in metadata[f"{prefix}rope.dimension_sections"][:3]
+        ],
         mrope_interleaved=True,
         norm_topk_prob=True,
         mamba_ssm_dtype=ir.DataType.FLOAT,
