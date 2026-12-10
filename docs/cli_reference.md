@@ -265,6 +265,7 @@ Available features:
 | `paged-attention` | Export caller-owned PagedAttention caches for text-only Qwen2/Qwen2.5/Qwen3 dense GQA or supported dense MLA. Cannot combine with `--task` or `static-cache`. |
 | `fp8-kv-cache` | Store the `GroupQueryAttention` KV cache as `FLOAT8E4M3FN` (per-tensor E4M3), halving KV-cache memory. Requires a GQA build (e.g. `--ep cuda --dtype f16`) and an ORT runtime with the FP8 KV-cache kernel (SM89+). Pair with `--kv-cache-scale-file` for calibrated scales. |
 | `prune-prefill-prefix` | Emit logits shaped `[B, 1, vocab]` by selecting the final token before the LM head. Gemma 4 also prunes its KV-sharing layer suffix and per-layer inputs to reduce prefill compute. |
+| `split-prefill-decode` | Experimental: export separate full-prompt and single-token graphs sharing one ONNX external-data file. See the supported models and state contract below. |
 | `text-only` | Export the text backbone of a multimodal checkpoint as a standalone decoder-only LLM (see below). |
 
 The legacy boolean flags `--static-cache`, `--fp8-kv-cache`, and
@@ -280,6 +281,58 @@ mobius build --model Qwen/Qwen2.5-0.5B --output output/ \
 mobius build --model meta-llama/Llama-3.2-1B --output output/ \
     --features prune-prefill-prefix
 ```
+
+### Experimental split prefill and decode
+
+```bash
+mobius build --model HuggingFaceTB/SmolLM2-135M-Instruct --dtype f32 \
+    --features split-prefill-decode --output split-model/
+```
+
+The Python equivalents are `mobius.build(..., split_prefill_decode=True)` and
+`mobius.build_from_module(..., split_prefill_decode=True)`. The flag defaults to
+off. With it on, `ModelPackage.load` discovers `model_prefill` and
+`model_decode` through `.mobius-package.json`. The graphs are also directly
+loadable by path, without the manifest or caller-supplied initializers:
+
+```text
+split-model/
+  .mobius-package.json
+  model/
+    model_prefill.onnx
+    model_decode.onnx
+    model.onnx.data
+```
+
+Use a new destination and treat it as immutable. The initial profile is
+`--ep default --dtype f32` for direct ONNX Runtime CPU sessions. It supports
+Llama, Qwen2, and Qwen3 with full attention and an ordinary growing KV cache.
+Qwen2-MoE and Qwen3-MoE require native packed `QMoE` in every routed layer and
+an ORT build with the CPU `QMoE` kernel. Dense expert fallback and the
+compressed-tensors streaming route are not supported. This feature does not
+support ORT GenAI or onnx-genai packaging, static/paged/FP8 KV, sliding or hybrid
+attention, speculative decoding, chunked prefill, beam reorder, or alternate
+and sharded external data. The existing combined export remains available.
+
+Call prefill once with `input_ids`, `attention_mask`, and `position_ids`, all
+INT64 `[batch, prompt_width]`. A `1` marks a valid token and a `0` marks
+padding; each row must have at least one valid token. Prefill returns
+`logits[batch, 1, vocab]` at each row's last valid token and
+`present.<layer>.key` / `present.<layer>.value` covering the **physical** prompt
+width, including padded slots. Position IDs count only valid tokens within a
+row; padding positions may be filled with zero.
+
+For decode, pass the token sampled from prefill as `input_ids[batch, 1]` and
+bind each named `present.<layer>.<kind>` to `past_key_values.<layer>.<kind>`.
+Keep the prompt's padding mask and append a valid column for the new token;
+use the count of valid tokens **before** appending as `position_ids[batch, 1]`.
+Decode appends one physical cache slot and returns the next logits and updated
+state. Repeat with the returned slots, not with the original prompt state.
+
+Identical external ranges share disk bytes. Small constants can stay inline,
+and phase-private or differently encoded weights use separate ranges.
+Independent ORT sessions can still load or prepack weights separately: sharing
+the file does not imply sharing RAM or improving latency.
 
 ### Dense Qwen PagedAttention (`--features paged-attention`)
 

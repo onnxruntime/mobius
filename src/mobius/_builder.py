@@ -27,7 +27,7 @@ from onnxscript import nn
 from mobius._build_context import build_context
 from mobius._component_manifest import ComponentManifest
 from mobius._component_quantization import configure_component_quantization
-from mobius._configs import BaseModelConfig
+from mobius._configs import ArchitectureConfig, BaseModelConfig
 from mobius._execution_providers import ep_registry
 from mobius._flags import flags
 from mobius._model_package import ModelPackage
@@ -139,6 +139,7 @@ def build_from_module(
     fp8_kv_cache: bool = False,
     kv_cache_scales: dict[int, tuple[float, float]] | None = None,
     prune_prefill_prefix: bool = False,
+    split_prefill_decode: bool = False,
     component_manifest: ComponentManifest | None = None,
 ) -> ModelPackage:
     """Build an ONNX :class:`ModelPackage` from a module instance and config.
@@ -159,13 +160,15 @@ def build_from_module(
         kv_cache_scales: Optional per-layer FP8 key/value scales.
         prune_prefill_prefix: Retain only the final sequence position before
             the LM head for supported causal generation tasks.
+        split_prefill_decode: Experimentally build separate full-prompt and
+            single-token graphs for supported text decoders with dynamic KV.
 
     Returns:
         The built :class:`ModelPackage`.
     """
     if hasattr(config, "validate"):
         config.validate()
-    from mobius.tasks._causal_lm import DENSE_PAGED_MODEL_TYPES
+    from mobius.tasks._causal_lm import DENSE_PAGED_MODEL_TYPES, CausalLMTask
 
     if (
         getattr(config, "export_paged_attention", False)
@@ -186,6 +189,37 @@ def build_from_module(
     if prune_prefill_prefix:
         task = _enable_prefill_prefix_pruning_task(task)
     resolved_task = get_task(task)
+    split_config: ArchitectureConfig | None = None
+    if split_prefill_decode:
+        if type(resolved_task) is not CausalLMTask or not isinstance(
+            config, ArchitectureConfig
+        ):
+            raise ValueError("split_prefill_decode requires a text-only dynamic KV task.")
+        if execution_provider != "default" or dtype != ir.DataType.FLOAT:
+            raise ValueError(
+                "split_prefill_decode currently requires the default export profile "
+                "and float32. The full padding mask must survive optimization."
+            )
+        if (
+            prune_prefill_prefix
+            or fp8_kv_cache
+            or kv_cache_scales is not None
+            or config.export_paged_attention
+            or config.output_layer_indices is not None
+            or config.output_final_hidden_state
+            or getattr(config, "num_nextn_predict_layers", False)
+            or config.sliding_window
+            or any(layer != "full_attention" for layer in (config.layer_types or ()))
+        ):
+            raise ValueError(
+                "split_prefill_decode does not support specialized caches, sliding-window "
+                "or hybrid attention, auxiliary outputs, or prefill-prefix pruning."
+            )
+        if config.model_type not in {"llama", "qwen2", "qwen3", "qwen2_moe", "qwen3_moe"}:
+            raise ValueError(
+                f"split_prefill_decode is not supported for model_type {config.model_type!r}."
+            )
+        split_config = config
     component_manifest = configure_component_quantization(
         module,
         config,
@@ -197,10 +231,14 @@ def build_from_module(
     with build_context(
         capabilities, dtype, matmul_nbits_accuracy_level=matmul_nbits_accuracy_level
     ):
-        package = resolved_task.build(module, config)
+        if split_config is not None:
+            assert isinstance(resolved_task, CausalLMTask)
+            package = resolved_task._build_split(module, split_config)
+        else:
+            package = resolved_task.build(module, config)
 
     for name, model in package.items():
-        descriptor = component_manifest.get(name)
+        descriptor = component_manifest.get(package.split_decoder or name)
         role = (
             descriptor.role if descriptor is not None else _MODEL_ROLE_MAP.get(name, "decoder")
         )
@@ -215,6 +253,23 @@ def build_from_module(
         )
 
     _maybe_apply_opset_lowering(package, execution_provider)
+    if split_config is not None:
+        from mobius._split_package import validate_split_abi
+
+        if split_config.num_local_experts:
+            for model in package.values():
+                if (
+                    sum(
+                        node.domain == "com.microsoft" and node.op_type == "QMoE"
+                        for node in model.graph
+                    )
+                    != split_config.num_hidden_layers
+                ):
+                    raise ValueError(
+                        "split_prefill_decode requires native packed QMoE dispatch in "
+                        "every routed layer; dense expert fallback is not supported."
+                    )
+        validate_split_abi(package["model_prefill"], package["model_decode"])
     if execution_provider == "onnx-standard":
         for name, model in package.items():
             validate_standard_onnx(model, component=name)

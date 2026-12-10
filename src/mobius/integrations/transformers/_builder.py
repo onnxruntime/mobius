@@ -349,6 +349,7 @@ def build_transformers_model(
     fp8_kv_cache: bool = False,
     kv_cache_scales: dict[int, tuple[float, float]] | None = None,
     prune_prefill_prefix: bool = False,
+    split_prefill_decode: bool = False,
     glm_full_attention: bool = False,
     export_paged_attention: bool = False,
     input_sampling_rate: int | None = None,
@@ -374,6 +375,9 @@ def build_transformers_model(
     width. ``None`` preserves existing EP defaults. It does not affect
     ``GatherBlockQuantized`` or requantize weights. PersonaPlex and RE-USE
     bespoke builders do not support this option.
+
+    ``split_prefill_decode`` experimentally exports a prompt-only graph and a
+    one-token graph for supported text decoders instead of the combined model.
     """
     validate_matmul_nbits_accuracy_level(matmul_nbits_accuracy_level)
     if input_sampling_rate is not None and bwe_sampling_rate is not None:
@@ -397,6 +401,7 @@ def build_transformers_model(
             "fp8_kv_cache": fp8_kv_cache,
             "kv_cache_scales": kv_cache_scales is not None,
             "prune_prefill_prefix": prune_prefill_prefix,
+            "split_prefill_decode": split_prefill_decode,
             "glm_full_attention": glm_full_attention,
             "export_paged_attention": export_paged_attention,
             "input_sampling_rate": input_sampling_rate is not None,
@@ -485,6 +490,7 @@ def build_transformers_model(
                 "fp8_kv_cache": fp8_kv_cache,
                 "kv_cache_scales": kv_cache_scales is not None,
                 "prune_prefill_prefix": prune_prefill_prefix,
+                "split_prefill_decode": split_prefill_decode,
                 "glm_full_attention": glm_full_attention,
                 "export_paged_attention": export_paged_attention,
             }
@@ -508,6 +514,8 @@ def build_transformers_model(
                 "input_sampling_rate and bwe_sampling_rate are only supported "
                 "for RE-USE speech-enhancement checkpoints"
             )
+        if split_prefill_decode:
+            raise ValueError("split_prefill_decode requires a Transformers text decoder.")
         if text_only:
             raise ValueError(
                 f"text_only=True is not supported for '{model_id}': it does not "
@@ -538,6 +546,10 @@ def build_transformers_model(
     hf_config, parent_config, model_type = _select_primary_config(hf_config)
 
     compressed_tensors_config = CompressedTensorsConfig.from_hf_config(parent_config)
+    if split_prefill_decode and compressed_tensors_config is not None:
+        raise ValueError(
+            "split_prefill_decode does not support the compressed-tensors streaming route."
+        )
     source_model_type = model_type
     source_module_class = module_class
     if text_only:
@@ -708,6 +720,7 @@ def build_transformers_model(
         fp8_kv_cache=fp8_kv_cache,
         kv_cache_scales=kv_cache_scales,
         prune_prefill_prefix=prune_prefill_prefix,
+        split_prefill_decode=split_prefill_decode,
         component_manifest=component_manifest,
     )
     graph_source_name = (
@@ -820,7 +833,7 @@ def build_transformers_model(
                 state_dict,
                 model_module,
                 config,
-                package.keys(),
+                (package.split_decoder,) if package.split_decoder else package.keys(),
                 manifest=component_manifest,
                 task=resolved_task,
             )

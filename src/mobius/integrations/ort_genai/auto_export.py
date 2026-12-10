@@ -2162,6 +2162,9 @@ def _preflight_dense_paged_decoder(pkg: ModelPackage, ep: str) -> None:
     from mobius.integrations.ort_genai.genai_config import _validate_dense_paged_engine_ep
     from mobius.tasks._causal_lm import DENSE_PAGED_MODEL_TYPES
 
+    decoder = getattr(pkg, "split_decoder", None)
+    if isinstance(decoder, str) and decoder:
+        raise ValueError("ORT GenAI does not support split prefill/decode packages.")
     config = getattr(pkg, "config", None)
     if config is None:
         return
@@ -2264,6 +2267,7 @@ def write_ort_genai_config(
         ValueError: If ``pkg.config`` is ``None`` (required for config
             generation).
     """
+    _preflight_dense_paged_decoder(pkg, ep)
     config = getattr(pkg, "config", None)
     if config is None:
         raise ValueError(
@@ -2271,7 +2275,6 @@ def write_ort_genai_config(
             "This is set automatically when building with mobius.build(). "
             "Diffusion models (which have no config) are not supported."
         )
-    _preflight_dense_paged_decoder(pkg, ep)
     if getattr(config, "model_type", None) == "vibevoice_streaming":
         raise ValueError(
             "VibeVoice Realtime requires host-owned text windowing, positive/negative "
@@ -2558,6 +2561,7 @@ def export_package(
     """
     # Preflight: fail fast before writing ONNX so the user doesn't end up
     # with a half-exported directory containing only the model file.
+    _preflight_dense_paged_decoder(pkg, ep)
     if getattr(pkg, "config", None) is None:
         raise ValueError(
             "export_package requires ModelPackage.config to be set. "
@@ -2565,7 +2569,6 @@ def export_package(
             "Diffusion models (which have no config) are not supported — "
             "use ModelPackage.save() directly for those."
         )
-    _preflight_dense_paged_decoder(pkg, ep)
     # 1. Save ONNX models + weights
     logger.info("Saving ONNX models to %s", output_dir)
     pkg.save(

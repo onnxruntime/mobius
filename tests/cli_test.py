@@ -820,6 +820,50 @@ class TestCLIBuild:
             )
         assert mock_build.call_args.kwargs.get("prune_prefill_prefix") is True
 
+    def test_features_split_prefill_decode_passed_through(self, tmp_path):
+        with (
+            mock.patch("mobius.__main__.build", return_value=mock.MagicMock()) as mock_build,
+            mock.patch("mobius.__main__._save_package"),
+        ):
+            main(
+                [
+                    "build",
+                    "--model",
+                    "some/model",
+                    str(tmp_path / "export"),
+                    "--features",
+                    "split-prefill-decode",
+                ]
+            )
+        assert mock_build.call_args.kwargs["split_prefill_decode"] is True
+
+    @pytest.mark.parametrize(
+        "options",
+        [
+            ["--runtime", "ort-genai"],
+            ["--external-data", "safetensors"],
+            ["--max-shard-size", "1GB"],
+            ["--features", "static-cache"],
+            ["--no-weights"],
+        ],
+    )
+    def test_features_split_prefill_decode_rejects_incompatible_options(
+        self, tmp_path, options
+    ):
+        with pytest.raises(SystemExit, match="split-prefill-decode"):
+            main(
+                [
+                    "build",
+                    "--model",
+                    "unused/model",
+                    str(tmp_path / "export"),
+                    "--features",
+                    "split-prefill-decode",
+                    *options,
+                ]
+            )
+        assert list(tmp_path.iterdir()) == []
+
     def test_features_comma_separated_multiple(self):
         """A single --features accepts a comma-separated list."""
         with (
