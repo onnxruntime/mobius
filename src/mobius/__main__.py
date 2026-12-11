@@ -636,6 +636,7 @@ def _save_package(
                     config=config,
                     source=source,
                     revision=revision,
+                    trust_remote_code=getattr(args, "trust_remote_code", False),
                     guidance_scale=getattr(args, "guidance_scale", None),
                 )
             except ValueError as error:
