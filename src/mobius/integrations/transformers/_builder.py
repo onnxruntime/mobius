@@ -710,9 +710,8 @@ def build_transformers_model(
         prune_prefill_prefix=prune_prefill_prefix,
         component_manifest=component_manifest,
     )
-    graph_source_name = (
-        model_type if is_gptoss_mxfp4_source and pathlib.Path(model_id).is_dir() else model_id
-    )
+    # Exported graphs must not record the filesystem path of a local checkpoint.
+    graph_source_name = model_type if pathlib.Path(model_id).is_dir() else model_id
     for name, model in package.items():
         model.graph.name = f"{graph_source_name}/{name}"
         if model_type in _QWEN4_MODEL_TYPES | {
