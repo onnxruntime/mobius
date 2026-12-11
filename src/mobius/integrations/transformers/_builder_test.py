@@ -161,29 +161,11 @@ def test_native_gptoss_selects_streaming_before_eager_loader(
     )
 
 
-def test_gptoss_dequantize_builds_dense_and_uses_eager_preprocessing(
-    monkeypatch, tmp_path, caplog
-) -> None:
-    from mobius.integrations.transformers import _gptoss_weights
+def test_gptoss_dequantize_rejects_before_graph_or_weight_io(monkeypatch, tmp_path) -> None:
+    from mobius import SparseMoEExportError
 
     hf_config = type("HFConfig", (), {"model_type": "gpt_oss"})()
     source_config = _native_gptoss_config()
-    package = ModelPackage(
-        {"model": ir.Model(ir.Graph([], [], nodes=[], name="model"), ir_version=11)}
-    )
-    built_configs = []
-    module_instances = []
-    preprocess_inputs = []
-
-    class DenseGPTOSSModule(_DummyModule):
-        def __init__(self, config):
-            super().__init__(config)
-            module_instances.append(self)
-
-        def preprocess_weights(self, state_dict):
-            preprocess_inputs.append(state_dict)
-            return {}
-
     monkeypatch.setattr(
         transformers_builder,
         "_load_transformers_config",
@@ -193,7 +175,7 @@ def test_gptoss_dequantize_builds_dense_and_uses_eager_preprocessing(
         transformers_builder,
         "_resolve_module_class",
         lambda *args, **kwargs: (
-            DenseGPTOSSModule,
+            _DummyModule,
             "text-generation",
             "gpt_oss",
         ),
@@ -204,38 +186,20 @@ def test_gptoss_dequantize_builds_dense_and_uses_eager_preprocessing(
         lambda *args, **kwargs: source_config,
     )
 
-    def build_dense(_module, config, *args, **kwargs):
-        built_configs.append((config, kwargs["execution_provider"]))
-        return package
-
-    monkeypatch.setattr(transformers_builder, "build_from_module", build_dense)
-    checkpoint_state = {"packed": object()}
-    eager = mock.Mock(return_value=checkpoint_state)
-    stream = mock.Mock(side_effect=AssertionError("dense export must not stream native QMoE"))
+    build = mock.Mock(side_effect=AssertionError("must fail before graph build"))
+    eager = mock.Mock(side_effect=AssertionError("must fail before weight I/O"))
+    monkeypatch.setattr(transformers_builder, "build_from_module", build)
     monkeypatch.setattr(transformers_builder, "_download_weights", eager)
-    monkeypatch.setattr(
-        _gptoss_weights,
-        "stream_gptoss_mxfp4_safetensors_to_package",
-        stream,
-    )
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
 
-    result = transformers_builder.build_transformers_model(
-        str(checkpoint),
-        keep_quantized=False,
-    )
-
-    assert result is package
-    assert built_configs[0][0].quantization is None
-    assert built_configs[0][1] == "default"
-    assert module_instances[0].config.quantization is None
-    assert module_instances[0]._dequantize_mxfp4_checkpoint is True
-    assert preprocess_inputs == [checkpoint_state]
-    eager.assert_called_once_with(str(checkpoint), revision=None)
-    stream.assert_not_called()
-    assert package["model"].graph.name == "gpt_oss/model"
-    assert "can require substantial host memory" in caplog.text
+    with pytest.raises(SparseMoEExportError, match="cannot use keep_quantized=False"):
+        transformers_builder.build_transformers_model(
+            str(checkpoint),
+            keep_quantized=False,
+        )
+    build.assert_not_called()
+    eager.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -266,7 +230,9 @@ def test_native_gptoss_contract_fails_before_graph_or_weight_io(
     monkeypatch.setattr(transformers_builder, "build_from_module", build)
     monkeypatch.setattr(transformers_builder, "_download_weights", eager)
 
-    with pytest.raises(ValueError, match=message):
+    from mobius import SparseMoEExportError
+
+    with pytest.raises(SparseMoEExportError, match=message):
         transformers_builder.build_transformers_model(
             "openai/gpt-oss-120b",
             execution_provider=execution_provider,

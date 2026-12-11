@@ -130,7 +130,7 @@ _TRANSFORM_EVIDENCE: dict[str, tuple[str, ...]] = {
     "embedding-and-output-aliases": (
         _test_ref(
             "src/mobius/integrations/gguf/_builder_core_test.py",
-            "test_tied_quantized_embedding_is_shared_with_output_head",
+            "test_tied_quantized_embedding_drives_matmulnbits_head",
         ),
         _test_ref(
             "src/mobius/integrations/gguf/_builder_architectures_test.py",
@@ -143,8 +143,8 @@ _TRANSFORM_EVIDENCE: dict[str, tuple[str, ...]] = {
             "test_fused_experts_are_split_without_tensor_loss",
         ),
         _test_ref(
-            "src/mobius/integrations/gguf/_block_quantized_moe_builder_test.py",
-            "test_e2e_uniform_native_moe_fuses_through_builder",
+            "src/mobius/functions/qmoe_test.py",
+            "test_multilayer_build_then_bind_packed_checkpoint",
         ),
         _test_ref(
             "src/mobius/integrations/_block_quant_test.py",

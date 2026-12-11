@@ -22,7 +22,7 @@ from mobius._registry import (
     ModelRegistry,
     registry,
 )
-from mobius._testing import make_config
+from mobius._testing import create_test_builder, create_test_input, make_config
 from mobius.components import LayerNorm, Linear, QuantizedLinear, RMSNormBias
 from mobius.models.base import CausalLMModel, TextModel
 from mobius.models.moe import MoECausalLMModel, Phi3MoECausalLMModel, PhiMoEGGUFCausalLMModel
@@ -103,10 +103,12 @@ class TestCausalLMModel:
         assert isinstance(module.model.layers[0].self_attn.q_proj, QuantizedLinear)
         assert isinstance(module.lm_head, head_type)
 
-        model = build_from_module(module, config, task=CausalLMTask())["model"]
-        op_types = [node.op_type for node in model.graph]
-        assert "MatMulNBits" in op_types
-        assert ("lm_head.scales" in model.graph.initializers) is quantize_lm_head
+        # Isolate the head contract: raw GGUF routed experts have no sparse export.
+        builder, op, graph = create_test_builder()
+        hidden = create_test_input(builder, "hidden", [1, 2, config.hidden_size])
+        graph.outputs.append(module.lm_head(op, hidden))
+        assert any(node.op_type == "MatMulNBits" for node in graph) is quantize_lm_head
+        assert hasattr(module.lm_head, "scales") is quantize_lm_head
 
 
 class TestBuildFromModule:
@@ -343,7 +345,11 @@ class TestPrunePrefillPrefix:
             ),
             pytest.param(
                 PhiMoEGGUFCausalLMModel,
-                {"quant_method": "gguf", "quantize_lm_head": True},
+                {
+                    "quant_method": "olive",
+                    "quantize_moe": True,
+                    "quantize_lm_head": True,
+                },
                 id="matmulnbits-head-with-bias",
             ),
         ],

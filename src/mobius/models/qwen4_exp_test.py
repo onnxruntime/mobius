@@ -62,6 +62,18 @@ from mobius.tasks._base import _make_graph, _make_model
 from mobius.tasks._qwen4_exp import Qwen4ExpCausalLMTask, Qwen4ExpVisionLanguageTask
 
 
+def _require_standard_export_schemas(dtype):
+    required = ["GroupedMatMul", "CausalConvWithState", "LinearAttention"]
+    if dtype == ir.DataType.FLOAT:
+        required.append("SwiGLU")
+    missing = [f"{op}-29" for op in required if not onnx.defs.has(op, 29)]
+    if onnx.defs.has("LinearAttention", 29):
+        if "v_num_heads" not in onnx.defs.get_schema("LinearAttention", 29).attributes:
+            missing.append("LinearAttention-29.v_num_heads")
+    if missing:
+        pytest.skip(f"Requires ONNX schemas: {', '.join(missing)}.")
+
+
 def _component_graph(module, dtype, feeds, *, experimental=False):
     _cast_module_dtype(module, dtype)
     with (
@@ -1487,6 +1499,7 @@ def test_standard_moe_independent_reference(top_k, normalize, shape, routes):
     np.testing.assert_allclose(actual, expected.reshape(shape), rtol=2e-5, atol=1e-7)
 
 
+@pytest.mark.opset29
 @pytest.mark.parametrize(
     "multimodal,dtype",
     [
@@ -1500,6 +1513,7 @@ def test_standard_moe_independent_reference(top_k, normalize, shape, routes):
 )
 @override_flags(experimental_opset29=True)
 def test_standard_all_components_before_after_weights(multimodal, dtype):
+    _require_standard_export_schemas(dtype)
     config = (_vl_config if multimodal else _config)(dtype=dtype, num_experts_per_tok=2)
     module = (Qwen4ExpForConditionalGeneration if multimodal else Qwen4ExpCausalLMModel)(
         config
@@ -1531,8 +1545,10 @@ def test_standard_all_components_before_after_weights(multimodal, dtype):
         onnx.checker.check_model(ir.to_proto(model), full_check=True)
 
 
+@pytest.mark.opset29
 @override_flags(experimental_opset29=True)
 def test_standard_bfloat16_multimodal_export_preserves_dtype(caplog):
+    _require_standard_export_schemas(ir.DataType.BFLOAT16)
     config = _vl_config(dtype=ir.DataType.BFLOAT16)
     module = Qwen4ExpForConditionalGeneration(config)
     package = build_from_module(
@@ -1791,12 +1807,14 @@ def test_native_nonzero_image_features_pipeline():
         decoder.close()
 
 
+@pytest.mark.opset29
 @override_flags(experimental_opset29=True)
 def test_standard_rejects_custom_node_inserted_by_qdq_binding(monkeypatch):
     from mobius.integrations.transformers import _builder as transformers_builder
     from mobius.integrations.transformers import _config_resolver
 
     config = _fp8_config()
+    _require_standard_export_schemas(config.dtype)
     package = build_from_module(
         Qwen4ExpCausalLMModel(config),
         config,
@@ -2273,6 +2291,7 @@ def test_fp8_streaming_dense_fallback_matches_independent_reconstruction(tmp_pat
     )
 
 
+@pytest.mark.opset29
 @pytest.mark.parametrize(
     ("dtype", "torch_dtype"),
     [
@@ -2286,6 +2305,7 @@ def test_fp8_dense_fallback_reconstructs_bf16_before_output_cast(
     dtype,
     torch_dtype,
 ):
+    _require_standard_export_schemas(dtype)
     config = _fp8_config(dtype=dtype)
     module = Qwen4ExpCausalLMModel(config)
     model = build_from_module(
@@ -2634,6 +2654,7 @@ def test_bfloat16_fp8_qdq_reaches_only_declared_ort_capability_gap(tmp_path):
         session.close()
 
 
+@pytest.mark.opset29
 @pytest.mark.parametrize(
     ("dtype", "target_bytes"),
     [
@@ -2648,6 +2669,7 @@ def test_fp8_qdq_reports_only_real_source_cast_overlap(
     dtype,
     target_bytes,
 ):
+    _require_standard_export_schemas(dtype)
     config = _fp8_config(dtype=dtype)
     module = Qwen4ExpCausalLMModel(config)
     model = build_from_module(

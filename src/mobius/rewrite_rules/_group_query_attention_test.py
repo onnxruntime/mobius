@@ -309,12 +309,12 @@ class TestGroupQueryAttentionRules:
         config = _DEEPSEEK_V2_LITE_INT4_CONFIG
         num_layers = config.num_hidden_layers
         num_moe_layers = num_layers - config.first_k_dense_replace
-        with pytest.warns(UserWarning, match="GQA fusion expected"):
-            model = build_from_module(
-                registry.get("deepseek_v3")(config),
-                config,
-                execution_provider="cuda",
-            )["model"]
+        # DeepSeek's explicit routing weights require CPU QMoE, not the CUDA ABI.
+        model = build_from_module(
+            registry.get("deepseek_v3")(config),
+            config,
+            execution_provider="cpu",
+        )["model"]
         counts = count_ops(model)
 
         assert counts.get("QMoE", 0) == num_moe_layers

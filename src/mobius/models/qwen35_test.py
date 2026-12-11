@@ -18,6 +18,7 @@ import dataclasses
 from pathlib import Path
 
 import numpy as np
+import onnx
 import onnx_ir as ir
 import pytest
 import torch
@@ -25,6 +26,7 @@ from onnx_ir import tensor_adapters
 
 from mobius._component_quantization import configure_component_quantization
 from mobius._configs import QuantizationConfig, QuantizationOverride, VisionConfig
+from mobius._flags import override_flags
 from mobius._model_package import ModelPackage
 from mobius._testing import make_config
 from mobius.components import QuantizedEmbedding, QuantizedLinear
@@ -82,10 +84,12 @@ def _text_config(
 
 
 def _affine_tied_quantization() -> QuantizationConfig:
+    # Keep the head/embedding affine layout and qualify routed experts as INT4 QMoE.
     return QuantizationConfig(
         bits=4,
         group_size=_BLK,
-        quant_method="gguf",
+        quant_method="olive",
+        quantize_moe=True,
         sym=False,
         quantize_embeddings=True,
         quantize_lm_head=True,
@@ -103,6 +107,7 @@ def _fill_zero_weights(model: ir.Model) -> None:
 
 
 class TestQwen35TiedHeadRebinding:
+    @pytest.mark.opset29
     @pytest.mark.parametrize(
         "model_class",
         [Qwen35CausalLMModel, Qwen35MoECausalLMModel],
@@ -110,12 +115,22 @@ class TestQwen35TiedHeadRebinding:
     def test_float_tied_head_rebinds_to_replacement_embedding(self, model_class):
         from mobius._builder import build_from_module
 
+        if model_class is Qwen35MoECausalLMModel and not onnx.defs.has("GroupedMatMul", 29):
+            pytest.skip("Floating MoE export requires GroupedMatMul-29 schemas.")
         config = _text_config(None, tie_word_embeddings=True)
         module = model_class(config)
 
         assert module.lm_head.weight is module.model.embed_tokens.weight
 
-        model = build_from_module(module, config, task=module.default_task)["model"]
+        with override_flags(experimental_opset29=True):
+            model = build_from_module(
+                module,
+                config,
+                task=module.default_task,
+                execution_provider=(
+                    "onnx-standard" if model_class is Qwen35MoECausalLMModel else "default"
+                ),
+            )["model"]
         assert "model.embed_tokens.weight" in model.graph.initializers
         assert not any(name.startswith("lm_head.") for name in model.graph.initializers)
 
