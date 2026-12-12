@@ -128,7 +128,7 @@ class Mamba3SISOScan(nn.Module):
             out: (B, T, num_heads, v_head_dim), float32.
             new_ssm_state, new_k_state, new_v_state, new_angle_state.
         """
-        states = (ssm_state, k_state, v_state, angle_state)
+        states: tuple[ir.Value | None, ...] = (ssm_state, k_state, v_state, angle_state)
         if self.num_angles == 0:
             states = states[:3]
         if any(s is None for s in states) and any(s is not None for s in states):

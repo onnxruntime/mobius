@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Mamba-3 SISO
+
+#### Added
+
+- `Mamba3SISOScan` runs the Mamba-3 SISO scan as one
+  `com.microsoft.LinearAttention` node plus standard ONNX ops.
+- `mamba3` models export from mamba-ssm's own checkpoint format, such as
+  `state-spaces/mamba3-siso-187m`, with the `ssm3-text-generation` task.
+  The config resolver recognizes mamba-ssm's untagged `config.json` from its
+  `ssm_cfg.layer`. Prefill and decode share one float32 graph. MIMO,
+  output-projection norms and attention layers are rejected.
+
+#### Fixed
+
+- `build(..., load_weights=True)` no longer raises `AttributeError` for
+  configs without `block_quant_scheme` (`MambaConfig`, `Mamba2Config`,
+  `Mamba3Config`), a regression from the block-FP8 streaming check.
+
 ### Qwen3.8-27B standard-only multimodal qualification
 
 #### Added
