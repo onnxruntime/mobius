@@ -7,7 +7,8 @@
 kernels, which transformers does not wrap. The reference here is a float64
 NumPy transcription of mamba-ssm's ``MambaLMHeadModel`` and of its
 ``mamba3_siso_combined`` kernel (see ``mobius/models/mamba3_test.py``),
-run on the real weights.
+run on the real weights. A second test pins greedy output from mamba-ssm
+itself, since the checkpoint's Llama-3.1 tokenizer is gated.
 
 Run with::
 
@@ -61,3 +62,29 @@ def test_mamba3_siso_187m_matches_reference():
         parts.append(logits)
     decoded = np.concatenate(parts, 1)
     np.testing.assert_allclose(decoded, expected, rtol=0, atol=1e-4 * np.abs(expected).max())
+
+
+# Greedy continuation of <|begin_of_text|>, 50 tokens, from mamba-ssm main @ e9594ce on CUDA in
+# float32. Its generate() (CuTe step decode), greedy decoding with its Triton kernel, and greedy
+# decoding with the SISO kernel replaced by an exact float64 scan all produce these ids. The
+# smallest top-2 logit margin along the way is 0.037.
+_GREEDY_187M = [
+    791, 1176, 3245, 499, 1205, 311, 1440, 922, 279, 220, 679, 21, 13621, 6355, 374, 430, 433,
+    374, 264, 14130, 1990, 1403, 11426, 11, 9641, 3420, 323, 15383, 8283, 13, 578, 1403, 11426,
+    527, 2225, 505, 279, 11650, 8722, 11, 323, 814, 527, 2225, 505, 279, 1890, 1614, 315, 279,
+]  # fmt: skip
+
+
+@pytest.mark.integration
+def test_mamba3_siso_187m_greedy_matches_mamba_ssm():
+    revision = registry.get_registration("mamba3").test_revision
+    pkg = build(_MODEL_ID, revision=revision, load_weights=True)
+    config = pkg.config
+    session = OnnxModelSession(pkg["model"])
+
+    logits, states = _run(session, np.array([[128000]]), _zero_states(config, 1))
+    tokens = []
+    for _ in range(len(_GREEDY_187M)):
+        tokens.append(int(logits[0, -1].argmax()))
+        logits, states = _run(session, np.array([[tokens[-1]]]), states)
+    assert tokens == _GREEDY_187M

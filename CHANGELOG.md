@@ -19,12 +19,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ssm_cfg.layer`. Prefill and decode share one float32 graph. MIMO,
   output-projection norms and attention layers are rejected.
 
-#### Fixed
-
-- `build(..., load_weights=True)` no longer raises `AttributeError` for
-  configs without `block_quant_scheme` (`MambaConfig`, `Mamba2Config`,
-  `Mamba3Config`), a regression from the block-FP8 streaming check.
-
 ### Qwen3.8-27B standard-only multimodal qualification
 
 #### Added
