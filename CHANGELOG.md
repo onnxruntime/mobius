@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Mamba weight loading
+
+#### Fixed
+
+- `build(..., load_weights=True)` works again for Mamba and Mamba-2
+  checkpoints. Their configs have no `block_quant_scheme` field, so the
+  block-FP8 streaming check added in #819 raised `AttributeError` before
+  any weights were read.
+
 ### Qwen3.8-27B standard-only multimodal qualification
 
 #### Added
