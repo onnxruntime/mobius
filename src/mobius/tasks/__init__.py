@@ -103,6 +103,7 @@ __all__ = [
     "QwenImageTextEncoderTask",
     "QwenVLTask",
     "SSM2CausalLMTask",
+    "SSM3CausalLMTask",
     "SSMCausalLMTask",
     "Seq2SeqTask",
     "SpeechEnhancementTask",
@@ -216,7 +217,7 @@ from mobius.tasks._seq2seq import Seq2SeqTask
 from mobius.tasks._speech_enhancement import SpeechEnhancementTask
 from mobius.tasks._speech_language import SpeechLanguageTask
 from mobius.tasks._speech_to_text import SpeechToTextTask
-from mobius.tasks._ssm_causal_lm import SSM2CausalLMTask, SSMCausalLMTask
+from mobius.tasks._ssm_causal_lm import SSM2CausalLMTask, SSM3CausalLMTask, SSMCausalLMTask
 from mobius.tasks._t5_text_encoder import T5TextEncoderTask
 from mobius.tasks._tts import TTSTask
 from mobius.tasks._vae import VAETask
@@ -331,6 +332,7 @@ TASK_REGISTRY: dict[str, type[ModelTask]] = {
     "speech-to-text": SpeechToTextTask,
     "ssm-text-generation": SSMCausalLMTask,
     "ssm2-text-generation": SSM2CausalLMTask,
+    "ssm3-text-generation": SSM3CausalLMTask,
     "tts": TTSTask,
     "vibevoice-tts": VibeVoiceTask,
     "vibevoice-streaming-tts": VibeVoiceStreamingTask,

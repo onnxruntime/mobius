@@ -178,13 +178,14 @@ Also registered with `MoECausalLMModel`: `arctic`, `dbrx`,
 
 ## SSM / State-Space Models
 
-Mamba and Mamba2 architectures using selective state-space layers.
+Mamba, Mamba2 and Mamba-3 (SISO) architectures using selective state-space layers.
 
 | Model Type | Module Class | Task | Example HuggingFace Model |
 |---|---|---|---|
 | `mamba` | `MambaCausalLMModel` | `ssm-text-generation` | `state-spaces/mamba-2.8b` |
 | `falcon_mamba` | `MambaCausalLMModel` | `ssm-text-generation` | `tiiuae/falcon-mamba-7b` |
 | `mamba2` | `Mamba2CausalLMModel` | `ssm2-text-generation` | `state-spaces/mamba2-2.7b` |
+| `mamba3` | `Mamba3CausalLMModel` | `ssm3-text-generation` | `state-spaces/mamba3-siso-187m` |
 
 ## Hybrid SSM+Attention
 

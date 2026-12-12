@@ -34,10 +34,15 @@ from mobius.tasks import get_task
 
 _SSM_MODEL_PARAMS = _make_params(SSM_CONFIGS)
 
+# Per-layer recurrent state names. Mamba-3 has no convolution; it carries the
+# rotary angle sum and the previous token's key and value instead.
+_SSM_STATE_NAMES = {"mamba3": ("angle_state", "ssm_state", "k_state", "v_state")}
+_DEFAULT_SSM_STATE_NAMES = ("conv_state", "ssm_state")
+
 
 @pytest.mark.parametrize("model_type,config_overrides", _SSM_MODEL_PARAMS)
 class TestBuildSSMGraph:
-    """Verify that SSM (Mamba/Mamba2) model types build valid ONNX graphs."""
+    """Verify that SSM (Mamba/Mamba2/Mamba-3) model types build valid ONNX graphs."""
 
     def test_graph_builds_without_weights(self, model_type: str, config_overrides: dict):
         config = _base_config(**config_overrides)
@@ -55,11 +60,12 @@ class TestBuildSSMGraph:
         output_names = {out.name for out in model.graph.outputs}
         assert "logits" in output_names
 
-        # SSM models carry conv_state + ssm_state per layer
+        # SSM models carry recurrent state (no KV cache) per layer
+        state_names = _SSM_STATE_NAMES.get(model_type, _DEFAULT_SSM_STATE_NAMES)
         num_layers = config.num_hidden_layers
         for i in range(num_layers):
-            assert f"present.{i}.conv_state" in output_names
-            assert f"present.{i}.ssm_state" in output_names
+            for name in state_names:
+                assert f"present.{i}.{name}" in output_names
 
     def test_graph_has_initializers(self, model_type: str, config_overrides: dict):
         config = _base_config(**config_overrides)
@@ -73,7 +79,7 @@ class TestBuildSSMGraph:
         init_names = list(model.graph.initializers)
         assert len(init_names) > 0, "Model should have initializers"
 
-        has_embed = any("embeddings" in n for n in init_names)
+        has_embed = any("embedding" in n for n in init_names)
         has_mixer = any("mixer" in n for n in init_names)
         has_norm = any("norm" in n for n in init_names)
         assert has_embed, "Should have embedding parameters"

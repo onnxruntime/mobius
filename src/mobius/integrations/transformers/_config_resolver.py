@@ -164,18 +164,38 @@ def _try_load_config_json(model_id: str, revision: str | None = None):
 
     model_type = config_dict.get("model_type")
     if not model_type:
-        model_type = _model_type_from_architectures(config_dict.get("architectures"))
+        model_type = _model_type_from_mamba_ssm(config_dict)
+        source = "mamba-ssm ssm_cfg"
+        if not model_type:
+            model_type = _model_type_from_architectures(config_dict.get("architectures"))
+            source = f"architectures={config_dict.get('architectures')}"
         if not model_type:
             return None
         logger.info(
-            "config.json for %s declares no model_type; inferred '%s' from architectures=%s",
+            "config.json for %s declares no model_type; inferred '%s' from %s",
             model_id,
             model_type,
-            config_dict.get("architectures"),
+            source,
         )
         config_dict = {**config_dict, "model_type": model_type}
 
     return _dict_to_pretrained_config(config_dict)
+
+
+def _model_type_from_mamba_ssm(config_dict: dict) -> str | None:
+    """Recognize a mamba-ssm ``MambaLMHeadModel`` config with Mamba-3 layers.
+
+    mamba-ssm's native ``config.json`` (``state-spaces/mamba3-siso-*``) has no
+    ``model_type`` or ``architectures``. Its signature is the full set of
+    ``MambaConfig`` keys plus ``ssm_cfg.layer``; only the Mamba-3 layer is
+    mapped, so other mamba-ssm checkpoints still fail loudly.
+    """
+    signature = ("d_model", "n_layer", "d_intermediate", "vocab_size", "ssm_cfg")
+    ssm_cfg = config_dict.get("ssm_cfg")
+    if all(key in config_dict for key in signature) and isinstance(ssm_cfg, dict):
+        if ssm_cfg.get("layer") == "Mamba3":
+            return "mamba3"
+    return None
 
 
 def _model_type_from_architectures(architectures) -> str | None:

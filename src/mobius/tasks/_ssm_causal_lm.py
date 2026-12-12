@@ -1,16 +1,18 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""SSM causal language model tasks with conv_state + ssm_state carry.
+"""SSM causal language model tasks with recurrent state carry.
 
 Unlike CausalLMTask (for transformers), SSM models:
     - Do NOT use attention_mask or position_ids
-    - Carry conv_state + ssm_state per layer instead of KV cache
+    - Carry recurrent state per layer instead of KV cache
     - Still produce input_ids → logits
 
-State per layer:
+State per layer (Mamba, Mamba2):
     past_states.{i}.conv_state:  (batch, d_inner, conv_kernel - 1)
     past_states.{i}.ssm_state:   (batch, ..., state_size)
+
+Mamba-3 has no convolution; see :class:`SSM3CausalLMTask` for its four states.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ from typing import ClassVar
 import onnx_ir as ir
 from onnxscript import nn
 
-from mobius._configs import BaseModelConfig, Mamba2Config, MambaConfig
+from mobius._configs import BaseModelConfig, Mamba2Config, Mamba3Config, MambaConfig
 from mobius._model_package import ModelPackage
 from mobius.tasks._base import (
     ModelTask,
@@ -171,3 +173,74 @@ class SSM2CausalLMTask(ModelTask):
 
         _register_linear_attention_functions_for_ssm2(pkg["model"], config)
         return pkg
+
+
+class SSM3CausalLMTask(ModelTask):
+    """Causal language model with Mamba-3 SISO state carry.
+
+    Prefill (sequence_len > 1) and decode (sequence_len = 1) share one graph.
+    Each layer carries four states: the rotary angle sum, the SSM state, and
+    the previous token's key and value, which the trapezoidal update applies
+    at the next step.
+
+    Inputs:
+        - input_ids: [batch, sequence_len] INT64
+        - past_states.{i}.angle_state: [batch, num_heads, num_rope_angles]
+        - past_states.{i}.ssm_state: [batch, num_heads, state_size, head_dim]
+        - past_states.{i}.k_state: [batch, num_heads, state_size]
+        - past_states.{i}.v_state: [batch, num_heads, head_dim]
+
+    Outputs:
+        - logits: [batch, sequence_len, vocab_size] FLOAT
+        - present.{i}.angle_state, present.{i}.ssm_state,
+          present.{i}.k_state, present.{i}.v_state (same shapes)
+
+    All states start at zero.
+    """
+
+    model_roles: ClassVar[dict[str, str]] = {"model": "decoder"}
+
+    def build(
+        self,
+        module: nn.Module,
+        config: BaseModelConfig,
+    ) -> ModelPackage:
+        assert isinstance(config, Mamba3Config), (
+            f"SSM3CausalLMTask requires Mamba3Config, got {type(config).__name__}"
+        )
+        graph, builder = _make_graph()
+        input_ids = builder.input(
+            "input_ids",
+            dtype=ir.DataType.INT64,
+            shape=["batch", "sequence_len"],
+        )
+        h = config.num_heads
+        # LinearAttention state layout (H, d_k, d_v) = (H, state_size, head_dim)
+        shapes = {
+            "angle_state": [h, config.num_rope_angles],
+            "ssm_state": [h, config.state_size, config.head_dim],
+            "k_state": [h, config.state_size],
+            "v_state": [h, config.head_dim],
+        }
+        past_states = []
+        for i in range(config.num_hidden_layers):
+            past_states.append(
+                tuple(
+                    builder.input(
+                        f"past_states.{i}.{name}",
+                        dtype=ir.DataType.FLOAT,
+                        shape=["batch", *shape],
+                    )
+                    for name, shape in shapes.items()
+                )
+            )
+
+        logits, present_states = module(
+            builder.op, input_ids=input_ids, past_states=past_states
+        )
+
+        builder.add_output(logits, "logits")
+        for i, states in enumerate(present_states):
+            for name, value in zip(shapes, states):
+                builder.add_output(value, f"present.{i}.{name}")
+        return ModelPackage({"model": _make_model(graph)}, config=config)
