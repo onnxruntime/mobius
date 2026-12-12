@@ -41,6 +41,9 @@ from _test_configs import (
     vl_overrides,
 )
 
+from mobius._build_context import build_context
+from mobius._execution_providers import ep_registry
+from mobius._flags import override_flags
 from mobius._registry import registry
 from mobius.integrations.transformers._config_resolver import _default_task_for_model
 from mobius.tasks import get_task
@@ -180,7 +183,18 @@ def _assert_identity_roundtrip(model_type: str, config_overrides: dict) -> None:
     module = model_cls(config)
     task_name = _default_task_for_model(model_type)
     task = get_task(task_name)
-    pkg = task.build(module, config)
+    if model_type == "gpt_oss":
+        from mobius import SparseMoEExportError
+
+        with pytest.raises(SparseMoEExportError, match="Sparse MoE export unavailable"):
+            task.build(module, config)
+        return
+    # Weight names can be checked without installing the opset-29 checker schemas.
+    with (
+        override_flags(experimental_opset29=True),
+        build_context(ep_registry.require("onnx-standard")),
+    ):
+        pkg = task.build(module, config)
 
     param_names = _collect_parameter_names(pkg)
     if not param_names:

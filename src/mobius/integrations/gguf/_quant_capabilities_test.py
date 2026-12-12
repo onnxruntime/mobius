@@ -221,4 +221,4 @@ def test_selected_real_artifacts_stay_within_global_budget() -> None:
     assert runtime["target_storage_format"] == "float"
     assert runtime["compute_mode"] == "float operators"
     assert '"preserve_quantization":false' in runtime["import_route"]
-    assert "Explicit-float correctness route only" in runtime["limitations"]
+    assert "retired eager-decode, all-expert export route" in runtime["limitations"]

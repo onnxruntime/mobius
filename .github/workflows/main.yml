@@ -86,6 +86,7 @@ jobs:
           python -c "import onnx; assert onnx.defs.has('GroupedMatMul', 29); assert onnx.defs.has('DequantizePacked', 29); assert onnx.defs.has('Unpack', 29); assert 'v_num_heads' in onnx.defs.get_schema('LinearAttention', 29).attributes"
       - name: Test with pinned opset-29 schemas
         run: |
+          python -m pytest tests/build_graph -q --tb=short
           python -m pytest src/mobius tests/ep_optimization_test.py -m opset29 -q -rs \
             --cov=src --cov-report=xml:coverage-opset29.xml --cov-branch \
             --junitxml=junit-opset29.xml

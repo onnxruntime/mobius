@@ -10,8 +10,12 @@ import pytest
 import torch
 from onnxscript import GraphBuilder
 
+from mobius._build_context import build_context
 from mobius._constants import OPSET_VERSION
+from mobius._execution_providers import ep_registry
+from mobius._flags import override_flags
 from mobius._testing import create_test_builder, create_test_input, make_config
+from mobius.functions._lowering_test_utils import expand_grouped_matmul
 from mobius.models.deepseek import DeepSeekMoEGate, DeepSeekV3CausalLMModel, _DeepSeekMoEFFN
 
 
@@ -26,7 +30,7 @@ def _mlp(hidden_states: np.ndarray, weights: dict[str, np.ndarray], prefix: str)
 
 
 @pytest.mark.parametrize("scoring_func", ["sigmoid", "softmax"])
-def test_deepseek_dense_moe_fallback_matches_numpy_reference(scoring_func: str):
+def test_deepseek_grouped_moe_matches_numpy_reference(scoring_func: str):
     """Tiny grouped, bias-corrected MoE export is a portable correctness oracle."""
     rng = np.random.default_rng(7)
     config = make_config(
@@ -56,10 +60,14 @@ def test_deepseek_dense_moe_fallback_matches_numpy_reference(scoring_func: str):
         outputs=[],
         nodes=[],
         name="tiny_deepseek_dense_moe",
-        opset_imports={"": OPSET_VERSION},
+        opset_imports={"": 29},
     )
     builder = GraphBuilder(graph)
-    output = module(builder.op, hidden)
+    with (
+        override_flags(experimental_opset29=True),
+        build_context(ep_registry.require("onnx-standard")),
+    ):
+        output = module(builder.op, hidden)
     output.name = "output"
     graph.outputs.append(output)
 
@@ -76,7 +84,8 @@ def test_deepseek_dense_moe_fallback_matches_numpy_reference(scoring_func: str):
         weights[name] = values
 
     model = ir.Model(graph, ir_version=11)
-    proto = ir.to_proto(model)
+    assert sum(node.op_type == "GroupedMatMul" for node in graph) == 3
+    proto = ir.to_proto(expand_grouped_matmul(model))
     session = ort.InferenceSession(
         proto.SerializeToString(),
         providers=["CPUExecutionProvider"],
@@ -277,7 +286,12 @@ def test_noaux_tc_supports_single_expert_groups():
         name="single_expert_groups",
         opset_imports={"": OPSET_VERSION},
     )
-    output = module(GraphBuilder(graph).op, hidden)
+    with (
+        override_flags(experimental_opset29=True),
+        build_context(ep_registry.require("onnx-standard")),
+    ):
+        graph.opset_imports[""] = 29
+        output = module(GraphBuilder(graph).op, hidden)
 
     assert output is not None
     assert any(node.op_type == "TopK" for node in graph)

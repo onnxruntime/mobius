@@ -138,6 +138,7 @@ def _write_qwen4(
     mtp: bool = True,
     split: bool = False,
     shape_overrides: dict[str, tuple[int, ...]] | None = None,
+    seed: int = 42,
 ) -> Path:
     metadata = _modern_metadata(mtp=mtp)
     shapes = _modern_shapes(metadata, fused=fused)
@@ -162,7 +163,7 @@ def _write_qwen4(
                 )
         else:
             writer.add_uint32(key, value)
-    rng = np.random.default_rng(42)
+    rng = np.random.default_rng(seed)
     # Keep the combined engram table in the trailing split, just like the public files.
     for name in sorted(shapes, key=lambda x: x == "per_layer_token_embd.weight"):
         shape = shapes[name]
@@ -399,7 +400,9 @@ def test_fused_gguf_layout_prefill_and_cached_decode_against_upstream(tmp_path):
     from mobius.models.qwen4_exp import Qwen4ExpCausalLMModel
     from mobius.models.qwen4_exp_test import _reduced_huggingface_text_config
 
-    path = _write_qwen4(tmp_path / "weights.gguf", mtp=False)
+    # Avoid QSA selection-boundary ties: PyTorch does not guarantee their index
+    # ordering across platforms, whereas ONNX TopK selects the lower index.
+    path = _write_qwen4(tmp_path / "weights.gguf", mtp=False, seed=43)
     with override_flags(experimental_opset29=True):
         package = build_from_gguf(path, execution_provider="onnx-standard")
     config = package.config
