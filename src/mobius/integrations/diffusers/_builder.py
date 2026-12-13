@@ -53,6 +53,8 @@ _PIPELINE_COMPONENT_TASK_OVERRIDES: dict[str, dict[str, str]] = {
 }
 
 _PIPELINE_MODEL_TYPES: dict[str, str] = {
+    "Cosmos3OmniDiffusersPipeline": "cosmos3_omni",
+    "Cosmos3OmniModularPipeline": "cosmos3_omni",
     "MiniMaxMusic3ModularPipeline": "minimax_music3",
     "QwenImageEditPlusPipeline": "qwen_image_edit",
 }
@@ -135,6 +137,18 @@ def _init_diffusers_class_map() -> None:
         AutoencoderKLCogVideoXModel,
         CogVideoXVAEConfig,
     )
+    from mobius.models.cosmos3_audio_vae import (
+        Cosmos3AudioDecoderModel,
+        Cosmos3AudioVAEConfig,
+    )
+    from mobius.models.cosmos3_omni import (
+        Cosmos3OmniConfig,
+        Cosmos3OmniTransformerModel,
+    )
+    from mobius.models.wan_vae import (
+        AutoencoderKLWanDecoderModel,
+        WanVAEConfig,
+    )
     from mobius.models.dit import DiTConfig, DiTTransformer2DModel
     from mobius.models.flux_sd3 import (
         FluxConfig,
@@ -188,6 +202,21 @@ def _init_diffusers_class_map() -> None:
                 "qwen-image-text-encoding",
             ),
             "AutoencoderKL": (AutoencoderKLModel, VAEConfig, "vae"),
+            "AutoencoderKLWan": (
+                AutoencoderKLWanDecoderModel,
+                WanVAEConfig,
+                "wan-vae",
+            ),
+            "Cosmos3AVAEAudioTokenizer": (
+                Cosmos3AudioDecoderModel,
+                Cosmos3AudioVAEConfig,
+                "cosmos3-audio-decoder",
+            ),
+            "Cosmos3OmniTransformer": (
+                Cosmos3OmniTransformerModel,
+                Cosmos3OmniConfig,
+                "cosmos3-omni-transformer",
+            ),
             "AutoencoderKLQwenImage": (
                 AutoencoderKLQwenImageModel,
                 QwenImageVAEConfig,

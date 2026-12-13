@@ -33,6 +33,10 @@ __all__ = [
     "ComponentRole",
     "ComponentSpec",
     "ControlNetTask",
+    "Cosmos3AudioDecoderTask",
+    "Cosmos3MoTContextPrefillTask",
+    "Cosmos3MoTDenoiserTask",
+    "Cosmos3OmniTransformerTask",
     "DeepSeekV4Task",
     "DFlashDraftTask",
     "DraftTargetCausalLMTask",
@@ -118,6 +122,7 @@ __all__ = [
     "VAETask",
     "VideoDenoisingTask",
     "VideoVAETask",
+    "WanVAETask",
     "VisionLanguageTask",
     "VisionEncoderDecoderTask",
     "WorldModelTask",
@@ -242,6 +247,13 @@ from mobius.tasks._vision_language_3model import (
     QwenVLTask,
     VisionLanguageTask,
 )
+from mobius.tasks._cosmos3_omni import (
+    Cosmos3AudioDecoderTask,
+    Cosmos3MoTContextPrefillTask,
+    Cosmos3MoTDenoiserTask,
+    Cosmos3OmniTransformerTask,
+    WanVAETask,
+)
 from mobius.tasks._world_model import WorldModelTask
 
 # ---------------------------------------------------------------------------
@@ -257,6 +269,11 @@ TASK_REGISTRY: dict[str, type[ModelTask]] = {
     "codec": CodecTask,
     "clm-scoring": CLMTask,
     "controlnet": ControlNetTask,
+    "cosmos3-audio-decoder": Cosmos3AudioDecoderTask,
+    "cosmos3-mot-context-prefill": Cosmos3MoTContextPrefillTask,
+    "cosmos3-mot-denoiser": Cosmos3MoTDenoiserTask,
+    "cosmos3-omni-transformer": Cosmos3OmniTransformerTask,
+    "wan-vae": WanVAETask,
     "denoising": DenoisingTask,
     "diarization": DiarizationTask,
     "diarization-streaming": DiarizationStreamingTask,
