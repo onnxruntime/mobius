@@ -997,6 +997,9 @@ def _write_advisory_component_contract(
 
 def _reject_packed_paged_decoder(pkg: Any) -> None:
     """Reject packed page graphs before native export writes any artifacts."""
+    decoder = getattr(pkg, "split_decoder", None)
+    if isinstance(decoder, str) and decoder:
+        raise ValueError("onnx-genai does not support split prefill/decode packages.")
     if any(
         any(
             value.name == "input_ids" and value.shape is not None and len(value.shape) == 1

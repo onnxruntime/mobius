@@ -104,27 +104,42 @@ def _component_output_directory(
     return root / component_name if uses_subdirectories else root
 
 
-def _read_mtp_sidecar_name(directory: str) -> str | None:
+def _read_package_manifest(directory: str) -> tuple[str | None, str | None]:
     manifest_path = os.path.join(directory, _PACKAGE_MANIFEST)
     if not os.path.lexists(manifest_path):
-        return None
+        return None, None
     if os.path.islink(manifest_path):
         raise ValueError("ModelPackage manifest must not be a symlink.")
     if not os.path.isfile(manifest_path):
         raise ValueError(f"ModelPackage manifest is not a file: {manifest_path}.")
     with open(manifest_path) as file:
         manifest = json.load(file)
-    sidecar_name = manifest.get("mtp_head") if isinstance(manifest, dict) else None
-    if (
-        not isinstance(manifest, dict)
-        or manifest.get("format") != _PACKAGE_MANIFEST_FORMAT
-        or not isinstance(sidecar_name, str)
-        or not sidecar_name
-        or sidecar_name in {".", ".."}
-        or os.path.basename(sidecar_name) != sidecar_name
-    ):
+    if not isinstance(manifest, dict) or manifest.get("format") != _PACKAGE_MANIFEST_FORMAT:
         raise ValueError(f"Invalid ModelPackage manifest: {manifest_path}.")
-    return sidecar_name
+    if "components" in manifest and "mtp_head" not in manifest:
+        from mobius._split_package import split_paths
+
+        paths = manifest["components"]
+        if isinstance(paths, dict) and len(paths) == 2:
+            key = next((key for key in paths if key.endswith("_prefill")), None)
+            if key is not None:
+                decoder = key.removesuffix("_prefill")
+                if paths == split_paths(decoder):
+                    return None, decoder
+    elif "components" not in manifest:
+        sidecar_name = manifest.get("mtp_head")
+        if (
+            isinstance(sidecar_name, str)
+            and sidecar_name
+            and sidecar_name not in {".", ".."}
+            and os.path.basename(sidecar_name) == sidecar_name
+        ):
+            return sidecar_name, None
+    raise ValueError(f"Invalid ModelPackage manifest: {manifest_path}.")
+
+
+def _read_mtp_sidecar_name(directory: str) -> str | None:
+    return _read_package_manifest(directory)[0]
 
 
 def _write_mtp_manifest(directory: str, sidecar_name: str) -> None:
@@ -161,6 +176,10 @@ def _validate_mtp_chain(package: ModelPackage) -> None:
         if identity in seen:
             raise ValueError("ModelPackage mtp_head attachments must not contain a cycle.")
         seen.add(identity)
+        if current.split_decoder is not None and (
+            current is not package or current.mtp_head is not None
+        ):
+            raise ValueError("Split decoders cannot participate in MTP package chains.")
         component_keys: set[str] = set()
         for name in current:
             if (
@@ -440,7 +459,9 @@ def _validate_mtp_save_paths(
         os.path.islink(weight_report_path) or not os.path.isfile(weight_report_path)
     ):
         raise ValueError("ModelPackage weight-loading report output must be a real file.")
-    previous_sidecar_name = _read_mtp_sidecar_name(directory)
+    previous_sidecar_name, existing_split = _read_package_manifest(directory)
+    if existing_split is not None:
+        raise FileExistsError("Split package destinations are immutable.")
     selected = [name for name, _ in component_layout.components]
     if len(selected) > 1:
         reserved = {"policies", "adapters"}.intersection(name.casefold() for name in selected)
@@ -629,6 +650,7 @@ class ModelPackage(UserDict[str, ir.Model]):
     ) -> None:
         super().__init__(models or {})
         self.config = config
+        self.split_decoder: str | None = None
         self.gguf_quantization_report: GGUFQuantizationReport | None = None
         self.gguf_architecture = ""
         self.gguf_artifact_identity: Any = None
@@ -725,6 +747,10 @@ class ModelPackage(UserDict[str, ir.Model]):
         :attr:`mtp_head` package is saved under a collision-free directory named
         by ``.mobius-package.json``.
 
+        Split decoders colocate the two phase graphs and their shared weights
+        under the original decoder name. They require a new destination and
+        unsharded ONNX external data.
+
         Interface symbolic dimension names are preserved within each model.
         Non-contractual intermediate symbols are anonymized during serialization;
         in-memory shapes remain unchanged.
@@ -811,10 +837,34 @@ class ModelPackage(UserDict[str, ir.Model]):
         )
         if max_workers <= 0:
             raise ValueError(f"max_workers must be positive, got {max_workers}.")
-        if getattr(self, "gguf_packed_sources", None) is not None or any(
+        packed_gguf = getattr(self, "gguf_packed_sources", None) is not None or any(
             model.metadata_props.get("mobius.gguf.original_external_data") == "1"
             for model in self.values()
-        ):
+        )
+        split_files: dict[str, str] = {}
+        if self.split_decoder is not None:
+            from mobius._split_package import split_paths
+
+            split_files = split_paths(self.split_decoder)
+            if (
+                external_data != "onnx"
+                or max_shard_size_bytes is not None
+                or component_layout.filter_applied
+                or not check_weights
+                or self.draft_manifest is not None
+                or self.gguf_reuse_plan is not None
+                or packed_gguf
+            ):
+                raise ValueError(
+                    "Split decoders require a complete weighted package using unsharded "
+                    "ONNX external data, without GGUF reuse or speculative sidecars."
+                )
+            names = {name.casefold() for name in self}
+            if not split_files.keys() <= self.keys() or self.split_decoder.casefold() in (
+                names | {"adapters", "policies"}
+            ):
+                raise ValueError("Split decoder components are missing or collide.")
+        if packed_gguf:
             from mobius.integrations.gguf._packed import save_packed_package
 
             if len(component_layout.components) != len(self):
@@ -852,7 +902,9 @@ class ModelPackage(UserDict[str, ir.Model]):
                 break
             current_package = current_package.mtp_head
         if (
-            streaming_external_data or (self.export_report is not None and reuse_plan is None)
+            self.split_decoder is not None
+            or streaming_external_data
+            or (self.export_report is not None and reuse_plan is None)
         ) and _atomic_export_report:
             destination = os.path.abspath(directory)
             if os.path.lexists(destination):
@@ -917,7 +969,7 @@ class ModelPackage(UserDict[str, ir.Model]):
             and report.get("native_fp8") is False
         )
         preserved_stream = report is not None and report.get("streaming_external_data") is True
-        if dense_stream or preserved_stream:
+        if (dense_stream or preserved_stream) and not split_files:
             assert report is not None
             # onnx-ir may materialize external-data shards concurrently. Keep
             # this fallback serial so the documented bound remains one output
@@ -966,6 +1018,8 @@ class ModelPackage(UserDict[str, ir.Model]):
             raise ValueError("GGUF weight reuse currently supports one flat ONNX model only.")
 
         for name, model in selected.items():
+            if name in split_files:
+                continue
             callback = _make_progress_callback() if progress_bar else None
             if check_weights:
                 _check_weights(name, model)
@@ -1023,6 +1077,33 @@ class ModelPackage(UserDict[str, ir.Model]):
                         save_kwargs["max_workers"] = max_workers
                     ir.save(saved_model, path, **save_kwargs)
 
+        if self.split_decoder is not None:
+            from mobius._split_package import externalize_split_weights, load_split_graphs
+
+            root = Path(directory)
+            split_dir = root / self.split_decoder
+            split_dir.mkdir()
+            prefill, decode = (selected[name] for name in split_files)
+            with externalize_split_weights((prefill, decode), split_dir) as stats:
+                for name, path in split_files.items():
+                    with _anonymized_intermediate_symbolic_dimensions(selected[name]) as model:
+                        ir.save(model, root / path)
+            load_split_graphs(root, self.split_decoder, check_graphs=True)
+            (root / _PACKAGE_MANIFEST).write_text(
+                json.dumps(
+                    {"format": _PACKAGE_MANIFEST_FORMAT, "components": split_files},
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            if progress_bar:
+                print(
+                    f"Split external weights: {stats['unique']:,} unique bytes, "
+                    f"{stats['shared']:,} shared, {stats['prefill_only']:,} prefill-only, "
+                    f"{stats['decode_only']:,} decode-only."
+                )
+
         if reuse_plan is None:
             # Re-saving a loaded reuse package through the ordinary saver copies
             # all weights into ONNX external data, so any old reuse manifest in
@@ -1062,9 +1143,10 @@ class ModelPackage(UserDict[str, ir.Model]):
             _write_mtp_manifest(directory, sidecar_name)
         else:
             sidecar_name = None
-            manifest_path = os.path.join(directory, _PACKAGE_MANIFEST)
-            if os.path.isfile(manifest_path):
-                os.remove(manifest_path)
+            if not split_files:
+                manifest_path = os.path.join(directory, _PACKAGE_MANIFEST)
+                if os.path.isfile(manifest_path):
+                    os.remove(manifest_path)
         if previous_sidecar_name is not None and previous_sidecar_name != sidecar_name:
             previous_sidecar = os.path.join(directory, previous_sidecar_name)
             current_directories = (
@@ -1418,7 +1500,7 @@ class ModelPackage(UserDict[str, ir.Model]):
         if resolved_directory in ancestors:
             raise ValueError("ModelPackage MTP sidecar manifests must not contain a cycle.")
         ancestors = ancestors | {resolved_directory}
-        sidecar_name = _read_mtp_sidecar_name(directory)
+        sidecar_name, split_decoder = _read_package_manifest(directory)
         mtp_dir: str | None = None
         if sidecar_name is not None:
             mtp_dir = os.path.join(directory, sidecar_name)
@@ -1440,6 +1522,12 @@ class ModelPackage(UserDict[str, ir.Model]):
 
             packed_files = packed_model_filenames(directory)
         models: dict[str, ir.Model] = {}
+        if split_decoder is not None:
+            from mobius._split_package import load_split_graphs
+
+            if packed_files is not None:
+                raise ValueError("Split decoders do not support lossless GGUF storage.")
+            models.update(load_split_graphs(Path(directory), split_decoder))
         if packed_files is not None:
             models = {
                 filename.removesuffix(".onnx"): ir.load(os.path.join(directory, filename))
@@ -1457,6 +1545,11 @@ class ModelPackage(UserDict[str, ir.Model]):
                 continue
             model_path = os.path.join(subdir, "model.onnx")
             if os.path.isdir(subdir) and os.path.isfile(model_path):
+                if split_decoder is not None and entry.casefold() in {
+                    split_decoder.casefold(),
+                    *(name.casefold() for name in models),
+                }:
+                    raise ValueError(f"Duplicate split package component: {entry!r}.")
                 models[entry] = ir.load(model_path)
         if not models and packed_files is None:
             for filename in sorted(os.listdir(directory)):
@@ -1464,6 +1557,7 @@ class ModelPackage(UserDict[str, ir.Model]):
                     name = filename.removesuffix(".onnx")
                     models[name] = ir.load(os.path.join(directory, filename))
         package = cls(models)
+        package.split_decoder = split_decoder
         if os.path.exists(os.path.join(directory, "gguf-packed.json")) or any(
             model.metadata_props.get("mobius.gguf.original_external_data") == "1"
             for model in models.values()
@@ -1502,6 +1596,8 @@ class ModelPackage(UserDict[str, ir.Model]):
         package._load_policy_components(directory)
         if mtp_dir is not None:
             package.mtp_head = cls._load(mtp_dir, ancestors)
+            if package.mtp_head.split_decoder is not None:
+                raise ValueError("Split decoders cannot participate in MTP package chains.")
         return package
 
     def _load_policy_components(self, directory: str) -> None:

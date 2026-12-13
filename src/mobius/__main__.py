@@ -34,6 +34,7 @@ _BUILD_FEATURES: dict[str, str] = {
     "static-cache": "static_cache",
     "fp8-kv-cache": "fp8_kv_cache",
     "prune-prefill-prefix": "prune_prefill_prefix",
+    "split-prefill-decode": "split_prefill_decode",
     "text-only": "text_only",
     "glm-full-attention": "glm_full_attention",
     "paged-attention": "export_paged_attention",
@@ -169,6 +170,26 @@ def _cmd_build(args: argparse.Namespace) -> None:
     # Fold --features into the boolean build-mode attributes before any
     # validation reads them.
     _resolve_build_features(args)
+    split_prefill_decode = args.split_prefill_decode
+    if split_prefill_decode and (
+        args.runtime is not None
+        or args.external_data != "onnx"
+        or args.max_shard_size is not None
+        or args.component is not None
+        or args.optimize is not None
+        or args.no_weights
+        or args.static_cache
+        or args.fp8_kv_cache
+        or args.prune_prefill_prefix
+        or args.export_paged_attention
+        or args.glm_full_attention
+        or (args.model and args.model.endswith(".nemo"))
+    ):
+        raise SystemExit(
+            "Error: --features split-prefill-decode requires a weighted Transformers "
+            "decoder with ordinary dynamic KV, no --runtime, no --optimize and "
+            "unsharded ONNX external data."
+        )
 
     # Validate --max-seq-len requires the static-cache feature.
     if args.max_seq_len is not None and not args.static_cache:
@@ -307,7 +328,13 @@ def _cmd_build(args: argparse.Namespace) -> None:
     # that flag only applies to transformers decoder exports, so we let the
     # central build() validation reject a diffusers/unsupported repo rather
     # than silently exporting a diffusion pipeline and ignoring the flag.
-    if args.model and not args.config and not args.text_only and not is_personaplex:
+    if (
+        args.model
+        and not args.config
+        and not args.text_only
+        and not is_personaplex
+        and not split_prefill_decode
+    ):
         pipeline_index = _load_diffusers_pipeline_index(args.model, revision=revision)
         if pipeline_index is not None:
             if input_sampling_rate is not None or bwe_sampling_rate is not None:
@@ -376,6 +403,7 @@ def _cmd_build(args: argparse.Namespace) -> None:
                 fp8_kv_cache=fp8_kv_cache,
                 kv_cache_scales=kv_cache_scales,
                 prune_prefill_prefix=prune_prefill_prefix,
+                split_prefill_decode=split_prefill_decode,
                 matmul_nbits_accuracy_level=args.int4_accuracy_level,
                 glm_full_attention=args.glm_full_attention,
                 export_paged_attention=export_paged_attention,
@@ -389,6 +417,8 @@ def _cmd_build(args: argparse.Namespace) -> None:
         from mobius.models.reuse import _build_reuse, _is_reuse_checkpoint
 
         if _is_reuse_checkpoint(config_path):
+            if split_prefill_decode:
+                raise SystemExit("Error: RE-USE does not support split-prefill-decode.")
             if task not in (None, "speech-enhancement"):
                 from mobius.tasks import SpeechEnhancementTask
 
@@ -443,6 +473,7 @@ def _cmd_build(args: argparse.Namespace) -> None:
             fp8_kv_cache=fp8_kv_cache,
             kv_cache_scales=kv_cache_scales,
             prune_prefill_prefix=prune_prefill_prefix,
+            split_prefill_decode=split_prefill_decode,
             matmul_nbits_accuracy_level=args.int4_accuracy_level,
             glm_full_attention=args.glm_full_attention,
             export_paged_attention=export_paged_attention,
@@ -479,6 +510,7 @@ def _cmd_build(args: argparse.Namespace) -> None:
             fp8_kv_cache=fp8_kv_cache,
             kv_cache_scales=kv_cache_scales,
             prune_prefill_prefix=prune_prefill_prefix,
+            split_prefill_decode=split_prefill_decode,
             matmul_nbits_accuracy_level=args.int4_accuracy_level,
             glm_full_attention=args.glm_full_attention,
             export_paged_attention=export_paged_attention,
@@ -572,8 +604,16 @@ def _save_package(
     )
     selected = [name for name in pkg if components is None or components(name)]
     use_subfolders = len(selected) > 1
+    split_paths = {}
+    decoder = getattr(pkg, "split_decoder", None)
+    if isinstance(decoder, str):
+        from mobius._split_package import split_paths as decoder_paths
+
+        split_paths = decoder_paths(decoder)
     for name in selected:
-        if use_subfolders:
+        if name in split_paths:
+            path = os.path.join(output_dir, *split_paths[name].split("/"))
+        elif use_subfolders:
             path = os.path.join(output_dir, name, "model.onnx")
         else:
             path = os.path.join(output_dir, "model.onnx")
