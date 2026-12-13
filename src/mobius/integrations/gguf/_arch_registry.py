@@ -1824,6 +1824,21 @@ _SPECS: tuple[GGUFArchitectureSpec, ...] = (
             "deferred."
         ),
     ),
+    GGUFArchitectureSpec(
+        gguf_arch="hy_v4",
+        model_type="hy_v4",
+        module_type="Hy4GGUFModel",
+        tensor_map_recipe=("hy_v4_native",),
+        config_postprocessor="hy_v4",
+        reason=(
+            "Final Hy4 defaults to BF16 with FP32 precision islands; original external "
+            "GGUF bytes, compressed MLA state, shared DSA and GroupedMatMul-29 experts "
+            "are preserved. Optional original mmproj and official safetensors DFly2 "
+            "components include media insertion and 3-axis M-RoPE. Requires experimental "
+            "opset 29 and onnx-standard. Static cache and nonstandard STQ1_0 type 44 are "
+            "unsupported; full-checkpoint runtime and speculative scheduling are not qualified."
+        ),
+    ),
     # ------------------------- Remaining conventional-attention MoE (audited/deferred)
     GGUFArchitectureSpec(
         gguf_arch="arctic",

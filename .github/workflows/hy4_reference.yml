@@ -1,0 +1,77 @@
+name: Hy4 reference parity
+
+on:
+  pull_request:
+    paths:
+      - "src/mobius/**"
+      - "scripts/setup_hy4_reference.py"
+      - ".github/workflows/hy4_reference.yml"
+      - "pyproject.toml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hy4-reference:
+    name: Pinned Hy4 BF16/F32 reference and original-source roundtrips
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
+      MAX_JOBS: "2"
+      CUDA_VISIBLE_DEVICES: ""
+      HF_HUB_OFFLINE: "1"
+      MOBIUS_HY4_ANGELSPEC_SOURCE: .hy4-reference-oracle
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+      - name: Install CPU reference dependencies
+        run: |
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[testing,transformers]" "gguf>=0.10.0" ninja
+          pip install --no-cache-dir --force-reinstall \
+            https://github.com/huggingface/transformers/archive/61a74f023997861252da227d113bb57c18e03067.zip
+          pip install --no-cache-dir --no-deps --force-reinstall \
+            https://github.com/onnx/onnx/archive/cb7fbbff6b743c379d715386ee1a8c09c48bf99a.tar.gz
+      - name: Provision immutable AngelSpec source and verify opset schemas
+        run: |
+          python scripts/setup_hy4_reference.py "$MOBIUS_HY4_ANGELSPEC_SOURCE"
+          python - <<'PY'
+          import onnx
+          for name in ("GroupedMatMul", "DequantizePacked"):
+              assert onnx.defs.get_schema(name, 29).since_version == 29, name
+          PY
+      - name: Run numerical, processor and persisted-package tests
+        run: |
+          python -m pytest \
+            src/mobius/integrations/gguf/_hy_v4_test.py \
+            src/mobius/integrations/gguf/_hy_v4_vision_test.py \
+            src/mobius/integrations/gguf/_hy_v4_dfly2_test.py \
+            -q -rs --tb=short --junitxml=hy4-reference.xml
+      - name: Require execution of every numerical matrix variant
+        if: ${{ !cancelled() }}
+        run: |
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse("hy4-reference.xml").findall(".//testcase")
+          assert cases
+          assert not any(c.find("skipped") is not None for c in cases), "Reference tests skipped"
+          assert not any(c.find("failure") is not None or c.find("error") is not None for c in cases)
+          assert any(c.attrib["name"] == "test_metadata_only_primary_shard_remains_sealed" for c in cases)
+          for name, count in (
+              ("test_prefill_cached_decode_and_original_bytes", 16),
+              ("test_original_draft_components_and_read_only_state", 4),
+              ("test_public_mixed_original_package_roundtrip", 6),
+          ):
+              selected = [c for c in cases if c.attrib["name"].startswith(name + "[")]
+              assert len(selected) == count, (name, len(selected), count)
+          PY
+      - name: Preserve reference test report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: hy4-reference
+          path: hy4-reference.xml

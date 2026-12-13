@@ -103,6 +103,7 @@ from mobius.models import (
     HunYuanMoEV1CausalLMModel,
     HunYuanV1DenseCausalLMModel,
     HunYuanVLMoTModel,
+    Hy4GGUFModel,
     HyV3CausalLMModel,
     HyV3MtpModel,
     InternLM2CausalLMModel,
@@ -680,6 +681,9 @@ _REGISTRATIONS: dict[str, ModelRegistration] = {
     ),
     "HyV3MtpModel": ModelRegistration(
         HyV3MtpModel, task="hy-v3-mtp", family="hunyuan", variant="mtp"
+    ),
+    "Hy4GGUFModel": ModelRegistration(
+        Hy4GGUFModel, task="hy4-text-generation", family="hunyuan", variant="gguf"
     ),
     "Eagle3LlamaForCausalLM": ModelRegistration(
         Eagle3DraftModel,
