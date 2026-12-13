@@ -99,6 +99,11 @@ the tokenizer can use a different generation stop token.
 See [Qwen4 contracts and official safetensors usage](build.md#qwen4-35b-a3b)
 for state/precision limitations. Full-checkpoint runtime inference is not qualified.
 
+## Kimi K3.1 Pro text
+
+`kimi-k31` exports original-byte text GGUF using **BF16 by default** (explicit F32 supported).
+See [K3.1 contracts and verified KarLex variants](build.md#kimi-k31-pro) for native MXFP4, vision, DSpark, state and runtime boundaries.
+
 ## Signature
 
 ```python

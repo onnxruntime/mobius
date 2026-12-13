@@ -2525,6 +2525,11 @@
       "opset29_fixture_graph_checker": "blocked"
     },
     {
+      "architecture": "kimi-k31",
+      "legacy_graph_verdict": "not-present-at-survey-time",
+      "opset29_fixture_graph_checker": "not-probed"
+    },
+    {
       "architecture": "kimi-linear",
       "legacy_graph_verdict": "supported",
       "opset29_fixture_graph_checker": "blocked"

@@ -5,8 +5,8 @@
 
 The census is vendored so coverage is *measurable*, not so it can be claimed.
 These tests assert the separation directly: mobius covers a small, named subset
-of the 147 upstream architectures plus one separately pinned post-census
-artifact, everything else resolves to an explicit refusal with a reason, and no
+of the 147 upstream architectures plus two separately pinned post-census
+artifacts, everything else resolves to an explicit refusal with a reason, and no
 architecture becomes "supported" merely by appearing in the data file.
 """
 
@@ -57,7 +57,7 @@ class TestPinIntegrity:
         assert UPSTREAM_COMMIT == "8d9af256337d1a501250f9bbf4c0859a654bddd6"
 
     def test_counts_match_the_survey(self) -> None:
-        assert len(upstream_architectures()) == 148
+        assert len(upstream_architectures()) == 149
         assert len(upstream_quant_types()) == 43
 
     def test_known_upstream_facts_survive_the_trim(self) -> None:
@@ -67,9 +67,9 @@ class TestPinIntegrity:
         assert not archs["gptj"].cpp_loader
         # clip is the mmproj sidecar cohort.
         assert archs["clip"].cohort == "C08-multimodal-projector"
-        # 47 architectures switch tensor shape on expert_count rather than on name.
+        # 47 census architectures and the separately pinned K3.1 extension.
         dual = [a for a in archs.values() if a.dual_moe]
-        assert len(dual) == 47
+        assert len(dual) == 48
 
     def test_multimodal_text_census_is_explicit(self) -> None:
         assert not (_PINNED_VLM_TEXT_ARCHITECTURES - upstream_architectures().keys())
@@ -84,7 +84,7 @@ class TestCoverageIsHonest:
     """Being in the census must never imply being supported."""
 
     def test_every_upstream_architecture_has_one_explicit_verdict(self) -> None:
-        assert len(iter_arch_specs()) == len(upstream_architectures()) == 148
+        assert len(iter_arch_specs()) == len(upstream_architectures()) == 149
         assert {spec.gguf_arch for spec in iter_arch_specs()} == set(upstream_architectures())
         assert len(supported_architectures()) < len(upstream_architectures())
 

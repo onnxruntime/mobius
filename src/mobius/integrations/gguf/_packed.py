@@ -144,6 +144,11 @@ def use_original_gguf_decay(module, config) -> frozenset[str]:
     """Replace proven DeltaNet classes with direct negative-decay consumers."""
     from mobius.components import GatedDeltaNet, OriginalDecayGatedDeltaNet
     from mobius.integrations.gguf._builder import _replace_child_module
+    from mobius.models.kimi_k3 import KimiK3DeltaAttention
+    from mobius.models.kimi_k31 import (
+        KimiK31DeltaAttention,
+        OriginalDecayKimiK31DeltaAttention,
+    )
     from mobius.models.qwen4_exp import Qwen4ExpGatedDeltaNet
     from mobius.models.qwen35 import Qwen35GatedDeltaNet
 
@@ -153,11 +158,14 @@ def use_original_gguf_decay(module, config) -> frozenset[str]:
     class OriginalDecayQwen4Exp(OriginalDecayGatedDeltaNet, Qwen4ExpGatedDeltaNet):
         """Retain the source model's convolution and output-gate normalization."""
 
-    replacements = {
+    replacements: dict[type, type] = {
         GatedDeltaNet: OriginalDecayGatedDeltaNet,
         Qwen35GatedDeltaNet: OriginalDecayQwen35,
         Qwen4ExpGatedDeltaNet: OriginalDecayQwen4Exp,
     }
+    if config.model_type == "kimi_k31":
+        replacements[KimiK3DeltaAttention] = OriginalDecayKimiK31DeltaAttention
+        replacements[KimiK31DeltaAttention] = OriginalDecayKimiK31DeltaAttention
     paths = set()
     for name, child in list(module.named_modules()):
         replacement = replacements.get(type(child))
@@ -777,11 +785,9 @@ def _bind_packed_model(
     state = {}
     records = []
     sources: dict[str, _PackedSource] = {}
-    for name in source.tensor_names:
-        target = mapper(name, source.architecture)
-        if target is None:
-            continue
-        owner = source.tensor_source_model(name)
+    # Metadata-only shards are part of the immutable model, even though no
+    # external initializer points into them.
+    for owner in source.source_models:
         path = owner._path.resolve()
         if (
             path.name
@@ -805,6 +811,17 @@ def _bind_packed_model(
                 f"GGUF sources share filename {path.name!r} in different directories; "
                 "place uniquely named original shards beside one another before building."
             )
+        sources[path.name] = {
+            "size": owner.source_size,
+            "sha256": owner.source_sha256(),
+            "path": str(path),
+        }
+    for name in source.tensor_names:
+        target = mapper(name, source.architecture)
+        if target is None:
+            continue
+        owner = source.tensor_source_model(name)
+        path = owner._path.resolve()
         offset, length, qtype = owner.tensor_storage_range(name)
         shape = owner.get_tensor_shape(name)
         dtype = _FLOAT_TYPES.get(qtype)
@@ -869,12 +886,6 @@ def _bind_packed_model(
         layout.remember(proxy, value)
         state[target] = proxy
         records.append((name, qtype, length))
-        if path.name not in sources:
-            sources[path.name] = {
-                "size": owner.source_size,
-                "sha256": owner.source_sha256(),
-                "path": str(path),
-            }
     with layout:
         if preprocess is None:
             state = process_tensors(state, config)
@@ -921,10 +932,12 @@ def _bind_packed_model(
     model.graph.extend(layout.nodes)
     model.graph.sort()
     _restore_expert_banks(model)
-    _validate_grouped_packed_banks(model, routed_packed)
-    _select_packed_rows(model)
     from onnxscript import optimizer
 
+    # Bridge components bind only a subset of the checkpoint's source expressions.
+    optimizer.remove_unused_nodes(model)
+    _validate_grouped_packed_banks(model, routed_packed.intersection(model.graph.initializers))
+    _select_packed_rows(model)
     optimizer.remove_unused_nodes(model)
     model.metadata_props["mobius.gguf.original_external_data"] = "1"
     model.metadata_props["mobius.gguf.sources"] = json.dumps(

@@ -94,6 +94,7 @@ from mobius._configs._base import (
     _shallow_fields,
     _shared_expert_size,
 )
+from mobius._configs._kimi_k31 import KimiK31Config
 from mobius._configs._quantization import (
     QuantizationConfig,
     QuantizationOverride,
@@ -156,6 +157,7 @@ __all__ = [
     "JambaConfig",
     "JetMoeConfig",
     "KimiK3Config",
+    "KimiK31Config",
     "KimiLinearConfig",
     "Lfm2Config",
     "Lfm2MoeConfig",

@@ -1334,7 +1334,7 @@ def _raise_for_invalid_kimi_linear_tensor_contract(gguf_model) -> None:
 
 def _raise_for_invalid_kimi_k3_tensor_contract(gguf_model) -> None:
     """Validate Kimi-K3 metadata, layer families, storage, and exact tensor closure."""
-    if gguf_model.architecture != "kimi-k3":
+    if gguf_model.architecture not in {"kimi-k3", "kimi-k31"}:
         return
 
     import numpy as np
@@ -1347,7 +1347,7 @@ def _raise_for_invalid_kimi_k3_tensor_contract(gguf_model) -> None:
             f"Kimi-K3 supports only pinned GGUF v3, got v{gguf_model.format_version}"
         )
     metadata = gguf_model.metadata
-    arch = "kimi-k3"
+    arch = gguf_model.architecture
     layers, layer_types, mtp_count = _derive_hybrid_layout(
         arch, metadata, gguf_model.tensor_names
     )
@@ -1434,6 +1434,25 @@ def _raise_for_invalid_kimi_k3_tensor_contract(gguf_model) -> None:
         name: tuple(int(dim) for dim in gguf_model.get_tensor_shape(name))
         for name in gguf_model.tensor_names
     }
+    if arch == "kimi-k31":
+        index_heads = int(metadata[f"{arch}.attention.indexer.head_count"])
+        index_dim = int(metadata[f"{arch}.attention.indexer.key_length"])
+        index_topk = int(metadata[f"{arch}.attention.indexer.top_k"])
+        index_eps = float(metadata.get(f"{arch}.attention.layer_norm_epsilon", 1e-5))
+        if (
+            min(index_heads, index_dim, index_topk) <= 0
+            or not math.isfinite(index_eps)
+            or index_eps <= 0
+        ):
+            raise ValueError("Kimi K3.1 requires positive finite indexer geometry/epsilon")
+        index_types = metadata.get(f"{arch}.attention.indexer.types")
+        if index_types is not None and (
+            not isinstance(index_types, (list, tuple, np.ndarray))
+            or list(index_types) != [1] * layers
+        ):
+            raise ValueError(
+                "Kimi K3.1 currently requires every DSA layer to run its own indexer"
+            )
     vocab = int(
         metadata.get(
             f"{arch}.vocab_size",
@@ -1447,6 +1466,12 @@ def _raise_for_invalid_kimi_k3_tensor_contract(gguf_model) -> None:
         "output_res_score.weight": (hidden,),
     }
     projection_width = heads * kda_dim
+    conv_shapes: tuple[tuple[int, ...], ...] = (
+        (1, projection_width, 1, conv),
+        (1, projection_width, conv),
+    )
+    if arch == "kimi-k31":
+        conv_shapes += ((projection_width, 1, conv),)
     nope_dim = qk_dim - extra_dim
     for layer, layer_type in enumerate(layer_types):
         prefix = f"blk.{layer}."
@@ -1464,18 +1489,9 @@ def _raise_for_invalid_kimi_k3_tensor_contract(gguf_model) -> None:
                     prefix + "attn_q.weight": (projection_width, hidden),
                     prefix + "attn_k.weight": (projection_width, hidden),
                     prefix + "attn_v.weight": (projection_width, hidden),
-                    prefix + "ssm_conv1d_q.weight": (
-                        (1, projection_width, 1, conv),
-                        (1, projection_width, conv),
-                    ),
-                    prefix + "ssm_conv1d_k.weight": (
-                        (1, projection_width, 1, conv),
-                        (1, projection_width, conv),
-                    ),
-                    prefix + "ssm_conv1d_v.weight": (
-                        (1, projection_width, 1, conv),
-                        (1, projection_width, conv),
-                    ),
+                    prefix + "ssm_conv1d_q.weight": conv_shapes,
+                    prefix + "ssm_conv1d_k.weight": conv_shapes,
+                    prefix + "ssm_conv1d_v.weight": conv_shapes,
                     prefix + "ssm_f_a.weight": (kda_dim, hidden),
                     prefix + "ssm_f_b.weight": (projection_width, kda_dim),
                     prefix + "ssm_beta.weight": (heads, hidden),
@@ -1498,6 +1514,16 @@ def _raise_for_invalid_kimi_k3_tensor_contract(gguf_model) -> None:
                     prefix + "attn_output.weight": (hidden, heads * value_dim),
                 }
             )
+            if arch == "kimi-k31":
+                required.update(
+                    {
+                        prefix + "indexer.attn_q_b.weight": (index_heads * index_dim, q_rank),
+                        prefix + "indexer.attn_k.weight": (index_dim, hidden),
+                        prefix + "indexer.k_norm.weight": (index_dim,),
+                        prefix + "indexer.k_norm.bias": (index_dim,),
+                        prefix + "indexer.proj.weight": (index_heads, hidden),
+                    }
+                )
             fused = prefix + "attn_kv_b.weight"
             split_k = prefix + "attn_k_b.weight"
             split_v = prefix + "attn_v_b.weight"
@@ -1580,6 +1606,7 @@ def _raise_for_invalid_kimi_k3_tensor_contract(gguf_model) -> None:
             ("_norm.weight", "ssm_a", "ssm_dt.bias", "exp_probs_b.bias", "_res_score.weight")
         )
         or "conv1d" in name
+        or ".indexer.k_norm." in name
     }
     invalid_storage = []
     for name, _raw, qtype, _shape in gguf_model.tensor_items_raw():
@@ -7011,19 +7038,29 @@ def build_from_gguf(
             f"static_cache=True is not supported for recurrent {model_type} GGUF models; "
             "they carry per-layer conv_state and ssm_state rather than a KV cache."
         )
-    if static_cache and gguf_arch in {"kimi-linear", "kimi-k3"}:
+    if static_cache and gguf_arch in {"kimi-linear", "kimi-k3", "kimi-k31"}:
         raise ValueError(
             f"{gguf_arch} does not support static cache: KDA layers carry three "
             "convolution histories and one recurrent matrix state"
         )
-    if gguf_arch in {"kimi-linear", "kimi-k3"}:
-        from mobius.tasks import KimiK3CausalLMTask, KimiLinearCausalLMTask
+    if gguf_arch in {"kimi-linear", "kimi-k3", "kimi-k31"}:
+        from mobius.tasks import (
+            KimiK3CausalLMTask,
+            KimiK31CausalLMTask,
+            KimiLinearCausalLMTask,
+        )
 
         expected_task, task_class = (
             ("kimi-linear-text-generation", KimiLinearCausalLMTask)
             if gguf_arch == "kimi-linear"
             else ("kimi-k3-text-generation", KimiK3CausalLMTask)
         )
+        if gguf_arch == "kimi-k31":
+            if not lossless_packed or execution_provider != "onnx-standard":
+                raise ValueError(
+                    "Kimi K3.1 requires original-byte opset-29 onnx-standard export"
+                )
+            expected_task, task_class = "kimi-k31-text-generation", KimiK31CausalLMTask
         if task is not None and task != expected_task and not isinstance(task, task_class):
             raise ValueError(
                 f"{gguf_arch} GGUF only supports the dedicated {expected_task!r} "
