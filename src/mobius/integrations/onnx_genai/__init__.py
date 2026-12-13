@@ -66,6 +66,10 @@ from mobius.integrations.onnx_genai.inference_metadata import (
     write_multimodal_pipeline_metadata,
     write_speech_to_text_pipeline_metadata,
 )
+from mobius.integrations.onnx_genai.world_model_metadata import (
+    WorldModelMetadataSpec,
+    build_world_model_workflow_metadata,
+)
 from mobius.integrations.onnx_genai.package_facts import (
     IMAGE_PLACEHOLDER_ROLE,
     MEDIA_TOKEN_ROLES,
