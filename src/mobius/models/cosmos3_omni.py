@@ -34,10 +34,16 @@ Qwen3-VL routing logic.
 
 from __future__ import annotations
 
+import dataclasses
+import math
 import re
 
+import onnx_ir as ir
 import torch
+from onnxscript import OpBuilder, nn
 
+from mobius.components import Linear, RMSNorm, SiLU
+from mobius.components._diffusion import TimestepEmbedding
 from mobius.models.qwen_vl import Qwen3VL3ModelCausalLMModel
 
 # --- Unified-checkpoint keys that belong to the Generator / Sound / Action
@@ -166,15 +172,6 @@ class Cosmos3OmniReasonerModel(Qwen3VL3ModelCausalLMModel):
 #     supporting vision + optional sound + optional action tokens dynamically.
 # ---------------------------------------------------------------------------
 
-import dataclasses
-import math
-
-import onnx_ir as ir
-from onnxscript import OpBuilder, nn
-
-from mobius.components import Linear, RMSNorm, SiLU
-from mobius.components._diffusion import TimestepEmbedding
-
 
 @dataclasses.dataclass
 class Cosmos3OmniConfig:
@@ -296,7 +293,9 @@ def _apply_rotary_half(
 ) -> ir.Value:
     """Apply rotary embedding ``x * cos + rotate_half(x) * sin`` on ``[seq, heads, head_dim]``."""
     half = head_dim // 2
-    x1, x2 = op.Split(x, op.Constant(value_ints=[half, half]), axis=-1, _outputs=2)
+    axis = op.Constant(value_ints=[-1])
+    x1 = op.Slice(x, op.Constant(value_ints=[0]), op.Constant(value_ints=[half]), axis)
+    x2 = op.Slice(x, op.Constant(value_ints=[half]), op.Constant(value_ints=[head_dim]), axis)
     rot = op.Concat(op.Neg(x2), x1, axis=-1)
     return op.Add(op.Mul(x, cos), op.Mul(rot, sin))
 
@@ -339,7 +338,9 @@ class _Cosmos3MLP(nn.Module):
             h = op.Relu(self.up_proj(op, x))
             return self.down_proj(op, op.Mul(h, h))
         assert self.gate_proj is not None and self._silu is not None
-        return self.down_proj(op, op.Mul(self._silu(op, self.gate_proj(op, x)), self.up_proj(op, x)))
+        return self.down_proj(
+            op, op.Mul(self._silu(op, self.gate_proj(op, x)), self.up_proj(op, x))
+        )
 
 
 class _Embedding(nn.Module):
@@ -432,11 +433,15 @@ class _MoTUnderstandingSelfAttn(nn.Module):
         )
         k = op.Reshape(
             self.to_k(op, h),
-            op.Concat(seq, op.Constant(value_ints=[self._num_kv_heads, self._head_dim]), axis=0),
+            op.Concat(
+                seq, op.Constant(value_ints=[self._num_kv_heads, self._head_dim]), axis=0
+            ),
         )
         v = op.Reshape(
             self.to_v(op, h),
-            op.Concat(seq, op.Constant(value_ints=[self._num_kv_heads, self._head_dim]), axis=0),
+            op.Concat(
+                seq, op.Constant(value_ints=[self._num_kv_heads, self._head_dim]), axis=0
+            ),
         )
         if self._qk_norm and self.norm_q is not None and self.norm_k is not None:
             q = self.norm_q(op, q)
@@ -546,11 +551,15 @@ class _MoTGenerationSelfAttn(nn.Module):
         )
         k = op.Reshape(
             self.add_k_proj(op, h),
-            op.Concat(seq, op.Constant(value_ints=[self._num_kv_heads, self._head_dim]), axis=0),
+            op.Concat(
+                seq, op.Constant(value_ints=[self._num_kv_heads, self._head_dim]), axis=0
+            ),
         )
         v = op.Reshape(
             self.add_v_proj(op, h),
-            op.Concat(seq, op.Constant(value_ints=[self._num_kv_heads, self._head_dim]), axis=0),
+            op.Concat(
+                seq, op.Constant(value_ints=[self._num_kv_heads, self._head_dim]), axis=0
+            ),
         )
         q = _apply_rotary_half(op, self.norm_added_q(op, q), cos_gen, sin_gen, self._head_dim)
         k = _apply_rotary_half(op, self.norm_added_k(op, k), cos_gen, sin_gen, self._head_dim)
@@ -743,7 +752,9 @@ class Cosmos3MoTDenoiserModel(nn.Module):
 
         # 1. Embed active generation modalities and concatenate along sequence axis 0.
         v_tok = self.proj_in(op, vision_patches)
-        v_tok = op.Add(v_tok, self._embed_timesteps(op, vision_timesteps, vision_noisy_mask, v_tok))
+        v_tok = op.Add(
+            v_tok, self._embed_timesteps(op, vision_timesteps, vision_noisy_mask, v_tok)
+        )
         segments = [v_tok]
         n_v = op.Shape(v_tok, start=0, end=1)
 
@@ -836,9 +847,11 @@ class Cosmos3MoTDenoiserModel(nn.Module):
             "action_modality_embed",
             "norm_moe_gen.",
         )
-        out: dict[str, torch.Tensor] = {}
-        for key, value in state_dict.items():
-            if key.startswith(gen_prefixes) or (
+        return {
+            key: value
+            for key, value in state_dict.items()
+            if key.startswith(gen_prefixes)
+            or (
                 key.startswith("layers.")
                 and (
                     "moe_gen" in key
@@ -846,8 +859,263 @@ class Cosmos3MoTDenoiserModel(nn.Module):
                     or ".to_add_out." in key
                     or ".norm_added_" in key
                 )
+            )
+        }
+
+
+class Cosmos3EmbedTokensModel(nn.Module):
+    """Zero-copy BF16 token embedding lookup.
+
+    Shares ``embed_tokens.weight`` from ``transformer/*.safetensors`` without
+    uploading the 1.24 GB vocab table to GPU.
+    """
+
+    config_class = Cosmos3OmniConfig
+    category = "Multimodal"
+
+    def __init__(self, config: Cosmos3OmniConfig):
+        super().__init__()
+        self.config = config
+        self.embed_tokens = _Embedding(config.vocab_size, config.hidden_size)
+
+    def forward(self, op: OpBuilder, input_ids: ir.Value) -> ir.Value:
+        ids_1d = op.Reshape(input_ids, op.Constant(value_ints=[-1]))
+        return self.embed_tokens(op, ids_1d)
+
+    def preprocess_weights(
+        self, state_dict: dict[str, torch.Tensor]
+    ) -> dict[str, torch.Tensor]:
+        return {k: v for k, v in state_dict.items() if k == "embed_tokens.weight"}
+
+
+class _MoTReasonerSelfAttn(nn.Module):
+    """Fixed-capacity FP16 in-place KV causal self-attention.
+
+    Uses exact ``layers.i.self_attn.*`` parameter names.
+    """
+
+    def __init__(self, config: Cosmos3OmniConfig):
+        super().__init__()
+        self._num_heads = config.num_attention_heads
+        self._num_kv_heads = config.num_key_value_heads
+        self._head_dim = config.head_dim
+        self._dtype = config.dtype
+        self.to_q = Linear(
+            config.hidden_size, self._num_heads * self._head_dim, bias=config.attention_bias
+        )
+        self.to_k = Linear(
+            config.hidden_size, self._num_kv_heads * self._head_dim, bias=config.attention_bias
+        )
+        self.to_v = Linear(
+            config.hidden_size, self._num_kv_heads * self._head_dim, bias=config.attention_bias
+        )
+        self.to_out = Linear(
+            self._num_heads * self._head_dim, config.hidden_size, bias=config.attention_bias
+        )
+        self.norm_q = (
+            RMSNorm(self._head_dim, eps=config.rms_norm_eps)
+            if config.qk_norm_for_text
+            else None
+        )
+        self.norm_k = (
+            RMSNorm(self._head_dim, eps=config.rms_norm_eps)
+            if config.qk_norm_for_text
+            else None
+        )
+
+    def forward(
+        self,
+        op: OpBuilder,
+        h: ir.Value,
+        cos_und: ir.Value,
+        sin_und: ir.Value,
+        past_k: ir.Value,
+        past_v: ir.Value,
+        scatter_indices: ir.Value,
+        attn_mask: ir.Value,
+    ) -> tuple[ir.Value, ir.Value, ir.Value]:
+        q = op.Reshape(
+            self.to_q(op, h),
+            op.Constant(value_ints=[-1, self._num_heads, self._head_dim]),
+        )
+        k = op.Reshape(
+            self.to_k(op, h),
+            op.Constant(value_ints=[-1, self._num_kv_heads, self._head_dim]),
+        )
+        v = op.Reshape(
+            self.to_v(op, h),
+            op.Constant(value_ints=[-1, self._num_kv_heads, self._head_dim]),
+        )
+        if self.norm_q is not None:
+            q = self.norm_q(op, q)
+        if self.norm_k is not None:
+            k = self.norm_k(op, k)
+        q = _apply_rotary_half(op, q, cos_und, sin_und, self._head_dim)
+        k = _apply_rotary_half(op, k, cos_und, sin_und, self._head_dim)
+        q_4d = op.Unsqueeze(op.Transpose(q, perm=[1, 0, 2]), [0])
+        k_4d = op.Unsqueeze(op.Transpose(k, perm=[1, 0, 2]), [0])
+        v_4d = op.Unsqueeze(op.Transpose(v, perm=[1, 0, 2]), [0])
+        k_f16 = op.Cast(k_4d, to=int(ir.DataType.FLOAT16))
+        v_f16 = op.Cast(v_4d, to=int(ir.DataType.FLOAT16))
+        present_k = op.ScatterElements(past_k, scatter_indices, k_f16, axis=2)
+        present_v = op.ScatterElements(past_v, scatter_indices, v_f16, axis=2)
+        attn = op.Attention(
+            q_4d,
+            op.Cast(present_k, to=int(self._dtype)),
+            op.Cast(present_v, to=int(self._dtype)),
+            attn_mask,
+            is_causal=0,
+            scale=self._head_dim**-0.5,
+        )
+        attn = op.Transpose(op.Squeeze(attn, [0]), perm=[1, 0, 2])
+        attn = op.Reshape(
+            attn,
+            op.Constant(value_ints=[-1, self._num_heads * self._head_dim]),
+        )
+        return self.to_out(op, attn), present_k, present_v
+
+
+class _MoTReasonerLayer(nn.Module):
+    """Fixed-capacity in-place KV causal understanding layer for ``/v1/chat/completions``."""
+
+    def __init__(self, config: Cosmos3OmniConfig):
+        super().__init__()
+        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.self_attn = _MoTReasonerSelfAttn(config)
+        self.mlp = _Cosmos3MLP(
+            config.hidden_size, config.intermediate_size, hidden_act=config.hidden_act
+        )
+
+    def forward(
+        self,
+        op: OpBuilder,
+        und_seq: ir.Value,
+        cos_und: ir.Value,
+        sin_und: ir.Value,
+        past_k: ir.Value,
+        past_v: ir.Value,
+        scatter_indices: ir.Value,
+        attn_mask: ir.Value,
+    ) -> tuple[ir.Value, ir.Value, ir.Value]:
+        h = self.input_layernorm(op, und_seq)
+        attn_out, present_k, present_v = self.self_attn(
+            op, h, cos_und, sin_und, past_k, past_v, scatter_indices, attn_mask
+        )
+        und_seq = op.Add(und_seq, attn_out)
+        und_seq = op.Add(und_seq, self.mlp(op, self.post_attention_layernorm(op, und_seq)))
+        return und_seq, present_k, present_v
+
+
+class Cosmos3MoTReasonerModel(nn.Module):
+    """Fixed-capacity FP16 in-place KV autoregressive understanding decoder.
+
+    Shares ``transformer/*.safetensors`` weights (``layers.*`` understanding pathway,
+    ``norm``, and ``lm_head``) with zero duplicated external data and 100% whole-graph
+    Drift Metal compilation (``ScatterElements`` + ``LessOrEqual`` position mask).
+    """
+
+    config_class = Cosmos3OmniConfig
+    category = "Multimodal"
+
+    def __init__(self, config: Cosmos3OmniConfig, *, kv_cache_capacity: int = 4096):
+        super().__init__()
+        self.config = config
+        self.kv_cache_capacity = kv_cache_capacity
+        self.layers = nn.ModuleList(
+            [_MoTReasonerLayer(config) for _ in range(config.num_hidden_layers)]
+        )
+        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.lm_head = Linear(config.hidden_size, config.vocab_size, bias=False)
+
+    def forward(
+        self,
+        op: OpBuilder,
+        inputs_embeds: ir.Value,
+        position_ids: ir.Value,
+        *past_kv: ir.Value,
+    ) -> tuple[ir.Value, ...]:
+        """Run fixed-capacity in-place KV forward on embeddings and positions.
+
+        Takes ``inputs_embeds [seq, hidden_size]`` and ``position_ids [1, seq]``.
+        Uses ``ScatterElements`` along axis 2 into FP16 ``past_kv`` with a
+        ``LessOrEqual`` causal slot mask so Drift Metal compiles the entire
+        36-layer graph once and updates KV in place with zero copies.
+        Returns ``(logits [1, vocab_size], present_kv.0.k, present_kv.0.v, ...)``.
+        """
+        und_seq = inputs_embeds
+
+        # 1D text mRoPE (identical to 3D mRoPE when T == H == W == position_ids).
+        half = self.config.head_dim // 2
+        inv_freq_vals = [
+            1.0 / (self.config.rope_theta ** (2.0 * i / self.config.head_dim))
+            for i in range(half)
+        ]
+        pos_1d = op.Squeeze(position_ids, [0])
+        pos_f32 = op.Cast(pos_1d, to=int(ir.DataType.FLOAT))
+        freqs = op.Mul(
+            op.Unsqueeze(pos_f32, [1]),
+            op.Reshape(
+                op.Constant(value_floats=inv_freq_vals), op.Constant(value_ints=[1, half])
+            ),
+        )
+        emb = op.Concat(freqs, freqs, axis=-1)
+        cos_und = op.Unsqueeze(op.Cos(emb), [1])
+        sin_und = op.Unsqueeze(op.Sin(emb), [1])
+        if self.config.dtype != ir.DataType.FLOAT:
+            cos_und = op.Cast(cos_und, to=int(self.config.dtype))
+            sin_und = op.Cast(sin_und, to=int(self.config.dtype))
+
+        # Fixed-capacity slot mask + ScatterElements indices matching Drift Metal's
+        # single-copy in-place host-alias pattern (axis=2, Unsqueeze axes=[1, 3]).
+        slots = op.Constant(value_ints=list(range(self.kv_cache_capacity)))
+        pos_4d = op.Unsqueeze(position_ids, [1, 3])  # [1, 1, seq, 1]
+        attn_mask = op.LessOrEqual(slots, pos_4d)  # [1, 1, seq, capacity]
+        scatter_indices = op.Expand(
+            pos_4d,
+            op.Constant(
+                value_ints=[1, self.config.num_key_value_heads, 1, self.config.head_dim]
+            ),
+        )
+
+        present_kv: list[ir.Value] = []
+        for idx, layer in enumerate(self.layers):
+            und_seq, pk, pv = layer(
+                op,
+                und_seq,
+                cos_und,
+                sin_und,
+                past_kv[2 * idx],
+                past_kv[2 * idx + 1],
+                scatter_indices,
+                attn_mask,
+            )
+            present_kv.extend([pk, pv])
+
+        last_hidden = op.Slice(
+            und_seq,
+            op.Constant(value_ints=[-1]),
+            op.Constant(value_ints=[2**62]),
+            op.Constant(value_ints=[0]),
+        )
+        last_normed = self.norm(op, last_hidden)
+        logits_last = self.lm_head(op, last_normed)
+        return (logits_last, *present_kv)
+
+    def preprocess_weights(
+        self, state_dict: dict[str, torch.Tensor]
+    ) -> dict[str, torch.Tensor]:
+        out: dict[str, torch.Tensor] = {}
+        for key, value in state_dict.items():
+            renamed = key.replace(".self_attn.to_out.0.", ".self_attn.to_out.")
+            if renamed in ("norm.weight", "lm_head.weight") or (
+                renamed.startswith("layers.")
+                and "moe_gen" not in renamed
+                and ".add_" not in renamed
+                and ".to_add_out." not in renamed
+                and ".norm_added_" not in renamed
             ):
-                out[key] = value
+                out[renamed] = value
         return out
 
 

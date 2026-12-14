@@ -811,6 +811,7 @@ class ModelPackage(UserDict[str, ir.Model]):
         )
         if max_workers <= 0:
             raise ValueError(f"max_workers must be positive, got {max_workers}.")
+
         if getattr(self, "gguf_packed_sources", None) is not None or any(
             model.metadata_props.get("mobius.gguf.original_external_data") == "1"
             for model in self.values()
@@ -1006,6 +1007,13 @@ class ModelPackage(UserDict[str, ir.Model]):
                         callback=callback,
                         package_metadata=package_metadata,
                     )
+                elif (
+                    saved_model.metadata_props.get("mobius.safetensors.original_external_data")
+                    == "1"
+                ):
+                    from mobius.integrations._safetensors_external import save_zero_copy_onnx
+
+                    save_zero_copy_onnx(saved_model, path)
                 elif external_data == "safetensors":
                     _save_safetensors(
                         saved_model,

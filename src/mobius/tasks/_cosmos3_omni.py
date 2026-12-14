@@ -1,8 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Graph builder tasks for Wan 2.1/2.2 3D VAE, Cosmos3 AVAE Audio Decoder,
-and Cosmos3 Mixture-of-Transformers (MoT) Context Prefill + Denoiser.
+"""Graph builder tasks for Wan VAE, Cosmos3 AVAE Audio Decoder, and Cosmos3 MoT.
 
 All tasks emit standard ONNX graphs respecting the active build opset
 (including opset 29 via ``override_flags(experimental_opset29=True)`` or
@@ -18,8 +17,10 @@ import onnx_ir as ir
 from mobius._model_package import ModelPackage
 from mobius.models.cosmos3_audio_vae import Cosmos3AudioVAEConfig
 from mobius.models.cosmos3_omni import (
+    Cosmos3EmbedTokensModel,
     Cosmos3MoTContextPrefillModel,
     Cosmos3MoTDenoiserModel,
+    Cosmos3MoTReasonerModel,
     Cosmos3OmniConfig,
     Cosmos3OmniTransformerModel,
 )
@@ -70,7 +71,9 @@ class WanVAETask(ModelTask):
         dtype: ir.DataType = ir.DataType.FLOAT,
     ) -> ir.Model:
         graph, builder = _make_graph(name="wan_vae_encoder")
-        sample = builder.input("sample", dtype=dtype, shape=["batch", 3, "frames", "height", "width"])
+        sample = builder.input(
+            "sample", dtype=dtype, shape=["batch", 3, "frames", "height", "width"]
+        )
         latents = module(builder.op, sample)
         builder.add_output(latents, "latents")
         return _make_model(graph)
@@ -157,7 +160,9 @@ class Cosmos3MoTDenoiserTask(ModelTask):
         resolved_dtype = dtype or getattr(config, "dtype", ir.DataType.FLOAT)
         graph, builder = _make_graph(name="cosmos3_mot_denoiser")
         vision_patches = builder.input(
-            "vision_patches", dtype=resolved_dtype, shape=["num_vision", config.patch_latent_dim]
+            "vision_patches",
+            dtype=resolved_dtype,
+            shape=["num_vision", config.patch_latent_dim],
         )
         vision_timesteps = builder.input(
             "vision_timesteps", dtype=ir.DataType.FLOAT, shape=["num_vision"]
@@ -184,17 +189,25 @@ class Cosmos3MoTDenoiserTask(ModelTask):
         if config.action_gen:
             extra.append(
                 builder.input(
-                    "action_tokens", dtype=resolved_dtype, shape=["num_action", config.action_dim]
+                    "action_tokens",
+                    dtype=resolved_dtype,
+                    shape=["num_action", config.action_dim],
                 )
             )
             extra.append(
-                builder.input("action_timesteps", dtype=ir.DataType.FLOAT, shape=["num_action"])
+                builder.input(
+                    "action_timesteps", dtype=ir.DataType.FLOAT, shape=["num_action"]
+                )
             )
             extra.append(
-                builder.input("action_noisy_mask", dtype=resolved_dtype, shape=["num_action", 1])
+                builder.input(
+                    "action_noisy_mask", dtype=resolved_dtype, shape=["num_action", 1]
+                )
             )
             extra.append(
-                builder.input("action_domain_ids", dtype=ir.DataType.INT64, shape=["num_action"])
+                builder.input(
+                    "action_domain_ids", dtype=ir.DataType.INT64, shape=["num_action"]
+                )
             )
         for layer_idx in range(config.num_hidden_layers):
             extra.append(
@@ -231,6 +244,87 @@ class Cosmos3MoTDenoiserTask(ModelTask):
         return ModelPackage({"denoiser": _make_model(graph)}, config=config)
 
 
+class Cosmos3EmbedTokensTask(ModelTask):
+    """Build zero-copy BF16 token embedding lookup graph."""
+
+    model_roles: ClassVar[dict[str, str]] = {"embed_tokens": "encoder"}
+
+    def build(
+        self,
+        module: Cosmos3EmbedTokensModel,
+        config: Cosmos3OmniConfig,
+        *,
+        dtype: ir.DataType | None = None,
+    ) -> ModelPackage:
+        resolved_dtype = dtype or getattr(config, "dtype", ir.DataType.FLOAT)
+        graph, builder = _make_graph(name="cosmos3_embed_tokens")
+        input_ids = builder.input(
+            "input_ids", dtype=ir.DataType.INT64, shape=["batch", "sequence"]
+        )
+        embeds = module(builder.op, input_ids)
+        embeds.shape = ir.Shape(["sequence", config.hidden_size])
+        embeds.type = ir.TensorType(resolved_dtype)
+        builder.add_output(embeds, "inputs_embeds")
+        return ModelPackage({"embed_tokens": _make_model(graph)}, config=config)
+
+
+class Cosmos3MoTReasonerTask(ModelTask):
+    """Build fixed-capacity FP16 in-place KV autoregressive understanding ONNX graph.
+
+    Shares transformer safetensors zero-copy.
+    """
+
+    model_roles: ClassVar[dict[str, str]] = {"reasoner": "decoder"}
+
+    def build(
+        self,
+        module: Cosmos3MoTReasonerModel,
+        config: Cosmos3OmniConfig,
+        *,
+        dtype: ir.DataType | None = None,
+    ) -> ModelPackage:
+        resolved_dtype = dtype or getattr(config, "dtype", ir.DataType.FLOAT)
+        cap = module.kv_cache_capacity
+        graph, builder = _make_graph(name="cosmos3_mot_reasoner")
+        inputs_embeds = builder.input(
+            "inputs_embeds", dtype=resolved_dtype, shape=["sequence", config.hidden_size]
+        )
+        position_ids = builder.input(
+            "position_ids", dtype=ir.DataType.INT64, shape=[1, "sequence"]
+        )
+        past_kv: list[ir.Value] = []
+        for layer_idx in range(config.num_hidden_layers):
+            past_kv.append(
+                builder.input(
+                    f"past_kv.{layer_idx}.key",
+                    dtype=ir.DataType.FLOAT16,
+                    shape=[1, config.num_key_value_heads, cap, config.head_dim],
+                )
+            )
+            past_kv.append(
+                builder.input(
+                    f"past_kv.{layer_idx}.value",
+                    dtype=ir.DataType.FLOAT16,
+                    shape=[1, config.num_key_value_heads, cap, config.head_dim],
+                )
+            )
+        outputs = module(builder.op, inputs_embeds, position_ids, *past_kv)
+        outputs[0].shape = ir.Shape([1, config.vocab_size])
+        outputs[0].type = ir.TensorType(resolved_dtype)
+        builder.add_output(outputs[0], "logits")
+        kv_shape = ir.Shape([1, config.num_key_value_heads, cap, config.head_dim])
+        for layer_idx in range(config.num_hidden_layers):
+            pk = outputs[1 + 2 * layer_idx]
+            pv = outputs[1 + 2 * layer_idx + 1]
+            pk.shape = kv_shape
+            pk.type = ir.TensorType(ir.DataType.FLOAT16)
+            pv.shape = kv_shape
+            pv.type = ir.TensorType(ir.DataType.FLOAT16)
+            builder.add_output(pk, f"present_kv.{layer_idx}.key")
+            builder.add_output(pv, f"present_kv.{layer_idx}.value")
+        return ModelPackage({"reasoner": _make_model(graph)}, config=config)
+
+
 class Cosmos3OmniTransformerTask(ModelTask):
     """Build both ``context_prefill`` and ``denoiser`` graphs from ``Cosmos3OmniTransformerModel``."""
 
@@ -264,8 +358,10 @@ class Cosmos3OmniTransformerTask(ModelTask):
 
 __all__ = [
     "Cosmos3AudioDecoderTask",
+    "Cosmos3EmbedTokensTask",
     "Cosmos3MoTContextPrefillTask",
     "Cosmos3MoTDenoiserTask",
+    "Cosmos3MoTReasonerTask",
     "Cosmos3OmniTransformerTask",
     "WanVAETask",
 ]
