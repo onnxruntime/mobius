@@ -851,6 +851,65 @@ class Cosmos3MoTDenoiserModel(nn.Module):
         return out
 
 
+class Cosmos3MoTReasonerModel(nn.Module):
+    """Autoregressive understanding / reasoning head sharing the exact same
+    ``transformer/*.safetensors`` weights (``embed_tokens``, ``layers.*`` understanding
+    pathway, ``norm``, and ``lm_head``) with zero duplicated external data.
+    """
+
+    config_class = Cosmos3OmniConfig
+    category = "Multimodal"
+
+    def __init__(self, config: Cosmos3OmniConfig):
+        super().__init__()
+        self.config = config
+        self.embed_tokens = _Embedding(config.vocab_size, config.hidden_size)
+        self.layers = nn.ModuleList(
+            [_MoTUnderstandingLayer(config) for _ in range(config.num_hidden_layers)]
+        )
+        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.lm_head = Linear(config.hidden_size, config.vocab_size, bias=False)
+
+    def forward(self, op: OpBuilder, input_ids: ir.Value) -> tuple[ir.Value, ir.Value]:
+        """Run causal understanding forward on ``input_ids [1, seq]``.
+
+        Returns ``(logits [1, seq, vocab_size], next_token [1, 1])``.
+        """
+        ids_1d = op.Reshape(input_ids, op.Constant(value_ints=[-1]))
+        seq_len = op.Shape(ids_1d, start=0, end=1)
+        pos_1d = op.Cast(
+            op.Range(
+                op.Constant(value_int=0),
+                op.Squeeze(seq_len, [0]),
+                op.Constant(value_int=1),
+            ),
+            to=int(ir.DataType.FLOAT),
+        )
+        pos_3d = op.Expand(op.Unsqueeze(pos_1d, [0]), op.Constant(value_ints=[3, 1]))
+        und_seq = self.embed_tokens(op, ids_1d)
+        cos_und, sin_und = _interleaved_mrope_cos_sin(
+            op,
+            pos_3d,
+            head_dim=self.config.head_dim,
+            rope_theta=self.config.rope_theta,
+            rope_axes_dim=self.config.rope_axes_dim,
+            like=und_seq,
+        )
+        for layer in self.layers:
+            und_seq, _, _ = layer(op, und_seq, cos_und, sin_und)
+        hidden = self.norm(op, und_seq)
+        logits_2d = self.lm_head(op, hidden)
+        logits_3d = op.Unsqueeze(logits_2d, [0])
+        last_row = op.Slice(
+            logits_2d,
+            op.Constant(value_ints=[-1]),
+            op.Constant(value_ints=[2**62]),
+            op.Constant(value_ints=[0]),
+        )
+        next_token = op.ArgMax(last_row, axis=1, keepdims=1)
+        return logits_3d, next_token
+
+
 class Cosmos3OmniTransformerModel(nn.Module):
     """Combined MoT wrapper exposing both ``context_prefill`` and ``denoiser`` sub-modules.
 

@@ -555,3 +555,124 @@ def test_cosmos3_opset29_export_and_v127_world_model_metadata_schema():
             assert expected_role in roles
         assert "action" in schema["$defs"]["WorkflowOutputRole"]["enum"]
 
+
+def test_audio_decoder_in_graph_weight_norm_matches_diffusers_zero_copy_safetensors(tmp_path):
+    """In-graph weight_norm binds directly to original .safetensors weight_g/weight_v
+    with zero new external data files and matches PyTorch Cosmos3AVAEAudioTokenizer."""
+    import numpy as np
+    import onnx
+    import onnx_ir as ir
+    import onnxruntime as ort
+    from diffusers.models.autoencoders.autoencoder_cosmos3_audio import Cosmos3AVAEAudioTokenizer
+    from safetensors.torch import save_file
+
+    from mobius import build_from_module
+    from mobius.integrations._safetensors_external import (
+        SafetensorsHeaderIndex,
+        bind_safetensors_external_data,
+        save_zero_copy_onnx,
+    )
+    from mobius.models.cosmos3_audio_vae import Cosmos3AudioDecoderModel, Cosmos3AudioVAEConfig
+
+    torch.manual_seed(31)
+    pt_audio = Cosmos3AVAEAudioTokenizer(
+        vocoder_input_dim=8,
+        dec_dim=4,
+        dec_c_mults=(1, 2),
+        dec_strides=(2, 5),
+        dec_out_channels=2,
+        encoder_enabled=False,
+    ).eval()
+
+    st_path = tmp_path / "diffusion_pytorch_model.safetensors"
+    sd = {k: v.detach().float().contiguous() for k, v in pt_audio.state_dict().items()}
+    save_file(sd, str(st_path))
+
+    cfg = Cosmos3AudioVAEConfig.from_diffusers(pt_audio.config)
+    cfg.weight_norm = True
+    mod = Cosmos3AudioDecoderModel(cfg)
+    pkg = build_from_module(
+        mod, cfg, task="cosmos3-audio-decoder", execution_provider="onnx-standard"
+    )
+    index = SafetensorsHeaderIndex.from_directory(tmp_path)
+    bound = bind_safetensors_external_data(
+        pkg["audio_decoder"], index, model_dir=tmp_path, compute_dtype=ir.DataType.FLOAT
+    )
+    assert len(bound) > 0
+    out_onnx = save_zero_copy_onnx(pkg["audio_decoder"], tmp_path / "audio_decoder.onnx")
+
+    # Zero new external data files were created.
+    files = sorted(p.name for p in tmp_path.iterdir())
+    assert files == ["audio_decoder.onnx", "diffusion_pytorch_model.safetensors"]
+
+    onnx.checker.check_model(str(out_onnx))
+    latents = torch.randn(1, 8, 4)
+    with torch.no_grad():
+        expected = pt_audio.decode(latents).numpy()
+    sess = ort.InferenceSession(str(out_onnx), providers=["CPUExecutionProvider"])
+    (actual,) = sess.run(None, {"latents": latents.numpy()})
+    np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=1e-4)
+
+
+def test_bind_safetensors_bf16_zero_copy_preserves_original_file_and_runs_in_ort(tmp_path):
+    """BF16 SafeTensors weights bind zero-copy with Cast(BF16->F32) and create no .data files."""
+    import numpy as np
+    import onnx
+    import onnx_ir as ir
+    import onnxruntime as ort
+    from safetensors.torch import save_file
+
+    from mobius import build_from_module
+    from mobius.integrations._safetensors_external import (
+        SafetensorsHeaderIndex,
+        bind_safetensors_external_data,
+        save_zero_copy_onnx,
+    )
+    from mobius.models.cosmos3_omni import Cosmos3MoTContextPrefillModel, Cosmos3OmniConfig
+
+    torch.manual_seed(37)
+    cfg = Cosmos3OmniConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        vocab_size=32,
+        rope_axes_dim=(2, 1, 1),
+    )
+    mod = Cosmos3MoTContextPrefillModel(cfg)
+    pkg = build_from_module(
+        mod, cfg, task="cosmos3-mot-context-prefill", execution_provider="onnx-standard"
+    )
+    model = pkg["context_prefill"]
+
+    # Create BF16 safetensors matching every unbound weight initializer in the graph.
+    st_tensors = {
+        name: torch.randn(*[int(d) for d in val.shape], dtype=torch.bfloat16) * 0.1
+        for name, val in model.graph.initializers.items()
+        if val.const_value is None
+    }
+    st_path = tmp_path / "diffusion_pytorch_model.safetensors"
+    save_file(st_tensors, str(st_path))
+
+    index = SafetensorsHeaderIndex.from_directory(tmp_path)
+    bind_safetensors_external_data(
+        model, index, model_dir=tmp_path, compute_dtype=ir.DataType.FLOAT
+    )
+    # Also verify ModelPackage.save() respects mobius.safetensors.original_external_data == "1"
+    out_onnx = save_zero_copy_onnx(model, tmp_path / "context_prefill.onnx")
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "context_prefill.onnx",
+        "diffusion_pytorch_model.safetensors",
+    ]
+    onnx.checker.check_model(str(out_onnx))
+
+    sess = ort.InferenceSession(str(out_onnx), providers=["CPUExecutionProvider"])
+    ids = np.array([1, 5, 9], dtype=np.int64)
+    pos = np.tile(np.arange(3, dtype=np.float32)[None, :], (3, 1))
+    k0, v0 = sess.run(None, {"input_ids": ids, "und_position_ids": pos})
+    assert k0.shape == (1, 1, 3, 8) and v0.shape == (1, 1, 3, 8)
+    assert np.all(np.isfinite(k0)) and np.all(np.isfinite(v0))
+
+

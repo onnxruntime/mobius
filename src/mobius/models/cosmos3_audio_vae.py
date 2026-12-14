@@ -49,6 +49,7 @@ class Cosmos3AudioVAEConfig:
     enc_c_mults: tuple[int, ...] = (1, 2, 4)
     enc_strides: tuple[int, ...] = (4, 5, 6)
     enc_use_snake: bool = True
+    weight_norm: bool = False
     dtype: ir.DataType = ir.DataType.FLOAT
 
     @classmethod
@@ -123,6 +124,18 @@ class Snake1d(nn.Module):
         return op.Add(x, op.Mul(inv_beta, sin_sq))
 
 
+def _apply_weight_norm(op: OpBuilder, weight_g: ir.Value, weight_v: ir.Value) -> ir.Value:
+    """In-graph PyTorch ``weight_norm`` (``dim=0``): ``g * v / max(||v||_2, 1e-12)``.
+
+    Preserves ``weight_g`` and ``weight_v`` as untouched external tensors pointing
+    directly into the original SafeTensors checkpoint with zero weight copying.
+    """
+    sq = op.Mul(weight_v, weight_v)
+    norm_sq = op.ReduceSum(sq, op.Constant(value_ints=[1, 2]), keepdims=1)
+    norm = op.Max(op.Sqrt(norm_sq), op.CastLike(1e-12, norm_sq))
+    return op.Mul(weight_g, op.Div(weight_v, norm))
+
+
 class _Conv1d(nn.Module):
     """Standard 1D convolution with explicit padding, stride, dilation, and groups."""
 
@@ -137,9 +150,18 @@ class _Conv1d(nn.Module):
         dilation: int = 1,
         groups: int = 1,
         bias: bool = True,
+        weight_norm: bool = False,
     ):
         super().__init__()
-        self.weight = nn.Parameter((out_channels, in_channels // groups, kernel_size))
+        self._weight_norm = weight_norm
+        if weight_norm:
+            self.weight_g = nn.Parameter((out_channels, 1, 1))
+            self.weight_v = nn.Parameter((out_channels, in_channels // groups, kernel_size))
+            self.weight = None
+        else:
+            self.weight = nn.Parameter((out_channels, in_channels // groups, kernel_size))
+            self.weight_g = None
+            self.weight_v = None
         self.bias = nn.Parameter((out_channels,)) if bias else None
         self._kernel_size = kernel_size
         self._stride = stride
@@ -148,9 +170,14 @@ class _Conv1d(nn.Module):
         self._groups = groups
 
     def forward(self, op: OpBuilder, x: ir.Value) -> ir.Value:
+        weight = (
+            _apply_weight_norm(op, self.weight_g, self.weight_v)
+            if self._weight_norm
+            else self.weight
+        )
         return op.Conv(
             x,
-            self.weight,
+            weight,
             self.bias,
             kernel_shape=[self._kernel_size],
             strides=[self._stride],
@@ -173,9 +200,18 @@ class _ConvTranspose1d(nn.Module):
         padding: int = 0,
         output_padding: int = 0,
         bias: bool = True,
+        weight_norm: bool = False,
     ):
         super().__init__()
-        self.weight = nn.Parameter((in_channels, out_channels, kernel_size))
+        self._weight_norm = weight_norm
+        if weight_norm:
+            self.weight_g = nn.Parameter((in_channels, 1, 1))
+            self.weight_v = nn.Parameter((in_channels, out_channels, kernel_size))
+            self.weight = None
+        else:
+            self.weight = nn.Parameter((in_channels, out_channels, kernel_size))
+            self.weight_g = None
+            self.weight_v = None
         self.bias = nn.Parameter((out_channels,)) if bias else None
         self._kernel_size = kernel_size
         self._stride = stride
@@ -183,9 +219,14 @@ class _ConvTranspose1d(nn.Module):
         self._output_padding = output_padding
 
     def forward(self, op: OpBuilder, x: ir.Value) -> ir.Value:
+        weight = (
+            _apply_weight_norm(op, self.weight_g, self.weight_v)
+            if self._weight_norm
+            else self.weight
+        )
         return op.ConvTranspose(
             x,
-            self.weight,
+            weight,
             self.bias,
             kernel_shape=[self._kernel_size],
             strides=[self._stride],
@@ -195,13 +236,20 @@ class _ConvTranspose1d(nn.Module):
 
 
 class _OobleckResidualUnit(nn.Module):
-    def __init__(self, dimension: int, dilation: int):
+    def __init__(self, dimension: int, dilation: int, *, weight_norm: bool = False):
         super().__init__()
         pad = ((7 - 1) * dilation) // 2
         self.snake1 = Snake1d(dimension)
-        self.conv1 = _Conv1d(dimension, dimension, kernel_size=7, dilation=dilation, padding=pad)
+        self.conv1 = _Conv1d(
+            dimension,
+            dimension,
+            kernel_size=7,
+            dilation=dilation,
+            padding=pad,
+            weight_norm=weight_norm,
+        )
         self.snake2 = Snake1d(dimension)
-        self.conv2 = _Conv1d(dimension, dimension, kernel_size=1)
+        self.conv2 = _Conv1d(dimension, dimension, kernel_size=1, weight_norm=weight_norm)
 
     def forward(self, op: OpBuilder, x: ir.Value) -> ir.Value:
         y = self.conv1(op, self.snake1(op, x))
@@ -210,7 +258,15 @@ class _OobleckResidualUnit(nn.Module):
 
 
 class _OobleckDecoderBlock(nn.Module):
-    def __init__(self, input_dim: int, output_dim: int, stride: int, output_padding: int):
+    def __init__(
+        self,
+        input_dim: int,
+        output_dim: int,
+        stride: int,
+        output_padding: int,
+        *,
+        weight_norm: bool = False,
+    ):
         super().__init__()
         self.snake1 = Snake1d(input_dim)
         self.conv_t1 = _ConvTranspose1d(
@@ -220,10 +276,11 @@ class _OobleckDecoderBlock(nn.Module):
             stride=stride,
             padding=math.ceil(stride / 2),
             output_padding=output_padding,
+            weight_norm=weight_norm,
         )
-        self.res_unit1 = _OobleckResidualUnit(output_dim, dilation=1)
-        self.res_unit2 = _OobleckResidualUnit(output_dim, dilation=3)
-        self.res_unit3 = _OobleckResidualUnit(output_dim, dilation=9)
+        self.res_unit1 = _OobleckResidualUnit(output_dim, dilation=1, weight_norm=weight_norm)
+        self.res_unit2 = _OobleckResidualUnit(output_dim, dilation=3, weight_norm=weight_norm)
+        self.res_unit3 = _OobleckResidualUnit(output_dim, dilation=9, weight_norm=weight_norm)
 
     def forward(self, op: OpBuilder, x: ir.Value) -> ir.Value:
         x = self.snake1(op, x)
@@ -236,6 +293,7 @@ class _OobleckDecoderBlock(nn.Module):
 class _Cosmos3AudioDecoder(nn.Module):
     def __init__(self, config: Cosmos3AudioVAEConfig):
         super().__init__()
+        wn = config.weight_norm
         strides = list(reversed(config.dec_strides))
         c_mults = [1, *config.dec_c_mults]
         self.conv1 = _Conv1d(
@@ -243,6 +301,7 @@ class _Cosmos3AudioDecoder(nn.Module):
             config.dec_dim * c_mults[-1],
             kernel_size=7,
             padding=3,
+            weight_norm=wn,
         )
         blocks = []
         for idx, stride in enumerate(strides):
@@ -254,6 +313,7 @@ class _Cosmos3AudioDecoder(nn.Module):
                     output_dim=out_dim,
                     stride=stride,
                     output_padding=stride % 2,
+                    weight_norm=wn,
                 )
             )
         self.block = nn.ModuleList(blocks)
@@ -264,6 +324,7 @@ class _Cosmos3AudioDecoder(nn.Module):
             kernel_size=7,
             padding=3,
             bias=False,
+            weight_norm=wn,
         )
 
     def forward(self, op: OpBuilder, x: ir.Value) -> ir.Value:
@@ -331,8 +392,8 @@ class Cosmos3AudioDecoderModel(nn.Module):
     def preprocess_weights(
         self, state_dict: dict[str, torch.Tensor]
     ) -> dict[str, torch.Tensor]:
-        folded = fold_weight_norm_state_dict(state_dict)
-        return {k: v for k, v in folded.items() if k.startswith("decoder.")}
+        source = state_dict if self.config.weight_norm else fold_weight_norm_state_dict(state_dict)
+        return {k: v for k, v in source.items() if k.startswith("decoder.")}
 
 
 __all__ = [

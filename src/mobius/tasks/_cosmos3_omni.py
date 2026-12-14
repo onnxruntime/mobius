@@ -20,6 +20,7 @@ from mobius.models.cosmos3_audio_vae import Cosmos3AudioVAEConfig
 from mobius.models.cosmos3_omni import (
     Cosmos3MoTContextPrefillModel,
     Cosmos3MoTDenoiserModel,
+    Cosmos3MoTReasonerModel,
     Cosmos3OmniConfig,
     Cosmos3OmniTransformerModel,
 )
@@ -229,6 +230,27 @@ class Cosmos3MoTDenoiserTask(ModelTask):
         if config.action_gen:
             builder.add_output(outputs[out_cursor], "action_velocity")
         return ModelPackage({"denoiser": _make_model(graph)}, config=config)
+
+
+class Cosmos3MoTReasonerTask(ModelTask):
+    """Build autoregressive understanding / reasoning ONNX graph sharing transformer safetensors."""
+
+    model_roles: ClassVar[dict[str, str]] = {"reasoner": "decoder"}
+
+    def build(
+        self,
+        module: Cosmos3MoTReasonerModel,
+        config: Cosmos3OmniConfig,
+        *,
+        dtype: ir.DataType | None = None,
+    ) -> ModelPackage:
+        _ = dtype
+        graph, builder = _make_graph(name="cosmos3_mot_reasoner")
+        input_ids = builder.input("input_ids", dtype=ir.DataType.INT64, shape=["batch", "sequence"])
+        logits, next_token = module(builder.op, input_ids)
+        builder.add_output(logits, "logits")
+        builder.add_output(next_token, "tokens")
+        return ModelPackage({"reasoner": _make_model(graph)}, config=config)
 
 
 class Cosmos3OmniTransformerTask(ModelTask):
