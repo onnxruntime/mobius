@@ -91,6 +91,17 @@ to FP32/FP64 for metric calculation do not change reference execution precision.
 Existing legacy goldens have unverified execution precision; preserve them
 without claiming they have been requalified.
 
+### Python-scalar promotion and rounding
+
+Matching tensor dtypes does not guarantee matching scalar arithmetic. Check the
+pinned upstream operator's scalar promotion and rounding boundaries before
+converting constants to the activation dtype. For example, BF16 scores scaled
+by the Python scalar `128**-0.5` can use FP32 opmath and round the result to BF16;
+rounding the scale to BF16 first changes the result (try a score of `67`).
+Add a small executed ONNX-versus-upstream regression for such rounding-sensitive
+values. Preserve intentional higher-precision math without promoting the whole
+model or treating this scalar check as full-checkpoint dtype qualification.
+
 ### fp32
 
 Standard tolerance: `atol=1e-3, rtol=1e-3`. Target **100% token match** in
