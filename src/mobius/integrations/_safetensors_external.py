@@ -244,10 +244,17 @@ def bind_safetensors_external_data(
             ):
                 for gnode in consumers:
                     g_out = gnode.outputs[0]
+                    orig_name = g_out.name or ""
                     orig_shape = g_out.shape
+                    is_graph_out = any(out is g_out for out in model.graph.outputs)
                     g_out.type = ir.TensorType(entry.dtype)
+                    if is_graph_out:
+                        g_out.name = f"{orig_name}__raw_{entry.dtype.name.lower()}"
+                        cast_name = orig_name
+                    else:
+                        cast_name = f"{orig_name}__cast_{target_dtype.name.lower()}"
                     cast_out = ir.Value(
-                        name=f"{g_out.name}__cast_{target_dtype.name.lower()}",
+                        name=cast_name,
                         type=ir.TensorType(target_dtype),
                         shape=orig_shape,
                     )
@@ -257,7 +264,7 @@ def bind_safetensors_external_data(
                         inputs=[g_out],
                         outputs=[cast_out],
                         attributes={"to": ir.AttrInt64("to", int(target_dtype))},
-                        name=f"Cast_{g_out.name}",
+                        name=f"Cast_{orig_name}",
                     )
                     _replace_value_uses(model.graph, g_out, cast_out, skip_node=cast_node)
                     model.graph.insert_after(gnode, cast_node)
@@ -299,11 +306,58 @@ def bind_safetensors_external_data(
     return bound
 
 
+def promote_constants_to_initializers(model: ir.Model) -> int:
+    """Promote ``Constant`` nodes into graph initializers so whole-graph EPs
+    (e.g. Drift Metal) see immutable shape/axis/table parameters directly and do
+    not fracture partitions around CPU ``Constant`` nodes."""
+    import numpy as np
+
+    promoted = 0
+    to_remove: list[ir.Node] = []
+    graph_out_ids = {id(v) for v in model.graph.outputs}
+    for node in list(model.graph):
+        if node.domain != "" or node.op_type != "Constant" or len(node.outputs) != 1:
+            continue
+        out = node.outputs[0]
+        if id(out) in graph_out_ids:
+            continue
+        tensor: ir.TensorProtocol | None = None
+        if "value" in node.attributes:
+            tensor = node.attributes["value"].value
+        elif "value_int" in node.attributes:
+            tensor = ir.tensor(np.array(node.attributes["value_int"].value, dtype=np.int64))
+        elif "value_ints" in node.attributes:
+            tensor = ir.tensor(np.array(node.attributes["value_ints"].value, dtype=np.int64))
+        elif "value_float" in node.attributes:
+            tensor = ir.tensor(np.array(node.attributes["value_float"].value, dtype=np.float32))
+        elif "value_floats" in node.attributes:
+            tensor = ir.tensor(np.array(node.attributes["value_floats"].value, dtype=np.float32))
+        if tensor is None:
+            continue
+        name = out.name or f"const_init_{promoted}"
+        if name in model.graph.initializers:
+            name = f"{name}__init_{promoted}"
+        init_val = ir.Value(
+            name=name,
+            type=ir.TensorType(tensor.dtype),
+            shape=ir.Shape(tensor.shape),
+            const_value=tensor,
+        )
+        model.graph.initializers[name] = init_val
+        _replace_value_uses(model.graph, out, init_val, skip_node=node)
+        to_remove.append(node)
+        promoted += 1
+    for node in to_remove:
+        model.graph.remove(node)
+    return promoted
+
+
 def save_zero_copy_onnx(model: ir.Model, output_path: str | Path) -> Path:
     """Serialize *model* to *output_path* without creating any new external data files.
 
     Preserves every ``ir.ExternalTensor`` location, offset, and length verbatim.
     """
+    promote_constants_to_initializers(model)
     path = Path(output_path).resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     ir.save(model, str(path))

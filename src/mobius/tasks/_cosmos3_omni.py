@@ -18,6 +18,7 @@ import onnx_ir as ir
 from mobius._model_package import ModelPackage
 from mobius.models.cosmos3_audio_vae import Cosmos3AudioVAEConfig
 from mobius.models.cosmos3_omni import (
+    Cosmos3EmbedTokensModel,
     Cosmos3MoTContextPrefillModel,
     Cosmos3MoTDenoiserModel,
     Cosmos3MoTReasonerModel,
@@ -232,8 +233,31 @@ class Cosmos3MoTDenoiserTask(ModelTask):
         return ModelPackage({"denoiser": _make_model(graph)}, config=config)
 
 
+class Cosmos3EmbedTokensTask(ModelTask):
+    """Build zero-copy BF16 token embedding lookup graph."""
+
+    model_roles: ClassVar[dict[str, str]] = {"embed_tokens": "encoder"}
+
+    def build(
+        self,
+        module: Cosmos3EmbedTokensModel,
+        config: Cosmos3OmniConfig,
+        *,
+        dtype: ir.DataType | None = None,
+    ) -> ModelPackage:
+        resolved_dtype = dtype or getattr(config, "dtype", ir.DataType.FLOAT)
+        graph, builder = _make_graph(name="cosmos3_embed_tokens")
+        input_ids = builder.input("input_ids", dtype=ir.DataType.INT64, shape=["batch", "sequence"])
+        embeds = module(builder.op, input_ids)
+        embeds.shape = ir.Shape(["sequence", config.hidden_size])
+        embeds.type = ir.TensorType(resolved_dtype)
+        builder.add_output(embeds, "inputs_embeds")
+        return ModelPackage({"embed_tokens": _make_model(graph)}, config=config)
+
+
 class Cosmos3MoTReasonerTask(ModelTask):
-    """Build KV-cached autoregressive understanding / reasoning ONNX graph sharing transformer safetensors."""
+    """Build fixed-capacity FP16 in-place KV autoregressive understanding ONNX graph
+    sharing transformer safetensors."""
 
     model_roles: ClassVar[dict[str, str]] = {"reasoner": "decoder"}
 
@@ -245,40 +269,40 @@ class Cosmos3MoTReasonerTask(ModelTask):
         dtype: ir.DataType | None = None,
     ) -> ModelPackage:
         resolved_dtype = dtype or getattr(config, "dtype", ir.DataType.FLOAT)
+        cap = module.kv_cache_capacity
         graph, builder = _make_graph(name="cosmos3_mot_reasoner")
-        input_ids = builder.input("input_ids", dtype=ir.DataType.INT64, shape=["batch", "sequence"])
-        past_len = builder.input("past_len", dtype=ir.DataType.INT64, shape=[1])
+        inputs_embeds = builder.input(
+            "inputs_embeds", dtype=resolved_dtype, shape=["sequence", config.hidden_size]
+        )
+        position_ids = builder.input("position_ids", dtype=ir.DataType.INT64, shape=[1, "sequence"])
         past_kv: list[ir.Value] = []
         for layer_idx in range(config.num_hidden_layers):
             past_kv.append(
                 builder.input(
                     f"past_kv.{layer_idx}.key",
-                    dtype=resolved_dtype,
-                    shape=[1, config.num_key_value_heads, "past_seq", config.head_dim],
+                    dtype=ir.DataType.FLOAT16,
+                    shape=[1, config.num_key_value_heads, cap, config.head_dim],
                 )
             )
             past_kv.append(
                 builder.input(
                     f"past_kv.{layer_idx}.value",
-                    dtype=resolved_dtype,
-                    shape=[1, config.num_key_value_heads, "past_seq", config.head_dim],
+                    dtype=ir.DataType.FLOAT16,
+                    shape=[1, config.num_key_value_heads, cap, config.head_dim],
                 )
             )
-        outputs = module(builder.op, input_ids, past_len, *past_kv)
-        outputs[0].shape = ir.Shape([1, 1])
-        outputs[0].type = ir.TensorType(ir.DataType.INT64)
-        outputs[1].shape = ir.Shape([1])
-        outputs[1].type = ir.TensorType(ir.DataType.INT64)
-        builder.add_output(outputs[0], "tokens")
-        builder.add_output(outputs[1], "next_past_len")
+        outputs = module(builder.op, inputs_embeds, position_ids, *past_kv)
+        outputs[0].shape = ir.Shape([1, config.vocab_size])
+        outputs[0].type = ir.TensorType(resolved_dtype)
+        builder.add_output(outputs[0], "logits")
+        kv_shape = ir.Shape([1, config.num_key_value_heads, cap, config.head_dim])
         for layer_idx in range(config.num_hidden_layers):
-            pk = outputs[2 + 2 * layer_idx]
-            pv = outputs[2 + 2 * layer_idx + 1]
-            kv_shape = ir.Shape([1, config.num_key_value_heads, "total_seq", config.head_dim])
+            pk = outputs[1 + 2 * layer_idx]
+            pv = outputs[1 + 2 * layer_idx + 1]
             pk.shape = kv_shape
-            pk.type = ir.TensorType(resolved_dtype)
+            pk.type = ir.TensorType(ir.DataType.FLOAT16)
             pv.shape = kv_shape
-            pv.type = ir.TensorType(resolved_dtype)
+            pv.type = ir.TensorType(ir.DataType.FLOAT16)
             builder.add_output(pk, f"present_kv.{layer_idx}.key")
             builder.add_output(pv, f"present_kv.{layer_idx}.value")
         return ModelPackage({"reasoner": _make_model(graph)}, config=config)
@@ -317,8 +341,10 @@ class Cosmos3OmniTransformerTask(ModelTask):
 
 __all__ = [
     "Cosmos3AudioDecoderTask",
+    "Cosmos3EmbedTokensTask",
     "Cosmos3MoTContextPrefillTask",
     "Cosmos3MoTDenoiserTask",
+    "Cosmos3MoTReasonerTask",
     "Cosmos3OmniTransformerTask",
     "WanVAETask",
 ]

@@ -676,3 +676,120 @@ def test_bind_safetensors_bf16_zero_copy_preserves_original_file_and_runs_in_ort
     assert np.all(np.isfinite(k0)) and np.all(np.isfinite(v0))
 
 
+def test_cosmos3_reasoner_fixed_capacity_inplace_kv_matches_full_prefill(tmp_path):
+    """Fixed-capacity FP16 ScatterElements in-place KV prefill+decode matches
+    full-sequence prefill logits and passes opset-29 ONNX validation."""
+    import numpy as np
+    import onnx
+    import onnx_ir as ir
+    import onnxruntime as ort
+    from safetensors.torch import save_file
+
+    from mobius._flags import override_flags
+    from mobius.integrations._safetensors_external import (
+        SafetensorsHeaderIndex,
+        bind_safetensors_external_data,
+        save_zero_copy_onnx,
+    )
+    from mobius.models.cosmos3_omni import (
+        Cosmos3EmbedTokensModel,
+        Cosmos3MoTReasonerModel,
+        Cosmos3OmniConfig,
+    )
+    from mobius.tasks._cosmos3_omni import Cosmos3EmbedTokensTask, Cosmos3MoTReasonerTask
+
+    torch.manual_seed(41)
+    cap = 16
+    cfg = Cosmos3OmniConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        vocab_size=32,
+        rope_axes_dim=(2, 1, 1),
+    )
+    with override_flags(experimental_opset29=True):
+        embed_model = Cosmos3EmbedTokensTask().build(
+            Cosmos3EmbedTokensModel(cfg), cfg, dtype=ir.DataType.FLOAT
+        )["embed_tokens"]
+        reasoner_model = Cosmos3MoTReasonerTask().build(
+            Cosmos3MoTReasonerModel(cfg, kv_cache_capacity=cap),
+            cfg,
+            dtype=ir.DataType.FLOAT,
+        )["reasoner"]
+
+    st_tensors: dict[str, torch.Tensor] = {}
+    for model in (embed_model, reasoner_model):
+        for name, val in model.graph.initializers.items():
+            if val.const_value is None and name not in st_tensors:
+                st_tensors[name] = torch.randn(*[int(d) for d in val.shape], dtype=torch.bfloat16) * 0.1
+    st_path = tmp_path / "diffusion_pytorch_model.safetensors"
+    save_file(st_tensors, str(st_path))
+
+    index = SafetensorsHeaderIndex.from_directory(tmp_path)
+    bind_safetensors_external_data(embed_model, index, model_dir=tmp_path, compute_dtype=ir.DataType.FLOAT)
+    bind_safetensors_external_data(reasoner_model, index, model_dir=tmp_path, compute_dtype=ir.DataType.FLOAT)
+    embed_path = save_zero_copy_onnx(embed_model, tmp_path / "embed_tokens.onnx")
+    reasoner_path = save_zero_copy_onnx(reasoner_model, tmp_path / "reasoner.onnx")
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "diffusion_pytorch_model.safetensors",
+        "embed_tokens.onnx",
+        "reasoner.onnx",
+    ]
+    onnx.checker.check_model(str(embed_path))
+    onnx.checker.check_model(str(reasoner_path))
+
+    embed_sess = ort.InferenceSession(str(embed_path), providers=["CPUExecutionProvider"])
+    reasoner_sess = ort.InferenceSession(str(reasoner_path), providers=["CPUExecutionProvider"])
+
+    def _empty_kv():
+        return {
+            f"past_kv.{i}.{k}": np.zeros((1, 1, cap, 8), dtype=np.float16)
+            for i in range(cfg.num_hidden_layers)
+            for k in ("key", "value")
+        }
+
+    # Full 4-token prefill
+    full_ids = np.array([[2, 7, 11, 5]], dtype=np.int64)
+    (full_emb,) = embed_sess.run(None, {"input_ids": full_ids})
+    full_out = reasoner_sess.run(
+        None,
+        {
+            "inputs_embeds": full_emb,
+            "position_ids": np.array([[0, 1, 2, 3]], dtype=np.int64),
+            **_empty_kv(),
+        },
+    )
+    full_logits = full_out[0]
+
+    # Split: 3-token prefill + 1-token in-place KV decode
+    (p_emb,) = embed_sess.run(None, {"input_ids": full_ids[:, :3]})
+    p_out = reasoner_sess.run(
+        None,
+        {
+            "inputs_embeds": p_emb,
+            "position_ids": np.array([[0, 1, 2]], dtype=np.int64),
+            **_empty_kv(),
+        },
+    )
+    kv_state = {}
+    for i in range(cfg.num_hidden_layers):
+        kv_state[f"past_kv.{i}.key"] = p_out[1 + 2 * i]
+        kv_state[f"past_kv.{i}.value"] = p_out[1 + 2 * i + 1]
+    (d_emb,) = embed_sess.run(None, {"input_ids": full_ids[:, 3:4]})
+    d_out = reasoner_sess.run(
+        None,
+        {
+            "inputs_embeds": d_emb,
+            "position_ids": np.array([[3]], dtype=np.int64),
+            **kv_state,
+        },
+    )
+    decode_logits = d_out[0]
+    np.testing.assert_allclose(decode_logits, full_logits, atol=2e-3, rtol=2e-3)
+    assert int(np.argmax(decode_logits)) == int(np.argmax(full_logits))
+
+
+
