@@ -413,6 +413,12 @@ def _generate_causal_lm(case: TestCase, json_path: Path, device: str) -> None:
         )
 
 
+def _generate_masked_lm(case: TestCase, json_path: Path, device: str) -> None:
+    from mobius._testing.nandi import generate_nandi_golden
+
+    generate_nandi_golden(case, json_path, device)
+
+
 def _generate_encoder(case: TestCase, json_path: Path, device: str) -> None:
     """Generate golden data for an encoder-only (feature-extraction) model.
 
@@ -2182,6 +2188,7 @@ def _generate_diarization_streaming(case: TestCase, json_path: Path, device: str
 
 # Map task_type strings to generator functions.
 _GENERATORS = {
+    "fill-mask": _generate_masked_lm,
     "text-generation": _generate_causal_lm,
     "feature-extraction": _generate_encoder,
     "seq2seq": _generate_seq2seq,
