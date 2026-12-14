@@ -811,25 +811,6 @@ class ModelPackage(UserDict[str, ir.Model]):
         )
         if max_workers <= 0:
             raise ValueError(f"max_workers must be positive, got {max_workers}.")
-        if any(
-            model.metadata_props.get("mobius.safetensors.original_external_data") == "1"
-            for model in self.values()
-        ):
-            from mobius.integrations._safetensors_external import save_zero_copy_onnx
-
-            if check_weights:
-                for name, model in self.items():
-                    _check_weights(name, model)
-            out_root = Path(directory)
-            out_root.mkdir(parents=True, exist_ok=True)
-            for name, model in component_layout.components:
-                comp_dir = _component_output_directory(
-                    out_root,
-                    name,
-                    uses_subdirectories=component_layout.uses_subdirectories,
-                )
-                save_zero_copy_onnx(model, comp_dir / "model.onnx")
-            return
 
         if getattr(self, "gguf_packed_sources", None) is not None or any(
             model.metadata_props.get("mobius.gguf.original_external_data") == "1"
@@ -1026,6 +1007,13 @@ class ModelPackage(UserDict[str, ir.Model]):
                         callback=callback,
                         package_metadata=package_metadata,
                     )
+                elif (
+                    saved_model.metadata_props.get("mobius.safetensors.original_external_data")
+                    == "1"
+                ):
+                    from mobius.integrations._safetensors_external import save_zero_copy_onnx
+
+                    save_zero_copy_onnx(saved_model, path)
                 elif external_data == "safetensors":
                     _save_safetensors(
                         saved_model,

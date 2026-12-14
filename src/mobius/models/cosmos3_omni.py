@@ -884,6 +884,7 @@ class _MoTReasonerSelfAttn(nn.Module):
         self._num_heads = config.num_attention_heads
         self._num_kv_heads = config.num_key_value_heads
         self._head_dim = config.head_dim
+        self._dtype = config.dtype
         self.to_q = Linear(
             config.hidden_size, self._num_heads * self._head_dim, bias=config.attention_bias
         )
@@ -941,8 +942,8 @@ class _MoTReasonerSelfAttn(nn.Module):
         present_v = op.ScatterElements(past_v, scatter_indices, v_f16, axis=2)
         attn = op.Attention(
             q_4d,
-            op.Cast(present_k, to=int(ir.DataType.FLOAT)),
-            op.Cast(present_v, to=int(ir.DataType.FLOAT)),
+            op.Cast(present_k, to=int(self._dtype)),
+            op.Cast(present_v, to=int(self._dtype)),
             attn_mask,
             is_causal=0,
             scale=self._head_dim**-0.5,

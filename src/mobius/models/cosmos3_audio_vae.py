@@ -127,13 +127,17 @@ class Snake1d(nn.Module):
 def _apply_weight_norm(op: OpBuilder, weight_g: ir.Value, weight_v: ir.Value) -> ir.Value:
     """In-graph PyTorch ``weight_norm`` (``dim=0``): ``g * v / max(||v||_2, 1e-12)``.
 
-    Preserves ``weight_g`` and ``weight_v`` as untouched external tensors pointing
-    directly into the original SafeTensors checkpoint with zero weight copying.
+    Computes the L2 norm and scaling in float32 to prevent FP16 underflow/overflow
+    and casts back to ``weight_v``'s dtype once, while keeping ``weight_g`` and
+    ``weight_v`` untouched in the original SafeTensors checkpoint.
     """
-    sq = op.Mul(weight_v, weight_v)
+    v_f32 = op.Cast(weight_v, to=int(ir.DataType.FLOAT))
+    g_f32 = op.Cast(weight_g, to=int(ir.DataType.FLOAT))
+    sq = op.Mul(v_f32, v_f32)
     norm_sq = op.ReduceSum(sq, op.Constant(value_ints=[1, 2]), keepdims=1)
-    norm = op.Max(op.Sqrt(norm_sq), op.CastLike(1e-12, norm_sq))
-    return op.Mul(weight_g, op.Div(weight_v, norm))
+    norm = op.Max(op.Sqrt(norm_sq), op.Constant(value_float=1e-12))
+    out_f32 = op.Mul(g_f32, op.Div(v_f32, norm))
+    return op.CastLike(out_f32, weight_v)
 
 
 class _Conv1d(nn.Module):

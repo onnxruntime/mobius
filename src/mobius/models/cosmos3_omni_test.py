@@ -792,4 +792,137 @@ def test_cosmos3_reasoner_fixed_capacity_inplace_kv_matches_full_prefill(tmp_pat
     assert int(np.argmax(decode_logits)) == int(np.argmax(full_logits))
 
 
+def test_cosmos3_export_review_regressions(tmp_path):
+    """Covers unpatchify [p,p,C] layout, INT64 seed hashing, KV capacity boundary,
+    disabled heads metadata schema validation, and SafeTensors header bounds."""
+    import json
+    from pathlib import Path
+
+    import numpy as np
+    import onnxruntime as ort
+    import pytest
+    from safetensors.torch import save_file
+
+    from mobius._build_context import build_context
+    from mobius._execution_providers import ep_registry
+    from mobius._flags import override_flags
+    from mobius.integrations._safetensors_external import SafetensorsHeaderIndex
+    from mobius.integrations.diffusers._cosmos3_export import (
+        _build_full_checkpoint_metadata,
+        _build_prepare_generation_graph,
+        _build_reasoner_step_next_graph,
+        _build_unpatchify_outputs_graph,
+    )
+    from mobius.models.cosmos3_omni import Cosmos3OmniConfig
+    from mobius.models.wan_vae import WanVAEConfig
+
+    cfg = Cosmos3OmniConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        vocab_size=32,
+        rope_axes_dim=(2, 1, 1),
+        latent_channel=2,
+        latent_patch_size=2,
+        patch_latent_dim=8,
+        sound_gen=False,
+        action_gen=False,
+    )
+
+    # 1. Unpatchify [p, p, C] layout matches Cosmos3 reference, and opset-29 context genuinely emits opset 29.
+    with override_flags(experimental_opset29=True), build_context(ep_registry.require("onnx-standard")):
+        unpatch29 = _build_unpatchify_outputs_graph(config=cfg)
+        assert unpatch29.graph.opset_imports[""] == 29
+    unpatch = _build_unpatchify_outputs_graph(config=cfg)
+    # One patch [p=2, p=2, C=2] = [0,1, 2,3, 4,5, 6,7] -> channel 0 = [[0,2],[4,6]], channel 1 = [[1,3],[5,7]]
+    patches = np.arange(8, dtype=np.float32).reshape(1, 8)
+    vis, _, _ = _run_ort(
+        unpatch,
+        {
+            "vision_patches": patches,
+            "sound_tokens": np.zeros((0, cfg.sound_dim), dtype=np.float32),
+            "action_tokens": np.zeros((0, cfg.action_dim), dtype=np.float32),
+            "latent_t": np.array([1], dtype=np.int64),
+            "patch_h": np.array([1], dtype=np.int64),
+            "patch_w": np.array([1], dtype=np.int64),
+        },
+    )
+    expected = np.array([[[[[0, 2], [4, 6]]], [[[1, 3], [5, 7]]]]], dtype=np.float32)
+    np.testing.assert_array_equal(vis, expected)
+
+    # 2. Reasoner KV capacity boundary: slot `capacity - 1` must set continue_loop=False.
+    step_next = _build_reasoner_step_next_graph(eos_token_ids=[99], kv_cache_capacity=4)
+    logits = np.zeros((1, 32), dtype=np.float32)
+    logits[0, 5] = 10.0
+    tok, next_pos, cont = _run_ort(
+        step_next,
+        {"logits": logits, "position_ids": np.array([[3]], dtype=np.int64)},
+    )
+    assert int(tok[0, 0]) == 5 and int(next_pos[0, 0]) == 4 and bool(cont[0]) is False
+
+    # 3. Large and adjacent INT64 seeds yield distinct non-constant noise.
+    prep = _build_prepare_generation_graph(
+        config=cfg,
+        vae_config=WanVAEConfig(),
+        temporal_margin=1,
+        base_fps=24.0,
+        sound_latent_fps=25.0,
+        flow_shift=1.0,
+        num_train_timesteps=1000.0,
+        modality="image",
+    )
+    def _vis_for_seed(s: int) -> np.ndarray:
+        return _run_ort(
+            prep,
+            {
+                "prompt_ids": np.array([[1, 2, 3]], dtype=np.int64),
+                "negative_prompt_ids": np.array([[1]], dtype=np.int64),
+                "seed": np.array([s], dtype=np.int64),
+                "steps": np.array([2], dtype=np.int64),
+                "width": np.array([64], dtype=np.int64),
+                "height": np.array([64], dtype=np.int64),
+            },
+        )[6]
+
+    z_big = _vis_for_seed(1 << 60)
+    assert np.unique(z_big).size > 16
+    assert not np.allclose(_vis_for_seed(123456789), _vis_for_seed(123456790))
+
+    # 4. Disabled sound/action metadata includes `components: {}` and passes v1.27 JSON Schema.
+    meta = _build_full_checkpoint_metadata(
+        config=cfg,
+        tokenizer_relpath="tokenizer.json",
+        eos_token_ids=[31],
+        bos_token_id=1,
+        has_vae_encoder=False,
+        has_audio_decoder=False,
+    )
+    for wf in meta["pipeline"]["additional_workflows"].values():
+        assert "components" in wf
+    schema_path = (
+        Path(__file__).resolve().parents[1]
+        / "integrations"
+        / "onnx_genai"
+        / "_schema"
+        / "inference_metadata.schema.json"
+    )
+    try:
+        import jsonschema
+
+        jsonschema.validate(instance=meta, schema=json.loads(schema_path.read_text()))
+    except ImportError:
+        pass
+
+    # 5. SafeTensors header validation rejects bad spans.
+    bad_path = tmp_path / "bad.safetensors"
+    bad_hdr = json.dumps({"x": {"dtype": "F32", "shape": [1], "data_offsets": [0, 8]}}).encode()
+    bad_path.write_bytes(len(bad_hdr).to_bytes(8, "little") + bad_hdr + b"\x00" * 8)
+    with pytest.raises(ValueError, match="does not match"):
+        SafetensorsHeaderIndex.from_files([bad_path])
+
+
+
 

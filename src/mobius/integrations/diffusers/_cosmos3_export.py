@@ -26,6 +26,8 @@ import numpy as np
 import onnx_ir as ir
 import yaml
 
+from mobius._build_context import build_context
+from mobius._execution_providers import ep_registry
 from mobius._flags import override_flags
 from mobius.integrations._safetensors_external import (
     SafetensorsHeaderIndex,
@@ -159,37 +161,58 @@ def _build_prepare_generation_graph(
     else:
         num_action = zero_v
 
-    # 3. Deterministic Box-Muller Gaussian noise from `seed` (100% pure ONNX ops)
-    def _seeded_randn(count_1d: ir.Value, dim: int, salt: float) -> ir.Value:
+    # 3. Deterministic Box-Muller Gaussian noise from `seed` (100% pure ONNX ops).
+    # Mix integer seed, salt, and element index in int64 modulo a 31-bit prime
+    # before casting to FP32 uniforms so large int64 seeds (e.g. 2**60) and
+    # adjacent seeds never collapse under FP32 precision limits.
+    def _seeded_randn(count_1d: ir.Value, dim: int, salt_int: int) -> ir.Value:
         total = op.Mul(count_1d, op.Constant(value_ints=[dim]))
-        idx = op.Cast(
-            op.Range(zero_i, op.Squeeze(total, [0]), one_i), to=int(ir.DataType.FLOAT)
+        idx_i = op.Range(zero_i, op.Squeeze(total, [0]), one_i)  # [N] int64
+        prime = op.Constant(value_int=2147483647)  # 2^31 - 1
+        seed_mod = op.Mod(op.Abs(op.Squeeze(seed, [0])), prime)
+        s1 = op.Mod(
+            op.Add(
+                op.Mul(idx_i, op.Constant(value_int=1103515245)),
+                op.Add(
+                    op.Mul(seed_mod, op.Constant(value_int=16807)),
+                    op.Constant(value_int=salt_int),
+                ),
+            ),
+            prime,
         )
-        seed_f = op.Cast(op.Squeeze(seed, [0]), to=int(ir.DataType.FLOAT))
-        # Deterministic hash into (0, 1) via sin-fract (Weyl-like irrational phases)
-        a1 = op.Add(op.Mul(idx, op.Constant(value_float=12.9898)), op.Add(op.Mul(seed_f, op.Constant(value_float=78.233)), op.Constant(value_float=salt)))
-        a2 = op.Add(op.Mul(idx, op.Constant(value_float=39.3467)), op.Add(op.Mul(seed_f, op.Constant(value_float=11.135)), op.Constant(value_float=salt + 1.732)))
-        s1 = op.Mul(op.Sin(a1), op.Constant(value_float=43758.5453))
-        s2 = op.Mul(op.Sin(a2), op.Constant(value_float=24634.6345))
-        u1 = op.Clip(op.Sub(s1, op.Floor(s1)), op.Constant(value_float=1e-6), op.Constant(value_float=1.0 - 1e-6))
-        u2 = op.Sub(s2, op.Floor(s2))
+        # Second round of integer mixing for decorrelation across adjacent seeds/indices.
+        h1 = op.Mod(
+            op.Add(op.Mul(s1, op.Constant(value_int=48271)), op.Constant(value_int=12345)),
+            prime,
+        )
+        h2 = op.Mod(
+            op.Add(op.Mul(h1, op.Constant(value_int=69621)), op.Constant(value_int=54321)),
+            prime,
+        )
+        inv_p = op.Constant(value_float=1.0 / 2147483647.0)
+        u1 = op.Clip(
+            op.Mul(op.Cast(op.Abs(h1), to=int(ir.DataType.FLOAT)), inv_p),
+            op.Constant(value_float=1e-6),
+            op.Constant(value_float=1.0 - 1e-6),
+        )
+        u2 = op.Mul(op.Cast(op.Abs(h2), to=int(ir.DataType.FLOAT)), inv_p)
         mag = op.Sqrt(op.Mul(op.Constant(value_float=-2.0), op.Log(u1)))
         z = op.Mul(mag, op.Cos(op.Mul(op.Constant(value_float=2.0 * math.pi), u2)))
         return op.Reshape(z, op.Concat(count_1d, op.Constant(value_ints=[dim]), axis=0))
 
-    vision_patches = _seeded_randn(num_vision, config.patch_latent_dim, 0.314159)
+    vision_patches = _seeded_randn(num_vision, config.patch_latent_dim, 314159265)
     vision_noisy_mask = op.Expand(
         op.Constant(value_floats=[1.0]),
         op.Concat(num_vision, one_v, axis=0),
     )
 
-    sound_tokens = _seeded_randn(num_sound, config.sound_dim, 2.718281)
+    sound_tokens = _seeded_randn(num_sound, config.sound_dim, 271828183)
     sound_noisy_mask = op.Expand(
         op.Constant(value_floats=[1.0]),
         op.Concat(num_sound, one_v, axis=0),
     )
 
-    action_tokens = _seeded_randn(num_action, config.action_dim, 1.618033)
+    action_tokens = _seeded_randn(num_action, config.action_dim, 161803399)
     action_noisy_mask = op.Expand(
         op.Constant(value_floats=[1.0]),
         op.Concat(num_action, one_v, axis=0),
@@ -353,20 +376,36 @@ def _build_euler_cfg_step_graph(
     sound_tokens = builder.input(
         "sound_tokens", dtype=ir.DataType.FLOAT, shape=["num_sound", config.sound_dim]
     )
-    cond_v_sound = builder.input(
-        "cond_v_sound", dtype=ir.DataType.FLOAT, shape=["num_sound", config.sound_dim]
+    cond_v_sound = (
+        builder.input(
+            "cond_v_sound", dtype=ir.DataType.FLOAT, shape=["num_sound", config.sound_dim]
+        )
+        if config.sound_gen
+        else None
     )
-    uncond_v_sound = builder.input(
-        "uncond_v_sound", dtype=ir.DataType.FLOAT, shape=["num_sound", config.sound_dim]
+    uncond_v_sound = (
+        builder.input(
+            "uncond_v_sound", dtype=ir.DataType.FLOAT, shape=["num_sound", config.sound_dim]
+        )
+        if config.sound_gen
+        else None
     )
     action_tokens = builder.input(
         "action_tokens", dtype=ir.DataType.FLOAT, shape=["num_action", config.action_dim]
     )
-    cond_v_action = builder.input(
-        "cond_v_action", dtype=ir.DataType.FLOAT, shape=["num_action", config.action_dim]
+    cond_v_action = (
+        builder.input(
+            "cond_v_action", dtype=ir.DataType.FLOAT, shape=["num_action", config.action_dim]
+        )
+        if config.action_gen
+        else None
     )
-    uncond_v_action = builder.input(
-        "uncond_v_action", dtype=ir.DataType.FLOAT, shape=["num_action", config.action_dim]
+    uncond_v_action = (
+        builder.input(
+            "uncond_v_action", dtype=ir.DataType.FLOAT, shape=["num_action", config.action_dim]
+        )
+        if config.action_gen
+        else None
     )
     guidance_scale = builder.input("guidance_scale", dtype=ir.DataType.FLOAT, shape=[1])
     sigmas = builder.input("sigmas", dtype=ir.DataType.FLOAT, shape=["num_sigmas"])
@@ -385,8 +424,16 @@ def _build_euler_cfg_step_graph(
         return op.Add(x, op.Mul(dt, v))
 
     next_vision = _cfg_euler(vision_patches, cond_v_vision, uncond_v_vision)
-    next_sound = _cfg_euler(sound_tokens, cond_v_sound, uncond_v_sound)
-    next_action = _cfg_euler(action_tokens, cond_v_action, uncond_v_action)
+    next_sound = (
+        _cfg_euler(sound_tokens, cond_v_sound, uncond_v_sound)
+        if (cond_v_sound is not None and uncond_v_sound is not None)
+        else op.Identity(sound_tokens)
+    )
+    next_action = (
+        _cfg_euler(action_tokens, cond_v_action, uncond_v_action)
+        if (cond_v_action is not None and uncond_v_action is not None)
+        else op.Identity(action_tokens)
+    )
 
     # Next timesteps clamped to last valid sigma index
     t_next = op.Mul(sigma_next, op.Constant(value_floats=[float(num_train_timesteps)]))
@@ -434,12 +481,13 @@ def _build_unpatchify_outputs_graph(*, config: Cosmos3OmniConfig) -> ir.Model:
     p_v = op.Constant(value_ints=[p])
     c_v = op.Constant(value_ints=[c])
 
-    # [T*ph*pw, c*p*p] -> [T, ph, pw, c, p, p] -> [c, T, ph, p, pw, p] -> [1, c, T, ph*p, pw*p]
+    # Cosmos3 packs each patch in [patch_y, patch_x, channel] order:
+    # [T*ph*pw, p*p*c] -> [T, ph, pw, p, p, c] -> [c, T, ph, p, pw, p] -> [1, c, T, ph*p, pw*p]
     r6 = op.Reshape(
         vision_patches,
-        op.Concat(latent_t, patch_h, patch_w, c_v, p_v, p_v, axis=0),
+        op.Concat(latent_t, patch_h, patch_w, p_v, p_v, c_v, axis=0),
     )
-    t6 = op.Transpose(r6, perm=[3, 0, 1, 4, 2, 5])
+    t6 = op.Transpose(r6, perm=[5, 0, 1, 3, 2, 4])
     vision_latent = op.Reshape(
         t6,
         op.Concat(one_v, c_v, latent_t, op.Mul(patch_h, p_v), op.Mul(patch_w, p_v), axis=0),
@@ -493,7 +541,8 @@ def _build_reasoner_step_next_graph(
     *, eos_token_ids: list[int], kv_cache_capacity: int = 4096
 ) -> ir.Model:
     """Greedy-sample ``ArgMax(logits)``, advance ``position_ids`` by 1, and check
-    both EOS and ``position_ids < kv_cache_capacity``."""
+    both EOS and ``next_position_ids < kv_cache_capacity`` so the carried slot
+    never writes past the end of the fixed-capacity KV cache."""
     graph, builder = _make_graph(name="reasoner_step_next")
     op = builder.op
     logits = builder.input("logits", dtype=ir.DataType.FLOAT, shape=[1, "vocab_size"])
@@ -501,8 +550,8 @@ def _build_reasoner_step_next_graph(
     token = op.ArgMax(logits, axis=1, keepdims=1)  # [1, 1]
     next_position_ids = op.Add(position_ids, op.Constant(value_int=1))  # [1, 1]
     tok_1d = op.Reshape(token, op.Constant(value_ints=[1]))
-    pos_1d = op.Reshape(position_ids, op.Constant(value_ints=[1]))
-    in_bounds = op.Less(pos_1d, op.Constant(value_ints=[kv_cache_capacity]))
+    next_pos_1d = op.Reshape(next_position_ids, op.Constant(value_ints=[1]))
+    in_bounds = op.Less(next_pos_1d, op.Constant(value_ints=[kv_cache_capacity]))
     not_eos = op.Not(op.Equal(tok_1d, op.Constant(value_ints=[eos_token_ids[0]])))
     for eid in eos_token_ids[1:]:
         not_eos = op.And(not_eos, op.Not(op.Equal(tok_1d, op.Constant(value_ints=[eid]))))
@@ -733,6 +782,23 @@ def _build_full_checkpoint_metadata(
                 "recurrence": {"kind": "invariant"},
             },
         }
+        euler_inputs: dict[str, str] = {
+            "vision_patches": "vision_patches",
+            "cond_v_vision": "cond.v_vision",
+            "uncond_v_vision": "uncond.v_vision",
+            "sound_tokens": "sound_tokens",
+            "action_tokens": "action_tokens",
+            "guidance_scale": "request.guidance_scale",
+            "sigmas": "setup.sigmas",
+            "step_idx": "loop.step",
+            "steps": "request.steps",
+        }
+        if config.sound_gen:
+            euler_inputs["cond_v_sound"] = "cond.v_sound"
+            euler_inputs["uncond_v_sound"] = "uncond.v_sound"
+        if config.action_gen:
+            euler_inputs["cond_v_action"] = "cond.v_action"
+            euler_inputs["uncond_v_action"] = "uncond.v_action"
         loop_step = {
             "kind": "loop",
             "setup": [
@@ -799,21 +865,7 @@ def _build_full_checkpoint_metadata(
                 {
                     "kind": "invoke",
                     "component": "euler_cfg_step",
-                    "inputs": {
-                        "vision_patches": "vision_patches",
-                        "cond_v_vision": "cond.v_vision",
-                        "uncond_v_vision": "uncond.v_vision",
-                        "sound_tokens": "sound_tokens",
-                        "cond_v_sound": "cond.v_sound",
-                        "uncond_v_sound": "uncond.v_sound",
-                        "action_tokens": "action_tokens",
-                        "cond_v_action": "cond.v_action",
-                        "uncond_v_action": "uncond.v_action",
-                        "guidance_scale": "request.guidance_scale",
-                        "sigmas": "setup.sigmas",
-                        "step_idx": "loop.step",
-                        "steps": "request.steps",
-                    },
+                    "inputs": euler_inputs,
                     "outputs": {
                         "next_vision_patches": "body.vision_patches",
                         "next_sound_tokens": "body.sound_tokens",
@@ -844,6 +896,7 @@ def _build_full_checkpoint_metadata(
         return {
             "manifest": {},
             "publication_mode": "commit_only",
+            "components": {},
             "inputs": wf_inputs,
             "outputs": outputs,
             "state": state,
@@ -910,11 +963,7 @@ def _build_full_checkpoint_metadata(
         "generate_video": _build_gen_workflow(
             modality="video",
             prepare_comp="prepare_video",
-            extra_inputs={
-                "request.media": _opt_bytes("media", "has_image_ref"),
-                "request.video_media": _opt_bytes("video_media", "has_video_ref"),
-                "request.denoising_strength": _scalar("float32", "denoising_strength", 1.0),
-            },
+            extra_inputs={},
             outputs={
                 "video": {
                     "contract": {
@@ -949,8 +998,6 @@ def _build_full_checkpoint_metadata(
             prepare_comp="prepare_video_audio",
             extra_inputs={
                 "request.enable_audio": _scalar("bool", "enable_audio", True),
-                "request.media": _opt_bytes("media", "has_image_ref"),
-                "request.video_media": _opt_bytes("video_media", "has_video_ref"),
             },
             outputs={
                 "video": {
@@ -1000,9 +1047,7 @@ def _build_full_checkpoint_metadata(
         additional_workflows["generate_action"] = _build_gen_workflow(
             modality="action",
             prepare_comp="prepare_action",
-            extra_inputs={
-                "request.media": _opt_bytes("media", "has_image_ref"),
-            },
+            extra_inputs={},
             outputs={
                 "actions": {
                     "contract": {
@@ -1221,6 +1266,18 @@ def export_cosmos3_omni_checkpoint(
     Every ONNX graph's weight initializers are bound directly to byte offsets
     inside the checkpoint's existing ``.safetensors`` files.
     """
+    if compute_dtype != ir.DataType.FLOAT:
+        raise ValueError(
+            f"export_cosmos3_omni_checkpoint currently requires compute_dtype=FLOAT (got {compute_dtype}); "
+            "BF16/FP16 SafeTensors weights remain zero-copy in their native checkpoint dtype and are cast on demand."
+        )
+    if opset_version not in (24, 29):
+        raise ValueError(
+            f"export_cosmos3_omni_checkpoint supports opset_version 24 or 29 (got {opset_version})."
+        )
+    if kv_cache_capacity <= 0:
+        raise ValueError(f"kv_cache_capacity must be positive (got {kv_cache_capacity}).")
+
     root = Path(checkpoint_dir).resolve()
     tf_dir = root / "transformer"
     vae_dir = root / "vae"
@@ -1260,9 +1317,10 @@ def export_cosmos3_omni_checkpoint(
     aud_index = SafetensorsHeaderIndex.from_directory(aud_dir) if has_audio else None
 
     exported: dict[str, Path] = {}
-    use_opset29 = opset_version >= 29
+    use_opset29 = opset_version == 29
+    std_caps = ep_registry.require("onnx-standard")
 
-    with override_flags(experimental_opset29=use_opset29):
+    with override_flags(experimental_opset29=use_opset29), build_context(std_caps):
         # 1. Transformer graphs (all three share transformer/*.safetensors zero-copy!)
         def _tf_key_map(name: str) -> str:
             if name in tf_index:
@@ -1398,7 +1456,7 @@ def export_cosmos3_omni_checkpoint(
         if isinstance(gc.get("bos_token_id"), int):
             bos_id = int(gc["bos_token_id"])
 
-    with override_flags(experimental_opset29=use_opset29):
+    with override_flags(experimental_opset29=use_opset29), build_context(std_caps):
         exported["reasoner_step_next"] = save_zero_copy_onnx(
             _build_reasoner_step_next_graph(
                 eos_token_ids=eos_ids, kv_cache_capacity=kv_cache_capacity
