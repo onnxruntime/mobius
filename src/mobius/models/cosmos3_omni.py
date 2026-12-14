@@ -296,7 +296,9 @@ def _apply_rotary_half(
 ) -> ir.Value:
     """Apply rotary embedding ``x * cos + rotate_half(x) * sin`` on ``[seq, heads, head_dim]``."""
     half = head_dim // 2
-    x1, x2 = op.Split(x, op.Constant(value_ints=[half, half]), axis=-1, _outputs=2)
+    axis = op.Constant(value_ints=[-1])
+    x1 = op.Slice(x, op.Constant(value_ints=[0]), op.Constant(value_ints=[half]), axis)
+    x2 = op.Slice(x, op.Constant(value_ints=[half]), op.Constant(value_ints=[head_dim]), axis)
     rot = op.Concat(op.Neg(x2), x1, axis=-1)
     return op.Add(op.Mul(x, cos), op.Mul(rot, sin))
 
@@ -851,10 +853,115 @@ class Cosmos3MoTDenoiserModel(nn.Module):
         return out
 
 
+class _MoTReasonerSelfAttn(nn.Module):
+    """KV-cached causal self-attention with exact ``layers.i.self_attn.*`` parameter names."""
+
+    def __init__(self, config: Cosmos3OmniConfig):
+        super().__init__()
+        self._num_heads = config.num_attention_heads
+        self._num_kv_heads = config.num_key_value_heads
+        self._head_dim = config.head_dim
+        self.to_q = Linear(
+            config.hidden_size, self._num_heads * self._head_dim, bias=config.attention_bias
+        )
+        self.to_k = Linear(
+            config.hidden_size, self._num_kv_heads * self._head_dim, bias=config.attention_bias
+        )
+        self.to_v = Linear(
+            config.hidden_size, self._num_kv_heads * self._head_dim, bias=config.attention_bias
+        )
+        self.to_out = Linear(
+            self._num_heads * self._head_dim, config.hidden_size, bias=config.attention_bias
+        )
+        self.norm_q = (
+            RMSNorm(self._head_dim, eps=config.rms_norm_eps) if config.qk_norm_for_text else None
+        )
+        self.norm_k = (
+            RMSNorm(self._head_dim, eps=config.rms_norm_eps) if config.qk_norm_for_text else None
+        )
+
+    def forward(
+        self,
+        op: OpBuilder,
+        h: ir.Value,
+        cos_und: ir.Value,
+        sin_und: ir.Value,
+        past_k: ir.Value,
+        past_v: ir.Value,
+    ) -> tuple[ir.Value, ir.Value, ir.Value]:
+        seq = op.Shape(h, start=0, end=1)
+        q = op.Reshape(
+            self.to_q(op, h),
+            op.Concat(seq, op.Constant(value_ints=[self._num_heads, self._head_dim]), axis=0),
+        )
+        k = op.Reshape(
+            self.to_k(op, h),
+            op.Concat(seq, op.Constant(value_ints=[self._num_kv_heads, self._head_dim]), axis=0),
+        )
+        v = op.Reshape(
+            self.to_v(op, h),
+            op.Concat(seq, op.Constant(value_ints=[self._num_kv_heads, self._head_dim]), axis=0),
+        )
+        if self.norm_q is not None:
+            q = self.norm_q(op, q)
+        if self.norm_k is not None:
+            k = self.norm_k(op, k)
+        q = _apply_rotary_half(op, q, cos_und, sin_und, self._head_dim)
+        k = _apply_rotary_half(op, k, cos_und, sin_und, self._head_dim)
+        q_4d = op.Unsqueeze(op.Transpose(q, perm=[1, 0, 2]), [0])
+        k_4d = op.Unsqueeze(op.Transpose(k, perm=[1, 0, 2]), [0])
+        v_4d = op.Unsqueeze(op.Transpose(v, perm=[1, 0, 2]), [0])
+        attn, present_k, present_v = op.Attention(
+            q_4d,
+            k_4d,
+            v_4d,
+            None,
+            past_k,
+            past_v,
+            is_causal=1,
+            scale=self._head_dim**-0.5,
+            _outputs=3,
+        )
+        attn = op.Transpose(op.Squeeze(attn, [0]), perm=[1, 0, 2])
+        attn = op.Reshape(
+            attn,
+            op.Concat(seq, op.Constant(value_ints=[self._num_heads * self._head_dim]), axis=0),
+        )
+        return self.to_out(op, attn), present_k, present_v
+
+
+class _MoTReasonerLayer(nn.Module):
+    """KV-cached causal understanding layer for autoregressive ``/v1/chat/completions``."""
+
+    def __init__(self, config: Cosmos3OmniConfig):
+        super().__init__()
+        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.self_attn = _MoTReasonerSelfAttn(config)
+        self.mlp = _Cosmos3MLP(
+            config.hidden_size, config.intermediate_size, hidden_act=config.hidden_act
+        )
+
+    def forward(
+        self,
+        op: OpBuilder,
+        und_seq: ir.Value,
+        cos_und: ir.Value,
+        sin_und: ir.Value,
+        past_k: ir.Value,
+        past_v: ir.Value,
+    ) -> tuple[ir.Value, ir.Value, ir.Value]:
+        h = self.input_layernorm(op, und_seq)
+        attn_out, present_k, present_v = self.self_attn(op, h, cos_und, sin_und, past_k, past_v)
+        und_seq = op.Add(und_seq, attn_out)
+        und_seq = op.Add(und_seq, self.mlp(op, self.post_attention_layernorm(op, und_seq)))
+        return und_seq, present_k, present_v
+
+
 class Cosmos3MoTReasonerModel(nn.Module):
-    """Autoregressive understanding / reasoning head sharing the exact same
-    ``transformer/*.safetensors`` weights (``embed_tokens``, ``layers.*`` understanding
-    pathway, ``norm``, and ``lm_head``) with zero duplicated external data.
+    """KV-cached autoregressive understanding / reasoning decoder sharing the exact
+    same ``transformer/*.safetensors`` weights (``embed_tokens``, ``layers.*``
+    understanding pathway, ``norm``, and ``lm_head``) with zero duplicated external data.
     """
 
     config_class = Cosmos3OmniConfig
@@ -865,22 +972,31 @@ class Cosmos3MoTReasonerModel(nn.Module):
         self.config = config
         self.embed_tokens = _Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(
-            [_MoTUnderstandingLayer(config) for _ in range(config.num_hidden_layers)]
+            [_MoTReasonerLayer(config) for _ in range(config.num_hidden_layers)]
         )
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.lm_head = Linear(config.hidden_size, config.vocab_size, bias=False)
 
-    def forward(self, op: OpBuilder, input_ids: ir.Value) -> tuple[ir.Value, ir.Value]:
-        """Run causal understanding forward on ``input_ids [1, seq]``.
+    def forward(
+        self,
+        op: OpBuilder,
+        input_ids: ir.Value,
+        past_len: ir.Value,
+        *past_kv: ir.Value,
+    ) -> tuple[ir.Value, ...]:
+        """Run KV-cached causal understanding forward on ``input_ids [1, seq]``.
 
-        Returns ``(logits [1, seq, vocab_size], next_token [1, 1])``.
+        Slices the final hidden state before ``lm_head`` so prefill never projects
+        unused prompt positions over the 152K vocabulary.
+        Returns ``(next_token [1, 1], next_past_len [1], present_kv.0.k, present_kv.0.v, ...)``.
         """
         ids_1d = op.Reshape(input_ids, op.Constant(value_ints=[-1]))
         seq_len = op.Shape(ids_1d, start=0, end=1)
+        next_past_len = op.Add(past_len, seq_len)
         pos_1d = op.Cast(
             op.Range(
-                op.Constant(value_int=0),
-                op.Squeeze(seq_len, [0]),
+                op.Squeeze(past_len, [0]),
+                op.Squeeze(next_past_len, [0]),
                 op.Constant(value_int=1),
             ),
             to=int(ir.DataType.FLOAT),
@@ -895,19 +1011,22 @@ class Cosmos3MoTReasonerModel(nn.Module):
             rope_axes_dim=self.config.rope_axes_dim,
             like=und_seq,
         )
-        for layer in self.layers:
-            und_seq, _, _ = layer(op, und_seq, cos_und, sin_und)
-        hidden = self.norm(op, und_seq)
-        logits_2d = self.lm_head(op, hidden)
-        logits_3d = op.Unsqueeze(logits_2d, [0])
-        last_row = op.Slice(
-            logits_2d,
+        present_kv: list[ir.Value] = []
+        for idx, layer in enumerate(self.layers):
+            und_seq, pk, pv = layer(
+                op, und_seq, cos_und, sin_und, past_kv[2 * idx], past_kv[2 * idx + 1]
+            )
+            present_kv.extend([pk, pv])
+        last_hidden = op.Slice(
+            und_seq,
             op.Constant(value_ints=[-1]),
             op.Constant(value_ints=[2**62]),
             op.Constant(value_ints=[0]),
         )
-        next_token = op.ArgMax(last_row, axis=1, keepdims=1)
-        return logits_3d, next_token
+        last_normed = self.norm(op, last_hidden)
+        logits_last = self.lm_head(op, last_normed)
+        next_token = op.ArgMax(logits_last, axis=1, keepdims=1)
+        return (next_token, next_past_len, *present_kv)
 
 
 class Cosmos3OmniTransformerModel(nn.Module):

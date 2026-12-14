@@ -233,7 +233,7 @@ class Cosmos3MoTDenoiserTask(ModelTask):
 
 
 class Cosmos3MoTReasonerTask(ModelTask):
-    """Build autoregressive understanding / reasoning ONNX graph sharing transformer safetensors."""
+    """Build KV-cached autoregressive understanding / reasoning ONNX graph sharing transformer safetensors."""
 
     model_roles: ClassVar[dict[str, str]] = {"reasoner": "decoder"}
 
@@ -244,12 +244,43 @@ class Cosmos3MoTReasonerTask(ModelTask):
         *,
         dtype: ir.DataType | None = None,
     ) -> ModelPackage:
-        _ = dtype
+        resolved_dtype = dtype or getattr(config, "dtype", ir.DataType.FLOAT)
         graph, builder = _make_graph(name="cosmos3_mot_reasoner")
         input_ids = builder.input("input_ids", dtype=ir.DataType.INT64, shape=["batch", "sequence"])
-        logits, next_token = module(builder.op, input_ids)
-        builder.add_output(logits, "logits")
-        builder.add_output(next_token, "tokens")
+        past_len = builder.input("past_len", dtype=ir.DataType.INT64, shape=[1])
+        past_kv: list[ir.Value] = []
+        for layer_idx in range(config.num_hidden_layers):
+            past_kv.append(
+                builder.input(
+                    f"past_kv.{layer_idx}.key",
+                    dtype=resolved_dtype,
+                    shape=[1, config.num_key_value_heads, "past_seq", config.head_dim],
+                )
+            )
+            past_kv.append(
+                builder.input(
+                    f"past_kv.{layer_idx}.value",
+                    dtype=resolved_dtype,
+                    shape=[1, config.num_key_value_heads, "past_seq", config.head_dim],
+                )
+            )
+        outputs = module(builder.op, input_ids, past_len, *past_kv)
+        outputs[0].shape = ir.Shape([1, 1])
+        outputs[0].type = ir.TensorType(ir.DataType.INT64)
+        outputs[1].shape = ir.Shape([1])
+        outputs[1].type = ir.TensorType(ir.DataType.INT64)
+        builder.add_output(outputs[0], "tokens")
+        builder.add_output(outputs[1], "next_past_len")
+        for layer_idx in range(config.num_hidden_layers):
+            pk = outputs[2 + 2 * layer_idx]
+            pv = outputs[2 + 2 * layer_idx + 1]
+            kv_shape = ir.Shape([1, config.num_key_value_heads, "total_seq", config.head_dim])
+            pk.shape = kv_shape
+            pk.type = ir.TensorType(resolved_dtype)
+            pv.shape = kv_shape
+            pv.type = ir.TensorType(resolved_dtype)
+            builder.add_output(pk, f"present_kv.{layer_idx}.key")
+            builder.add_output(pv, f"present_kv.{layer_idx}.value")
         return ModelPackage({"reasoner": _make_model(graph)}, config=config)
 
 

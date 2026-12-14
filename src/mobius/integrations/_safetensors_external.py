@@ -230,21 +230,58 @@ def bind_safetensors_external_data(
         init_val.const_value = ext
 
         if target_dtype is not None and entry.dtype != target_dtype:
-            cast_out = ir.Value(
-                name=f"{init_name}__cast_{target_dtype.name.lower()}",
-                type=ir.TensorType(target_dtype),
-                shape=ir.Shape(entry.shape),
-            )
-            cast_node = ir.Node(
-                domain="",
-                op_type="Cast",
-                inputs=[init_val],
-                outputs=[cast_out],
-                attributes={"to": ir.AttrInt64("to", int(target_dtype))},
-                name=f"Cast_{init_name}",
-            )
-            _replace_value_uses(model.graph, init_val, cast_out, skip_node=cast_node)
-            cast_nodes.append(cast_node)
+            consumers = [
+                node for node in model.graph if any(inp is init_val for inp in node.inputs)
+            ]
+            # Fast path for embedding tables: keep Gather in native BF16/FP16 and cast
+            # only the gathered output rows instead of widening the full vocab table.
+            if (
+                consumers
+                and all(
+                    node.op_type == "Gather" and len(node.inputs) >= 1 and node.inputs[0] is init_val
+                    for node in consumers
+                )
+            ):
+                for gnode in consumers:
+                    g_out = gnode.outputs[0]
+                    orig_shape = g_out.shape
+                    g_out.type = ir.TensorType(entry.dtype)
+                    cast_out = ir.Value(
+                        name=f"{g_out.name}__cast_{target_dtype.name.lower()}",
+                        type=ir.TensorType(target_dtype),
+                        shape=orig_shape,
+                    )
+                    cast_node = ir.Node(
+                        domain="",
+                        op_type="Cast",
+                        inputs=[g_out],
+                        outputs=[cast_out],
+                        attributes={"to": ir.AttrInt64("to", int(target_dtype))},
+                        name=f"Cast_{g_out.name}",
+                    )
+                    _replace_value_uses(model.graph, g_out, cast_out, skip_node=cast_node)
+                    model.graph.insert_after(gnode, cast_node)
+            else:
+                cast_out = ir.Value(
+                    name=f"{init_name}__cast_{target_dtype.name.lower()}",
+                    type=ir.TensorType(target_dtype),
+                    shape=ir.Shape(entry.shape),
+                )
+                cast_node = ir.Node(
+                    domain="",
+                    op_type="Cast",
+                    inputs=[init_val],
+                    outputs=[cast_out],
+                    attributes={"to": ir.AttrInt64("to", int(target_dtype))},
+                    name=f"Cast_{init_name}",
+                )
+                _replace_value_uses(model.graph, init_val, cast_out, skip_node=cast_node)
+                # Insert Cast immediately before its first consumer so EP fusion passes
+                # (e.g. Cast -> Transpose -> MatMul => HalfMatMul) stay in one partition.
+                if consumers:
+                    model.graph.insert_before(consumers[0], cast_node)
+                else:
+                    cast_nodes.append(cast_node)
 
         bound[init_name] = rel_path
 

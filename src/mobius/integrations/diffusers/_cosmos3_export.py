@@ -461,6 +461,34 @@ def _build_first_frame_graph() -> ir.Model:
     return _make_model(graph)
 
 
+def _build_init_reasoner_kv_graph(*, config: Cosmos3OmniConfig) -> ir.Model:
+    """Initialize empty `[1, kv_heads, 0, head_dim]` KV cache and `past_len = [0]` for prefill."""
+    graph, builder = _make_graph(name="init_reasoner_kv")
+    op = builder.op
+    _ = builder.input("prompt_ids", dtype=ir.DataType.INT64, shape=["batch", "sequence"])
+    empty_kv = op.ConstantOfShape(
+        op.Constant(value_ints=[1, config.num_key_value_heads, 0, config.head_dim]),
+        value=ir.tensor(np.array([0.0], dtype=np.float32)),
+    )
+    zero_len = op.Constant(value_ints=[0])
+    builder.add_output(empty_kv, "empty_kv")
+    builder.add_output(zero_len, "past_len")
+    return _make_model(graph)
+
+
+def _build_reasoner_stop_check_graph(*, eos_token_ids: list[int]) -> ir.Model:
+    """Check whether `token [1, 1]` is NOT an EOS token (`continue_loop [1]` bool)."""
+    graph, builder = _make_graph(name="reasoner_stop_check")
+    op = builder.op
+    token = builder.input("token", dtype=ir.DataType.INT64, shape=[1, 1])
+    tok_1d = op.Reshape(token, op.Constant(value_ints=[1]))
+    not_eos = op.Not(op.Equal(tok_1d, op.Constant(value_ints=[eos_token_ids[0]])))
+    for eid in eos_token_ids[1:]:
+        not_eos = op.And(not_eos, op.Not(op.Equal(tok_1d, op.Constant(value_ints=[eid]))))
+    builder.add_output(not_eos, "continue_loop")
+    return _make_model(graph)
+
+
 def _build_full_checkpoint_metadata(
     *,
     config: Cosmos3OmniConfig,
@@ -477,6 +505,12 @@ def _build_full_checkpoint_metadata(
 
     components: dict[str, Any] = {
         "reasoner": {"implementation": {"kind": "onnx", "artifact": "transformer/reasoner.onnx"}},
+        "init_reasoner_kv": {
+            "implementation": {"kind": "onnx", "artifact": "workflow_ops/init_reasoner_kv.onnx"}
+        },
+        "reasoner_stop_check": {
+            "implementation": {"kind": "onnx", "artifact": "workflow_ops/reasoner_stop_check.onnx"}
+        },
         "context_prefill": {
             "implementation": {"kind": "onnx", "artifact": "transformer/context_prefill.onnx"}
         },
@@ -965,6 +999,74 @@ def _build_full_checkpoint_metadata(
     if bos_token_id is not None:
         special_tokens["bos_token_id"] = bos_token_id
 
+    reasoner_state: dict[str, Any] = {
+        "reasoner_token": {
+            "contract": {
+                "dtype": "int64",
+                "shape": [1, 1],
+                "batch_layout": {"kind": "request_aligned", "axis": 0},
+            },
+            "scope": "invocation",
+            "initializer": "prefill.token",
+            "recurrence": {"kind": "invariant"},
+        },
+        "reasoner_past_len": {
+            "contract": {"dtype": "int64", "shape": [1]},
+            "scope": "invocation",
+            "initializer": "prefill.past_len",
+            "recurrence": {"kind": "invariant"},
+        },
+        "reasoner_active": {
+            "contract": {"dtype": "bool", "shape": [1]},
+            "scope": "invocation",
+            "initializer": "prefill.active",
+            "recurrence": {"kind": "invariant"},
+        },
+    }
+    reasoner_prefill_inputs: dict[str, str] = {
+        "input_ids": "request.prompt_ids",
+        "past_len": "init.past_len",
+    }
+    reasoner_prefill_outputs: dict[str, str] = {
+        "tokens": "prefill.token",
+        "next_past_len": "prefill.past_len",
+    }
+    reasoner_decode_inputs: dict[str, str] = {
+        "input_ids": "reasoner_token",
+        "past_len": "reasoner_past_len",
+    }
+    reasoner_decode_outputs: dict[str, str] = {
+        "tokens": "decode.token",
+        "next_past_len": "decode.past_len",
+    }
+    reasoner_carried: list[dict[str, str]] = [
+        {"cell": "reasoner_token", "next": "decode.token"},
+        {"cell": "reasoner_past_len", "next": "decode.past_len"},
+        {"cell": "reasoner_active", "next": "decode.active"},
+    ]
+    for i in range(n_layers):
+        for kind in ("key", "value"):
+            cell = f"r_kv_{i}_{kind[0]}"
+            reasoner_state[cell] = {
+                "contract": {
+                    "dtype": "float32",
+                    "shape": [1, config.num_key_value_heads, "past_seq", config.head_dim],
+                },
+                "scope": "invocation",
+                "initializer": f"prefill.{cell}",
+                "recurrence": {
+                    "kind": "growing",
+                    "axis": 2,
+                    "increment": "package.kv_increment",
+                    "max": "package.kv_max_seq",
+                },
+            }
+            reasoner_prefill_inputs[f"past_kv.{i}.{kind}"] = "init.empty_kv"
+            reasoner_prefill_outputs[f"present_kv.{i}.{kind}"] = f"prefill.{cell}"
+            reasoner_decode_inputs[f"past_kv.{i}.{kind}"] = cell
+            reasoner_decode_outputs[f"present_kv.{i}.{kind}"] = f"decode.{cell}"
+            reasoner_carried.append({"cell": cell, "next": f"decode.{cell}"})
+
     return {
         "schema_version": "v1.27",
         "package": {
@@ -980,12 +1082,29 @@ def _build_full_checkpoint_metadata(
                 "manifest": {},
                 "publication_mode": "commit_only",
                 "components": components,
-                "inputs": {"request.prompt_ids": prompt_input},
+                "inputs": {
+                    "request.prompt_ids": prompt_input,
+                    "request.max_tokens": _scalar("int64", "max_iterations", 256),
+                    "package.kv_increment": {
+                        "contract": {"dtype": "int64", "shape": [1]},
+                        "role": {"kind": "opaque"},
+                        "source": {"kind": "literal"},
+                        "required": False,
+                        "default": 1,
+                    },
+                    "package.kv_max_seq": {
+                        "contract": {"dtype": "int64", "shape": [1]},
+                        "role": {"kind": "opaque"},
+                        "source": {"kind": "literal"},
+                        "required": False,
+                        "default": 262144,
+                    },
+                },
                 "outputs": {
                     "generation.tokens": {
                         "contract": {
                             "dtype": "int64",
-                            "shape": [1, 1],
+                            "shape": ["batch", "generated_sequence"],
                             "batch_layout": {"kind": "request_aligned", "axis": 0},
                         },
                         "role": "tokens",
@@ -993,19 +1112,57 @@ def _build_full_checkpoint_metadata(
                         "stage": "pre_adapter",
                     }
                 },
+                "state": reasoner_state,
                 "steps": [
                     {
-                        "kind": "invoke",
-                        "component": "reasoner",
-                        "inputs": {"input_ids": "request.prompt_ids"},
-                        "outputs": {"tokens": "out.tokens"},
-                    },
-                    {
-                        "kind": "emit",
-                        "value": "out.tokens",
-                        "output": "generation.tokens",
-                        "mode": "replace",
-                    },
+                        "kind": "loop",
+                        "setup": [
+                            {
+                                "kind": "invoke",
+                                "component": "init_reasoner_kv",
+                                "inputs": {"prompt_ids": "request.prompt_ids"},
+                                "outputs": {
+                                    "empty_kv": "init.empty_kv",
+                                    "past_len": "init.past_len",
+                                },
+                            },
+                            {
+                                "kind": "invoke",
+                                "component": "reasoner",
+                                "inputs": reasoner_prefill_inputs,
+                                "outputs": reasoner_prefill_outputs,
+                            },
+                            {
+                                "kind": "invoke",
+                                "component": "reasoner_stop_check",
+                                "inputs": {"token": "prefill.token"},
+                                "outputs": {"continue_loop": "prefill.active"},
+                            },
+                        ],
+                        "steps": [
+                            {
+                                "kind": "emit",
+                                "value": "reasoner_token",
+                                "output": "generation.tokens",
+                                "mode": "append",
+                            },
+                            {
+                                "kind": "invoke",
+                                "component": "reasoner",
+                                "inputs": reasoner_decode_inputs,
+                                "outputs": reasoner_decode_outputs,
+                            },
+                            {
+                                "kind": "invoke",
+                                "component": "reasoner_stop_check",
+                                "inputs": {"token": "decode.token"},
+                                "outputs": {"continue_loop": "decode.active"},
+                            },
+                        ],
+                        "continue_when": "reasoner_active",
+                        "max_iterations": "request.max_tokens",
+                        "carried": reasoner_carried,
+                    }
                 ],
             },
             "additional_workflows": additional_workflows,
@@ -1171,12 +1328,16 @@ def export_cosmos3_omni_checkpoint(
             _build_first_frame_graph(),
             ops_dir / "first_frame.onnx",
         )
+        exported["init_reasoner_kv"] = save_zero_copy_onnx(
+            _build_init_reasoner_kv_graph(config=tf_cfg),
+            ops_dir / "init_reasoner_kv.onnx",
+        )
 
     # 5. Discover tokenizer artifact and special token IDs
     tokenizer_rel = (
-        "text_tokenizer/tokenizer.json"
-        if (root / "text_tokenizer" / "tokenizer.json").is_file()
-        else "tokenizer.json"
+        "tokenizer.json"
+        if (root / "tokenizer.json").is_file()
+        else "text_tokenizer/tokenizer.json"
     )
     eos_ids = [151645]
     bos_id = None
@@ -1191,6 +1352,12 @@ def export_cosmos3_omni_checkpoint(
             eos_ids = [int(x) for x in raw_eos]
         if isinstance(gc.get("bos_token_id"), int):
             bos_id = int(gc["bos_token_id"])
+
+    with override_flags(experimental_opset29=use_opset29):
+        exported["reasoner_stop_check"] = save_zero_copy_onnx(
+            _build_reasoner_stop_check_graph(eos_token_ids=eos_ids),
+            ops_dir / "reasoner_stop_check.onnx",
+        )
 
     meta = _build_full_checkpoint_metadata(
         config=tf_cfg,
