@@ -170,6 +170,10 @@ class GatedDeltaNet(nn.Module):
         """
         return op.Neg(op.Exp(op.CastLike(self.A_log, reference)))
 
+    def _update_strength(self, op: OpBuilder, projected: ir.Value) -> ir.Value:
+        """Return the per-head delta-rule update strength."""
+        return op.Sigmoid(projected)
+
     def forward(
         self,
         op: OpBuilder,
@@ -290,7 +294,7 @@ class GatedDeltaNet(nn.Module):
 
         # === Compute gating parameters ===
         # beta: (B, T, num_v_heads)
-        beta = op.Sigmoid(b)
+        beta = self._update_strength(op, b)
         # Compute decay: g = -exp(A_log) * softplus(a + dt_bias).
         # Mirrors HF: -A_log.float().exp() * softplus(a.float() + dt_bias).
         if self._dtype == ir.DataType.FLOAT16 or self._stash_type != self._dtype:

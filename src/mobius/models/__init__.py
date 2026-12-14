@@ -180,6 +180,7 @@ __all__ = [
     "NemotronParseForConditionalGeneration",
     "OLMo2CausalLMModel",
     "OLMoCausalLMModel",
+    "OlmicroCausalLMModel",
     "OPTCausalLMModel",
     "ParakeetForCTCModel",
     "PersimmonCausalLMModel",
@@ -449,6 +450,7 @@ from mobius.models.nemotron import NemotronCausalLMModel
 from mobius.models.nemotron3_diarization import Nemotron3DiarizationModel
 from mobius.models.nemotron_h import NemotronHCausalLMModel
 from mobius.models.nemotron_parse import NemotronParseForConditionalGeneration
+from mobius.models.olmicro import OlmicroCausalLMModel
 from mobius.models.olmo import OLMo2CausalLMModel, OLMoCausalLMModel
 from mobius.models.opt import OPTCausalLMModel
 from mobius.models.parakeet_ctc import ParakeetForCTCModel

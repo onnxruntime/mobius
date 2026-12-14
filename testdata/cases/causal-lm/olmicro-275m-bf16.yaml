@@ -1,0 +1,14 @@
+model_id: "allenai/olmicro-275m-base"
+model_type: "olmicro"
+revision: "04437a6ce781aa9fbd3063f74d372cf7e1999c06"
+trust_remote_code: true
+task_type: "text-generation"
+dtype: "bfloat16"
+level: "L4+L5"
+min_token_match_ratio: 1.0
+inputs:
+  prompts:
+    - "Here is my poem:"
+generation:
+  max_new_tokens: 20
+  do_sample: false

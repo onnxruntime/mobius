@@ -94,6 +94,7 @@ from mobius._configs._base import (
     _shallow_fields,
     _shared_expert_size,
 )
+from mobius._configs._olmicro import OlmicroConfig
 from mobius._configs._quantization import (
     QuantizationConfig,
     QuantizationOverride,
@@ -126,6 +127,7 @@ from mobius._configs.vibevoice import (
 from mobius._configs.vibevoice_asr import VibeVoiceASRConfig
 
 __all__ = [
+    "OlmicroConfig",
     "DEFAULT_INT",
     "ArchitectureConfig",
     "AudioConfig",
