@@ -1,8 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Graph builder tasks for Wan 2.1/2.2 3D VAE, Cosmos3 AVAE Audio Decoder,
-and Cosmos3 Mixture-of-Transformers (MoT) Context Prefill + Denoiser.
+"""Graph builder tasks for Wan VAE, Cosmos3 AVAE Audio Decoder, and Cosmos3 MoT.
 
 All tasks emit standard ONNX graphs respecting the active build opset
 (including opset 29 via ``override_flags(experimental_opset29=True)`` or
@@ -72,7 +71,9 @@ class WanVAETask(ModelTask):
         dtype: ir.DataType = ir.DataType.FLOAT,
     ) -> ir.Model:
         graph, builder = _make_graph(name="wan_vae_encoder")
-        sample = builder.input("sample", dtype=dtype, shape=["batch", 3, "frames", "height", "width"])
+        sample = builder.input(
+            "sample", dtype=dtype, shape=["batch", 3, "frames", "height", "width"]
+        )
         latents = module(builder.op, sample)
         builder.add_output(latents, "latents")
         return _make_model(graph)
@@ -159,7 +160,9 @@ class Cosmos3MoTDenoiserTask(ModelTask):
         resolved_dtype = dtype or getattr(config, "dtype", ir.DataType.FLOAT)
         graph, builder = _make_graph(name="cosmos3_mot_denoiser")
         vision_patches = builder.input(
-            "vision_patches", dtype=resolved_dtype, shape=["num_vision", config.patch_latent_dim]
+            "vision_patches",
+            dtype=resolved_dtype,
+            shape=["num_vision", config.patch_latent_dim],
         )
         vision_timesteps = builder.input(
             "vision_timesteps", dtype=ir.DataType.FLOAT, shape=["num_vision"]
@@ -186,17 +189,25 @@ class Cosmos3MoTDenoiserTask(ModelTask):
         if config.action_gen:
             extra.append(
                 builder.input(
-                    "action_tokens", dtype=resolved_dtype, shape=["num_action", config.action_dim]
+                    "action_tokens",
+                    dtype=resolved_dtype,
+                    shape=["num_action", config.action_dim],
                 )
             )
             extra.append(
-                builder.input("action_timesteps", dtype=ir.DataType.FLOAT, shape=["num_action"])
+                builder.input(
+                    "action_timesteps", dtype=ir.DataType.FLOAT, shape=["num_action"]
+                )
             )
             extra.append(
-                builder.input("action_noisy_mask", dtype=resolved_dtype, shape=["num_action", 1])
+                builder.input(
+                    "action_noisy_mask", dtype=resolved_dtype, shape=["num_action", 1]
+                )
             )
             extra.append(
-                builder.input("action_domain_ids", dtype=ir.DataType.INT64, shape=["num_action"])
+                builder.input(
+                    "action_domain_ids", dtype=ir.DataType.INT64, shape=["num_action"]
+                )
             )
         for layer_idx in range(config.num_hidden_layers):
             extra.append(
@@ -247,7 +258,9 @@ class Cosmos3EmbedTokensTask(ModelTask):
     ) -> ModelPackage:
         resolved_dtype = dtype or getattr(config, "dtype", ir.DataType.FLOAT)
         graph, builder = _make_graph(name="cosmos3_embed_tokens")
-        input_ids = builder.input("input_ids", dtype=ir.DataType.INT64, shape=["batch", "sequence"])
+        input_ids = builder.input(
+            "input_ids", dtype=ir.DataType.INT64, shape=["batch", "sequence"]
+        )
         embeds = module(builder.op, input_ids)
         embeds.shape = ir.Shape(["sequence", config.hidden_size])
         embeds.type = ir.TensorType(resolved_dtype)
@@ -256,8 +269,10 @@ class Cosmos3EmbedTokensTask(ModelTask):
 
 
 class Cosmos3MoTReasonerTask(ModelTask):
-    """Build fixed-capacity FP16 in-place KV autoregressive understanding ONNX graph
-    sharing transformer safetensors."""
+    """Build fixed-capacity FP16 in-place KV autoregressive understanding ONNX graph.
+
+    Shares transformer safetensors zero-copy.
+    """
 
     model_roles: ClassVar[dict[str, str]] = {"reasoner": "decoder"}
 
@@ -274,7 +289,9 @@ class Cosmos3MoTReasonerTask(ModelTask):
         inputs_embeds = builder.input(
             "inputs_embeds", dtype=resolved_dtype, shape=["sequence", config.hidden_size]
         )
-        position_ids = builder.input("position_ids", dtype=ir.DataType.INT64, shape=[1, "sequence"])
+        position_ids = builder.input(
+            "position_ids", dtype=ir.DataType.INT64, shape=[1, "sequence"]
+        )
         past_kv: list[ir.Value] = []
         for layer_idx in range(config.num_hidden_layers):
             past_kv.append(

@@ -64,7 +64,7 @@ def test_diffusers_style_to_out_sequential_maps_to_single_o_proj():
 # ---------------------------------------------------------------------------
 
 
-def _run_ort(model, feeds: dict[str, "np.ndarray"]) -> list["np.ndarray"]:
+def _run_ort(model, feeds: dict) -> list:
     import onnx
     import onnx_ir as ir
     import onnxruntime as ort
@@ -76,9 +76,7 @@ def _run_ort(model, feeds: dict[str, "np.ndarray"]) -> list["np.ndarray"]:
 
 
 def test_cosmos3_mot_split_prefill_and_denoiser_matches_diffusers_all_modalities():
-    """Exact PyTorch parity: MoT context_prefill + denoiser reproduces upstream
-    ``diffusers.Cosmos3OmniTransformer`` across Vision-only, Vision+Sound,
-    Vision+Action, and Vision+Sound+Action in standard ONNX!"""
+    """Exact PyTorch parity for MoT context_prefill and denoiser across all modalities."""
     import numpy as np
     from diffusers.models.transformers.transformer_cosmos3 import Cosmos3OmniTransformer
 
@@ -118,7 +116,10 @@ def test_cosmos3_mot_split_prefill_and_denoiser_matches_diffusers_all_modalities
     denoiser_mod = Cosmos3MoTDenoiserModel(cfg)
 
     prefill_pkg = build_from_module(
-        prefill_mod, cfg, task="cosmos3-mot-context-prefill", execution_provider="onnx-standard"
+        prefill_mod,
+        cfg,
+        task="cosmos3-mot-context-prefill",
+        execution_provider="onnx-standard",
     )
     denoiser_pkg = build_from_module(
         denoiser_mod, cfg, task="cosmos3-mot-denoiser", execution_provider="onnx-standard"
@@ -162,7 +163,9 @@ def test_cosmos3_mot_split_prefill_and_denoiser_matches_diffusers_all_modalities
     act_domain_id = torch.tensor([2], dtype=torch.long)
 
     seq_len = und_len + n_vis + n_snd + n_act
-    pos_ids = torch.arange(seq_len, dtype=torch.float32).unsqueeze(0).expand(3, -1).contiguous()
+    pos_ids = (
+        torch.arange(seq_len, dtype=torch.float32).unsqueeze(0).expand(3, -1).contiguous()
+    )
 
     with torch.no_grad():
         pt_out = pt_model(
@@ -265,7 +268,9 @@ def test_cosmos3_mot_split_prefill_and_denoiser_matches_diffusers_all_modalities
         },
     )
     pt_vo_patches, _ = pt_model._patchify_and_pack_latents(pt_vis_only.sample)
-    np.testing.assert_allclose(den_vis_only[0][1], pt_vo_patches[1].numpy(), atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(
+        den_vis_only[0][1], pt_vo_patches[1].numpy(), atol=1e-4, rtol=1e-4
+    )
 
     # 4) Verify use_und_k_norm_for_gen=True with qk_norm_for_text=False matches Diffusers!
     torch.manual_seed(29)
@@ -331,8 +336,7 @@ def test_cosmos3_mot_split_prefill_and_denoiser_matches_diffusers_all_modalities
 
 
 def test_cosmos3_audio_decoder_matches_diffusers_oobleck_avae():
-    """Exact PyTorch parity: weight-norm-folded ONNX Oobleck audio decoder matches
-    ``diffusers.Cosmos3AVAEAudioTokenizer.decode``."""
+    """Exact PyTorch parity for weight-norm-folded ONNX Oobleck audio decoder."""
     import numpy as np
     from diffusers.models.autoencoders.autoencoder_cosmos3_audio import (
         Cosmos3AVAEAudioTokenizer,
@@ -370,9 +374,7 @@ def test_cosmos3_audio_decoder_matches_diffusers_oobleck_avae():
 
 
 def test_wan22_vae_decoder_and_encoder_match_diffusers_for_single_frame_and_video():
-    """Exact PyTorch parity: Wan 2.2 (`is_residual=True`, `patch_size=2`, temporal 4x)
-    and Wan 2.1 (`is_residual=False`, `patch_size=1`) match ``diffusers.AutoencoderKLWan``
-    across T=1 (image), T=5 (video), T=7 (partial chunk), and opset 29 full ONNX checking."""
+    """Exact PyTorch parity for Wan 2.2 and Wan 2.1 VAE across T=1, 3, 5, 7 and opset 29."""
     import numpy as np
     import onnx
     import onnx_ir as ir
@@ -411,8 +413,12 @@ def test_wan22_vae_decoder_and_encoder_match_diffusers_for_single_frame_and_vide
 
     enc_mod = AutoencoderKLWanEncoderModel(cfg, normalize_latents=False)
     dec_mod = AutoencoderKLWanDecoderModel(cfg, denormalize_latents=False)
-    enc_pkg = build_from_module(enc_mod, cfg, task="wan-vae", execution_provider="onnx-standard")
-    dec_pkg = build_from_module(dec_mod, cfg, task="wan-vae", execution_provider="onnx-standard")
+    enc_pkg = build_from_module(
+        enc_mod, cfg, task="wan-vae", execution_provider="onnx-standard"
+    )
+    dec_pkg = build_from_module(
+        dec_mod, cfg, task="wan-vae", execution_provider="onnx-standard"
+    )
     apply_weights(enc_pkg["encoder"], enc_mod.preprocess_weights(sd))
     apply_weights(dec_pkg["decoder"], dec_mod.preprocess_weights(sd))
 
@@ -475,7 +481,9 @@ def test_wan22_vae_decoder_and_encoder_match_diffusers_for_single_frame_and_vide
     cfg21 = WanVAEConfig.from_diffusers(pt_wan21.config)
     sd21 = {k: v.detach().float() for k, v in pt_wan21.state_dict().items()}
     dec21_mod = AutoencoderKLWanDecoderModel(cfg21, denormalize_latents=False)
-    dec21_pkg = build_from_module(dec21_mod, cfg21, task="wan-vae", execution_provider="onnx-standard")
+    dec21_pkg = build_from_module(
+        dec21_mod, cfg21, task="wan-vae", execution_provider="onnx-standard"
+    )
     apply_weights(dec21_pkg["decoder"], dec21_mod.preprocess_weights(sd21))
     lat21 = torch.randn(1, 4, 1, 4, 4)
     with torch.no_grad():
@@ -557,13 +565,14 @@ def test_cosmos3_opset29_export_and_v127_world_model_metadata_schema():
 
 
 def test_audio_decoder_in_graph_weight_norm_matches_diffusers_zero_copy_safetensors(tmp_path):
-    """In-graph weight_norm binds directly to original .safetensors weight_g/weight_v
-    with zero new external data files and matches PyTorch Cosmos3AVAEAudioTokenizer."""
+    """In-graph weight_norm binds zero-copy to SafeTensors and matches PyTorch."""
     import numpy as np
     import onnx
     import onnx_ir as ir
     import onnxruntime as ort
-    from diffusers.models.autoencoders.autoencoder_cosmos3_audio import Cosmos3AVAEAudioTokenizer
+    from diffusers.models.autoencoders.autoencoder_cosmos3_audio import (
+        Cosmos3AVAEAudioTokenizer,
+    )
     from safetensors.torch import save_file
 
     from mobius import build_from_module
@@ -677,8 +686,7 @@ def test_bind_safetensors_bf16_zero_copy_preserves_original_file_and_runs_in_ort
 
 
 def test_cosmos3_reasoner_fixed_capacity_inplace_kv_matches_full_prefill(tmp_path):
-    """Fixed-capacity FP16 ScatterElements in-place KV prefill+decode matches
-    full-sequence prefill logits and passes opset-29 ONNX validation."""
+    """Fixed-capacity FP16 ScatterElements in-place KV matches full prefill logits."""
     import numpy as np
     import onnx
     import onnx_ir as ir
@@ -724,13 +732,19 @@ def test_cosmos3_reasoner_fixed_capacity_inplace_kv_matches_full_prefill(tmp_pat
     for model in (embed_model, reasoner_model):
         for name, val in model.graph.initializers.items():
             if val.const_value is None and name not in st_tensors:
-                st_tensors[name] = torch.randn(*[int(d) for d in val.shape], dtype=torch.bfloat16) * 0.1
+                st_tensors[name] = (
+                    torch.randn(*[int(d) for d in val.shape], dtype=torch.bfloat16) * 0.1
+                )
     st_path = tmp_path / "diffusion_pytorch_model.safetensors"
     save_file(st_tensors, str(st_path))
 
     index = SafetensorsHeaderIndex.from_directory(tmp_path)
-    bind_safetensors_external_data(embed_model, index, model_dir=tmp_path, compute_dtype=ir.DataType.FLOAT)
-    bind_safetensors_external_data(reasoner_model, index, model_dir=tmp_path, compute_dtype=ir.DataType.FLOAT)
+    bind_safetensors_external_data(
+        embed_model, index, model_dir=tmp_path, compute_dtype=ir.DataType.FLOAT
+    )
+    bind_safetensors_external_data(
+        reasoner_model, index, model_dir=tmp_path, compute_dtype=ir.DataType.FLOAT
+    )
     embed_path = save_zero_copy_onnx(embed_model, tmp_path / "embed_tokens.onnx")
     reasoner_path = save_zero_copy_onnx(reasoner_model, tmp_path / "reasoner.onnx")
     assert sorted(p.name for p in tmp_path.iterdir()) == [
@@ -742,7 +756,9 @@ def test_cosmos3_reasoner_fixed_capacity_inplace_kv_matches_full_prefill(tmp_pat
     onnx.checker.check_model(str(reasoner_path))
 
     embed_sess = ort.InferenceSession(str(embed_path), providers=["CPUExecutionProvider"])
-    reasoner_sess = ort.InferenceSession(str(reasoner_path), providers=["CPUExecutionProvider"])
+    reasoner_sess = ort.InferenceSession(
+        str(reasoner_path), providers=["CPUExecutionProvider"]
+    )
 
     def _empty_kv():
         return {
@@ -793,15 +809,12 @@ def test_cosmos3_reasoner_fixed_capacity_inplace_kv_matches_full_prefill(tmp_pat
 
 
 def test_cosmos3_export_review_regressions(tmp_path):
-    """Covers unpatchify [p,p,C] layout, INT64 seed hashing, KV capacity boundary,
-    disabled heads metadata schema validation, and SafeTensors header bounds."""
+    """Covers unpatchify layout, INT64 seeds, KV boundary, disabled heads, and SafeTensors bounds."""
     import json
     from pathlib import Path
 
     import numpy as np
-    import onnxruntime as ort
     import pytest
-    from safetensors.torch import save_file
 
     from mobius._build_context import build_context
     from mobius._execution_providers import ep_registry
@@ -833,7 +846,10 @@ def test_cosmos3_export_review_regressions(tmp_path):
     )
 
     # 1. Unpatchify [p, p, C] layout matches Cosmos3 reference, and opset-29 context genuinely emits opset 29.
-    with override_flags(experimental_opset29=True), build_context(ep_registry.require("onnx-standard")):
+    with (
+        override_flags(experimental_opset29=True),
+        build_context(ep_registry.require("onnx-standard")),
+    ):
         unpatch29 = _build_unpatchify_outputs_graph(config=cfg)
         assert unpatch29.graph.opset_imports[""] == 29
     unpatch = _build_unpatchify_outputs_graph(config=cfg)
@@ -874,6 +890,7 @@ def test_cosmos3_export_review_regressions(tmp_path):
         num_train_timesteps=1000.0,
         modality="image",
     )
+
     def _vis_for_seed(s: int) -> np.ndarray:
         return _run_ort(
             prep,
@@ -918,11 +935,9 @@ def test_cosmos3_export_review_regressions(tmp_path):
 
     # 5. SafeTensors header validation rejects bad spans.
     bad_path = tmp_path / "bad.safetensors"
-    bad_hdr = json.dumps({"x": {"dtype": "F32", "shape": [1], "data_offsets": [0, 8]}}).encode()
+    bad_hdr = json.dumps(
+        {"x": {"dtype": "F32", "shape": [1], "data_offsets": [0, 8]}}
+    ).encode()
     bad_path.write_bytes(len(bad_hdr).to_bytes(8, "little") + bad_hdr + b"\x00" * 8)
     with pytest.raises(ValueError, match="does not match"):
         SafetensorsHeaderIndex.from_files([bad_path])
-
-
-
-

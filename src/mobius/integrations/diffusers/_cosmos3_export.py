@@ -79,7 +79,9 @@ def _build_prepare_generation_graph(
     graph, builder = _make_graph(name=f"prepare_generation_{modality}")
     op = builder.op
 
-    prompt_ids = builder.input("prompt_ids", dtype=ir.DataType.INT64, shape=["batch", "sequence"])
+    prompt_ids = builder.input(
+        "prompt_ids", dtype=ir.DataType.INT64, shape=["batch", "sequence"]
+    )
     neg_prompt_ids = builder.input(
         "negative_prompt_ids", dtype=ir.DataType.INT64, shape=["batch", "neg_sequence"]
     )
@@ -94,8 +96,12 @@ def _build_prepare_generation_graph(
         num_frames = op.Constant(value_ints=[1])
         fps = op.Constant(value_floats=[float(base_fps)])
     if modality == "action":
-        action_domain_id = builder.input("action_domain_id", dtype=ir.DataType.INT64, shape=[1])
-        action_chunk_size = builder.input("action_chunk_size", dtype=ir.DataType.INT64, shape=[1])
+        action_domain_id = builder.input(
+            "action_domain_id", dtype=ir.DataType.INT64, shape=[1]
+        )
+        action_chunk_size = builder.input(
+            "action_chunk_size", dtype=ir.DataType.INT64, shape=[1]
+        )
     else:
         action_domain_id = op.Constant(value_ints=[0])
         action_chunk_size = op.Constant(value_ints=[0])
@@ -145,7 +151,10 @@ def _build_prepare_generation_graph(
 
     if modality == "video_audio":
         # sound_len = max(1, ceil(num_frames / fps * sound_latent_fps))
-        dur = op.Div(op.Cast(num_frames, to=int(ir.DataType.FLOAT)), op.Max(fps, op.Constant(value_floats=[1.0])))
+        dur = op.Div(
+            op.Cast(num_frames, to=int(ir.DataType.FLOAT)),
+            op.Max(fps, op.Constant(value_floats=[1.0])),
+        )
         num_sound = op.Max(
             op.Cast(
                 op.Ceil(op.Mul(dur, op.Constant(value_floats=[float(sound_latent_fps)]))),
@@ -229,7 +238,10 @@ def _build_prepare_generation_graph(
             op.Range(zero_i, op.Squeeze(latent_t, [0]), one_i), to=int(ir.DataType.FLOAT)
         )
         # Scale temporal coordinates by base_fps / fps when video has > 1 latent frame
-        fps_ratio = op.Div(op.Constant(value_floats=[float(base_fps)]), op.Max(fps, op.Constant(value_floats=[1.0])))
+        fps_ratio = op.Div(
+            op.Constant(value_floats=[float(base_fps)]),
+            op.Max(fps, op.Constant(value_floats=[1.0])),
+        )
         t_scaled = op.Add(op.Mul(t_range, fps_ratio), offset)
         t_grid = op.Reshape(
             op.Expand(op.Unsqueeze(t_scaled, [1]), op.Concat(latent_t, patch_hw, axis=0)),
@@ -267,7 +279,9 @@ def _build_prepare_generation_graph(
                 op.Range(zero_i, op.Squeeze(num_sound, [0]), one_i), to=int(ir.DataType.FLOAT)
             )
             st_scaled = op.Add(
-                op.Mul(st, op.Constant(value_floats=[float(base_fps) / float(sound_latent_fps)])),
+                op.Mul(
+                    st, op.Constant(value_floats=[float(base_fps) / float(sound_latent_fps)])
+                ),
                 offset,
             )
             zeros_s = op.Mul(st, op.Constant(value_float=0.0))
@@ -282,7 +296,8 @@ def _build_prepare_generation_graph(
         if modality == "action":
             at = op.Add(
                 op.Cast(
-                    op.Range(zero_i, op.Squeeze(num_action, [0]), one_i), to=int(ir.DataType.FLOAT)
+                    op.Range(zero_i, op.Squeeze(num_action, [0]), one_i),
+                    to=int(ir.DataType.FLOAT),
                 ),
                 offset,
             )
@@ -312,7 +327,10 @@ def _build_prepare_generation_graph(
         sh = op.Constant(value_float=float(flow_shift))
         sigmas = op.Div(
             op.Mul(sh, lin_sigmas),
-            op.Add(op.Constant(value_float=1.0), op.Mul(op.Sub(sh, op.Constant(value_float=1.0)), lin_sigmas)),
+            op.Add(
+                op.Constant(value_float=1.0),
+                op.Mul(op.Sub(sh, op.Constant(value_float=1.0)), lin_sigmas),
+            ),
         )
     else:
         sigmas = lin_sigmas
@@ -365,13 +383,17 @@ def _build_euler_cfg_step_graph(
     op = builder.op
 
     vision_patches = builder.input(
-        "vision_patches", dtype=ir.DataType.FLOAT, shape=["num_vision", config.patch_latent_dim]
+        "vision_patches",
+        dtype=ir.DataType.FLOAT,
+        shape=["num_vision", config.patch_latent_dim],
     )
     cond_v_vision = builder.input(
         "cond_v_vision", dtype=ir.DataType.FLOAT, shape=["num_vision", config.patch_latent_dim]
     )
     uncond_v_vision = builder.input(
-        "uncond_v_vision", dtype=ir.DataType.FLOAT, shape=["num_vision", config.patch_latent_dim]
+        "uncond_v_vision",
+        dtype=ir.DataType.FLOAT,
+        shape=["num_vision", config.patch_latent_dim],
     )
     sound_tokens = builder.input(
         "sound_tokens", dtype=ir.DataType.FLOAT, shape=["num_sound", config.sound_dim]
@@ -463,7 +485,9 @@ def _build_unpatchify_outputs_graph(*, config: Cosmos3OmniConfig) -> ir.Model:
     op = builder.op
 
     vision_patches = builder.input(
-        "vision_patches", dtype=ir.DataType.FLOAT, shape=["num_vision", config.patch_latent_dim]
+        "vision_patches",
+        dtype=ir.DataType.FLOAT,
+        shape=["num_vision", config.patch_latent_dim],
     )
     sound_tokens = builder.input(
         "sound_tokens", dtype=ir.DataType.FLOAT, shape=["num_sound", config.sound_dim]
@@ -505,7 +529,9 @@ def _build_first_frame_graph() -> ir.Model:
     """Extract frame 0 `[1, 3, H, W]` from decoded video `[1, 3, T, H, W]`."""
     graph, builder = _make_graph(name="first_frame")
     op = builder.op
-    video = builder.input("video", dtype=ir.DataType.FLOAT, shape=["batch", 3, "frames", "height", "width"])
+    video = builder.input(
+        "video", dtype=ir.DataType.FLOAT, shape=["batch", 3, "frames", "height", "width"]
+    )
     image = op.Gather(video, op.Constant(value_int=0), axis=2)
     builder.add_output(image, "image")
     return _make_model(graph)
@@ -514,14 +540,21 @@ def _build_first_frame_graph() -> ir.Model:
 def _build_init_reasoner_kv_graph(
     *, config: Cosmos3OmniConfig, kv_cache_capacity: int = 4096
 ) -> ir.Model:
-    """Initialize fixed-capacity FP16 ``[1, kv_heads, capacity, head_dim]`` KV cache
-    and ``[1, seq]`` prefill / ``[1, 1]`` decode ``position_ids``."""
+    """Initialize fixed-capacity FP16 KV cache and prefill/decode position IDs.
+
+    Allocates ``[1, kv_heads, capacity, head_dim]`` zeros and builds ``[1, seq]``
+    prefill and ``[1, 1]`` decode ``position_ids``.
+    """
     graph, builder = _make_graph(name="init_reasoner_kv")
     op = builder.op
-    prompt_ids = builder.input("prompt_ids", dtype=ir.DataType.INT64, shape=["batch", "sequence"])
+    prompt_ids = builder.input(
+        "prompt_ids", dtype=ir.DataType.INT64, shape=["batch", "sequence"]
+    )
     seq_len = op.Shape(prompt_ids, start=1, end=2)  # [1]
     empty_kv = op.ConstantOfShape(
-        op.Constant(value_ints=[1, config.num_key_value_heads, kv_cache_capacity, config.head_dim]),
+        op.Constant(
+            value_ints=[1, config.num_key_value_heads, kv_cache_capacity, config.head_dim]
+        ),
         value=ir.tensor(np.array([0.0], dtype=np.float16)),
     )
     prefill_pos_1d = op.Range(
@@ -540,9 +573,11 @@ def _build_init_reasoner_kv_graph(
 def _build_reasoner_step_next_graph(
     *, eos_token_ids: list[int], kv_cache_capacity: int = 4096
 ) -> ir.Model:
-    """Greedy-sample ``ArgMax(logits)``, advance ``position_ids`` by 1, and check
-    both EOS and ``next_position_ids < kv_cache_capacity`` so the carried slot
-    never writes past the end of the fixed-capacity KV cache."""
+    """Greedy-sample ``ArgMax(logits)``, advance ``position_ids``, and check stop conditions.
+
+    Checks both EOS and ``next_position_ids < kv_cache_capacity`` so the carried slot
+    never writes past the end of the fixed-capacity KV cache.
+    """
     graph, builder = _make_graph(name="reasoner_step_next")
     op = builder.op
     logits = builder.input("logits", dtype=ir.DataType.FLOAT, shape=[1, "vocab_size"])
@@ -581,17 +616,27 @@ def _build_full_checkpoint_metadata(
         "embed_tokens": {
             "implementation": {"kind": "onnx", "artifact": "transformer/embed_tokens.onnx"}
         },
-        "reasoner": {"implementation": {"kind": "onnx", "artifact": "transformer/reasoner.onnx"}},
+        "reasoner": {
+            "implementation": {"kind": "onnx", "artifact": "transformer/reasoner.onnx"}
+        },
         "init_reasoner_kv": {
-            "implementation": {"kind": "onnx", "artifact": "workflow_ops/init_reasoner_kv.onnx"}
+            "implementation": {
+                "kind": "onnx",
+                "artifact": "workflow_ops/init_reasoner_kv.onnx",
+            }
         },
         "reasoner_step_next": {
-            "implementation": {"kind": "onnx", "artifact": "workflow_ops/reasoner_step_next.onnx"}
+            "implementation": {
+                "kind": "onnx",
+                "artifact": "workflow_ops/reasoner_step_next.onnx",
+            }
         },
         "context_prefill": {
             "implementation": {"kind": "onnx", "artifact": "transformer/context_prefill.onnx"}
         },
-        "denoiser": {"implementation": {"kind": "onnx", "artifact": "transformer/denoiser.onnx"}},
+        "denoiser": {
+            "implementation": {"kind": "onnx", "artifact": "transformer/denoiser.onnx"}
+        },
         "vae_decoder": {"implementation": {"kind": "onnx", "artifact": "vae/decoder.onnx"}},
         "prepare_image": {
             "implementation": {"kind": "onnx", "artifact": "workflow_ops/prepare_image.onnx"}
@@ -600,7 +645,10 @@ def _build_full_checkpoint_metadata(
             "implementation": {"kind": "onnx", "artifact": "workflow_ops/prepare_video.onnx"}
         },
         "prepare_video_audio": {
-            "implementation": {"kind": "onnx", "artifact": "workflow_ops/prepare_video_audio.onnx"}
+            "implementation": {
+                "kind": "onnx",
+                "artifact": "workflow_ops/prepare_video_audio.onnx",
+            }
         },
         "prepare_action": {
             "implementation": {"kind": "onnx", "artifact": "workflow_ops/prepare_action.onnx"}
@@ -609,7 +657,10 @@ def _build_full_checkpoint_metadata(
             "implementation": {"kind": "onnx", "artifact": "workflow_ops/euler_cfg_step.onnx"}
         },
         "unpatchify_outputs": {
-            "implementation": {"kind": "onnx", "artifact": "workflow_ops/unpatchify_outputs.onnx"}
+            "implementation": {
+                "kind": "onnx",
+                "artifact": "workflow_ops/unpatchify_outputs.onnx",
+            }
         },
         "first_frame": {
             "implementation": {"kind": "onnx", "artifact": "workflow_ops/first_frame.onnx"}
@@ -621,7 +672,10 @@ def _build_full_checkpoint_metadata(
         }
     if has_audio_decoder:
         components["audio_decoder"] = {
-            "implementation": {"kind": "onnx", "artifact": "sound_tokenizer/audio_decoder.onnx"}
+            "implementation": {
+                "kind": "onnx",
+                "artifact": "sound_tokenizer/audio_decoder.onnx",
+            }
         }
 
     prompt_input = {
@@ -715,7 +769,9 @@ def _build_full_checkpoint_metadata(
             "request.negative_prompt_ids": neg_prompt_input,
             "request.seed": _scalar("int64", "seed", 0),
             "request.steps": _scalar("int64", "max_iterations", default_steps),
-            "request.guidance_scale": _scalar("float32", "guidance_scale", default_guidance_scale),
+            "request.guidance_scale": _scalar(
+                "float32", "guidance_scale", default_guidance_scale
+            ),
             "request.width": _scalar("int64", "width", default_w),
             "request.height": _scalar("int64", "height", default_h),
         }
@@ -740,7 +796,10 @@ def _build_full_checkpoint_metadata(
         wf_inputs.update(extra_inputs)
         state = {
             "vision_patches": {
-                "contract": {"dtype": "float32", "shape": ["num_vision", config.patch_latent_dim]},
+                "contract": {
+                    "dtype": "float32",
+                    "shape": ["num_vision", config.patch_latent_dim],
+                },
                 "scope": "invocation",
                 "initializer": "setup.vision_patches",
                 "recurrence": {"kind": "invariant"},
@@ -954,7 +1013,12 @@ def _build_full_checkpoint_metadata(
                     "inputs": {"video": "decoded.video"},
                     "outputs": {"image": "decoded.image"},
                 },
-                {"kind": "emit", "value": "decoded.image", "output": "image", "mode": "replace"},
+                {
+                    "kind": "emit",
+                    "value": "decoded.image",
+                    "output": "image",
+                    "mode": "replace",
+                },
             ],
             default_frames=1,
             default_w=512,
@@ -984,7 +1048,12 @@ def _build_full_checkpoint_metadata(
                     "inputs": {"latent": "decoded.vision_latent"},
                     "outputs": {"sample": "decoded.video"},
                 },
-                {"kind": "emit", "value": "decoded.video", "output": "video", "mode": "replace"},
+                {
+                    "kind": "emit",
+                    "value": "decoded.video",
+                    "output": "video",
+                    "mode": "replace",
+                },
             ],
             default_frames=9,
             default_w=256,
@@ -1035,8 +1104,18 @@ def _build_full_checkpoint_metadata(
                     "inputs": {"latents": "decoded.sound_latent"},
                     "outputs": {"waveform": "decoded.audio"},
                 },
-                {"kind": "emit", "value": "decoded.video", "output": "video", "mode": "replace"},
-                {"kind": "emit", "value": "decoded.audio", "output": "audio", "mode": "replace"},
+                {
+                    "kind": "emit",
+                    "value": "decoded.video",
+                    "output": "video",
+                    "mode": "replace",
+                },
+                {
+                    "kind": "emit",
+                    "value": "decoded.audio",
+                    "output": "audio",
+                    "mode": "replace",
+                },
             ],
             default_frames=9,
             default_w=256,
@@ -1061,7 +1140,12 @@ def _build_full_checkpoint_metadata(
                 }
             },
             post_loop_steps=[
-                {"kind": "emit", "value": "decoded.actions", "output": "actions", "mode": "replace"},
+                {
+                    "kind": "emit",
+                    "value": "decoded.actions",
+                    "output": "actions",
+                    "mode": "replace",
+                },
             ],
             default_frames=1,
             default_w=256,
@@ -1121,7 +1205,12 @@ def _build_full_checkpoint_metadata(
             reasoner_state[cell] = {
                 "contract": {
                     "dtype": "float16",
-                    "shape": [1, config.num_key_value_heads, kv_cache_capacity, config.head_dim],
+                    "shape": [
+                        1,
+                        config.num_key_value_heads,
+                        kv_cache_capacity,
+                        config.head_dim,
+                    ],
                 },
                 "scope": "invocation",
                 "initializer": f"prefill.{cell}",
@@ -1260,8 +1349,7 @@ def export_cosmos3_omni_checkpoint(
     default_guidance_scale: float = 6.0,
     kv_cache_capacity: int = 4096,
 ) -> dict[str, Path]:
-    """Export a full ``nvidia/Cosmos3-Nano`` (or Cosmos3-Omni) checkpoint in place with
-    **zero new external data files**.
+    """Export a full ``nvidia/Cosmos3-Nano`` checkpoint in place with zero new data files.
 
     Every ONNX graph's weight initializers are bound directly to byte offsets
     inside the checkpoint's existing ``.safetensors`` files.
@@ -1333,9 +1421,15 @@ def export_cosmos3_omni_checkpoint(
             Cosmos3EmbedTokensModel(tf_cfg), tf_cfg, dtype=compute_dtype
         )["embed_tokens"]
         bind_safetensors_external_data(
-            embed_model, tf_index, model_dir=tf_dir, key_map=_tf_key_map, compute_dtype=compute_dtype
+            embed_model,
+            tf_index,
+            model_dir=tf_dir,
+            key_map=_tf_key_map,
+            compute_dtype=compute_dtype,
         )
-        exported["embed_tokens"] = save_zero_copy_onnx(embed_model, tf_dir / "embed_tokens.onnx")
+        exported["embed_tokens"] = save_zero_copy_onnx(
+            embed_model, tf_dir / "embed_tokens.onnx"
+        )
 
         reasoner_model = Cosmos3MoTReasonerTask().build(
             Cosmos3MoTReasonerModel(tf_cfg, kv_cache_capacity=kv_cache_capacity),
@@ -1343,7 +1437,11 @@ def export_cosmos3_omni_checkpoint(
             dtype=compute_dtype,
         )["reasoner"]
         bind_safetensors_external_data(
-            reasoner_model, tf_index, model_dir=tf_dir, key_map=_tf_key_map, compute_dtype=compute_dtype
+            reasoner_model,
+            tf_index,
+            model_dir=tf_dir,
+            key_map=_tf_key_map,
+            compute_dtype=compute_dtype,
         )
         exported["reasoner"] = save_zero_copy_onnx(reasoner_model, tf_dir / "reasoner.onnx")
 
@@ -1351,7 +1449,11 @@ def export_cosmos3_omni_checkpoint(
             Cosmos3MoTContextPrefillModel(tf_cfg), tf_cfg, dtype=compute_dtype
         )["context_prefill"]
         bind_safetensors_external_data(
-            prefill_model, tf_index, model_dir=tf_dir, key_map=_tf_key_map, compute_dtype=compute_dtype
+            prefill_model,
+            tf_index,
+            model_dir=tf_dir,
+            key_map=_tf_key_map,
+            compute_dtype=compute_dtype,
         )
         exported["context_prefill"] = save_zero_copy_onnx(
             prefill_model, tf_dir / "context_prefill.onnx"
@@ -1361,7 +1463,11 @@ def export_cosmos3_omni_checkpoint(
             Cosmos3MoTDenoiserModel(tf_cfg), tf_cfg, dtype=compute_dtype
         )["denoiser"]
         bind_safetensors_external_data(
-            denoiser_model, tf_index, model_dir=tf_dir, key_map=_tf_key_map, compute_dtype=compute_dtype
+            denoiser_model,
+            tf_index,
+            model_dir=tf_dir,
+            key_map=_tf_key_map,
+            compute_dtype=compute_dtype,
         )
         exported["denoiser"] = save_zero_copy_onnx(denoiser_model, tf_dir / "denoiser.onnx")
 
@@ -1385,7 +1491,9 @@ def export_cosmos3_omni_checkpoint(
             bind_safetensors_external_data(
                 vae_enc_model, vae_index, model_dir=vae_dir, compute_dtype=compute_dtype
             )
-            exported["vae_encoder"] = save_zero_copy_onnx(vae_enc_model, vae_dir / "encoder.onnx")
+            exported["vae_encoder"] = save_zero_copy_onnx(
+                vae_enc_model, vae_dir / "encoder.onnx"
+            )
 
         # 3. Cosmos3 AVAE 48 kHz Stereo Audio Decoder (zero-copy in-graph weight_norm!)
         if has_audio and aud_cfg is not None and aud_index is not None:
@@ -1417,10 +1525,14 @@ def export_cosmos3_omni_checkpoint(
                 num_train_timesteps=num_train_timesteps,
                 modality=mod,
             )
-            exported[f"prepare_{mod}"] = save_zero_copy_onnx(prep, ops_dir / f"prepare_{mod}.onnx")
+            exported[f"prepare_{mod}"] = save_zero_copy_onnx(
+                prep, ops_dir / f"prepare_{mod}.onnx"
+            )
 
         exported["euler_cfg_step"] = save_zero_copy_onnx(
-            _build_euler_cfg_step_graph(config=tf_cfg, num_train_timesteps=num_train_timesteps),
+            _build_euler_cfg_step_graph(
+                config=tf_cfg, num_train_timesteps=num_train_timesteps
+            ),
             ops_dir / "euler_cfg_step.onnx",
         )
         exported["unpatchify_outputs"] = save_zero_copy_onnx(

@@ -100,7 +100,7 @@ def fold_weight_norm_state_dict(
                 consumed.add(v_key)
                 continue
         if key not in consumed and not (
-            key.endswith(".weight_v") and f"{key[:-len('.weight_v')]}.weight_g" in state_dict
+            key.endswith(".weight_v") and f"{key[: -len('.weight_v')]}.weight_g" in state_dict
         ):
             folded[key] = value
     return folded
@@ -396,7 +396,9 @@ class Cosmos3AudioDecoderModel(nn.Module):
     def preprocess_weights(
         self, state_dict: dict[str, torch.Tensor]
     ) -> dict[str, torch.Tensor]:
-        source = state_dict if self.config.weight_norm else fold_weight_norm_state_dict(state_dict)
+        source = (
+            state_dict if self.config.weight_norm else fold_weight_norm_state_dict(state_dict)
+        )
         return {k: v for k, v in source.items() if k.startswith("decoder.")}
 
 

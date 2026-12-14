@@ -12,11 +12,14 @@ checkpoint without copying weights or creating any new ``.onnx.data`` or
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import json
+import math
 import os
 import struct
 from collections.abc import Callable, Iterable
 from pathlib import Path
+from typing import Any
 
 import onnx_ir as ir
 
@@ -65,8 +68,6 @@ class SafetensorsHeaderIndex:
 
     @classmethod
     def from_files(cls, files: Iterable[str | Path]) -> SafetensorsHeaderIndex:
-        import math
-
         def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             result: dict[str, Any] = {}
             for key, val in pairs:
@@ -101,7 +102,7 @@ class SafetensorsHeaderIndex:
                 header_bytes.decode("utf-8"), object_pairs_hook=_no_duplicate_keys
             )
             if not isinstance(header, dict):
-                raise ValueError(f"SafeTensors header in '{path}' must be a JSON object.")
+                raise TypeError(f"SafeTensors header in '{path}' must be a JSON object.")
             payload_offset = 8 + header_len
             payload_size = file_size - payload_offset
             file_spans: list[tuple[int, int, str]] = []
@@ -109,7 +110,9 @@ class SafetensorsHeaderIndex:
                 if tensor_name == "__metadata__":
                     continue
                 if not isinstance(meta, dict):
-                    raise ValueError(f"Invalid SafeTensors metadata for {tensor_name!r} in '{path}'.")
+                    raise TypeError(
+                        f"Invalid SafeTensors metadata for {tensor_name!r} in '{path}'."
+                    )
                 st_dtype = meta.get("dtype")
                 ir_dtype = _SAFETENSORS_DTYPE_TO_IR.get(st_dtype)
                 if ir_dtype is None:
@@ -118,7 +121,8 @@ class SafetensorsHeaderIndex:
                     )
                 raw_shape = meta.get("shape")
                 if not isinstance(raw_shape, list) or not all(
-                    isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in raw_shape
+                    isinstance(d, int) and not isinstance(d, bool) and d >= 0
+                    for d in raw_shape
                 ):
                     raise ValueError(
                         f"SafeTensors tensor {tensor_name!r} in '{path}' has invalid shape {raw_shape!r}."
@@ -160,9 +164,11 @@ class SafetensorsHeaderIndex:
                     length=length,
                 )
             file_spans.sort()
-            for (prev_start, prev_stop, prev_name), (cur_start, _cur_stop, cur_name) in zip(
-                file_spans, file_spans[1:]
-            ):
+            for (prev_start, prev_stop, prev_name), (
+                cur_start,
+                _cur_stop,
+                cur_name,
+            ) in itertools.pairwise(file_spans):
                 if cur_start < prev_stop:
                     raise ValueError(
                         f"Overlapping SafeTensors spans in '{path}': {prev_name!r} [{prev_start}, {prev_stop}) "
@@ -175,7 +181,9 @@ class SafetensorsHeaderIndex:
         root = Path(directory).resolve()
         if not root.is_dir():
             raise FileNotFoundError(f"SafeTensors directory not found: '{root}'.")
-        files = sorted(p for p in root.iterdir() if p.is_file() and p.name.endswith(".safetensors"))
+        files = sorted(
+            p for p in root.iterdir() if p.is_file() and p.name.endswith(".safetensors")
+        )
         if not files:
             raise FileNotFoundError(
                 f"No .safetensors files found in '{root}'; check the component checkpoint path."
@@ -295,7 +303,9 @@ def bind_safetensors_external_data(
             missing.append(f"{init_name} (looked up {source_key!r})")
             continue
 
-        expected_shape = tuple(int(d) for d in init_val.shape) if init_val.shape is not None else None
+        expected_shape = (
+            tuple(int(d) for d in init_val.shape) if init_val.shape is not None else None
+        )
         if expected_shape is not None and expected_shape != entry.shape:
             raise ValueError(
                 f"SafeTensors shape mismatch for initializer {init_name!r} (key {source_key!r}): "
@@ -334,12 +344,11 @@ def bind_safetensors_external_data(
             ]
             # Fast path for embedding tables: keep Gather in native BF16/FP16 and cast
             # only the gathered output rows instead of widening the full vocab table.
-            if (
-                consumers
-                and all(
-                    node.op_type == "Gather" and len(node.inputs) >= 1 and node.inputs[0] is init_val
-                    for node in consumers
-                )
+            if consumers and all(
+                node.op_type == "Gather"
+                and len(node.inputs) >= 1
+                and node.inputs[0] is init_val
+                for node in consumers
             ):
                 for gnode in consumers:
                     g_out = gnode.outputs[0]
@@ -412,9 +421,11 @@ def bind_safetensors_external_data(
 
 
 def promote_constants_to_initializers(model: ir.Model) -> int:
-    """Promote ``Constant`` nodes into graph initializers so whole-graph EPs
-    (e.g. Drift Metal) see immutable shape/axis/table parameters directly and do
-    not fracture partitions around CPU ``Constant`` nodes."""
+    """Promote ``Constant`` nodes into graph initializers.
+
+    Whole-graph EPs (e.g. Drift Metal) see immutable shape/axis/table parameters
+    directly without fracturing partitions around CPU ``Constant`` nodes.
+    """
     import numpy as np
 
     promoted = 0
@@ -435,13 +446,21 @@ def promote_constants_to_initializers(model: ir.Model) -> int:
         elif "value_ints" in node.attributes:
             tensor = ir.tensor(np.array(node.attributes["value_ints"].value, dtype=np.int64))
         elif "value_float" in node.attributes:
-            tensor = ir.tensor(np.array(node.attributes["value_float"].value, dtype=np.float32))
+            tensor = ir.tensor(
+                np.array(node.attributes["value_float"].value, dtype=np.float32)
+            )
         elif "value_floats" in node.attributes:
-            tensor = ir.tensor(np.array(node.attributes["value_floats"].value, dtype=np.float32))
+            tensor = ir.tensor(
+                np.array(node.attributes["value_floats"].value, dtype=np.float32)
+            )
         if tensor is None:
             continue
         # Only reuse `out.name` if it isn't already taken by an initializer/input/other value.
-        preferred = out.name if out.name and out.name not in model.graph.initializers else f"const_init_{promoted}"
+        preferred = (
+            out.name
+            if out.name and out.name not in model.graph.initializers
+            else f"const_init_{promoted}"
+        )
         if out.name and preferred == out.name:
             # `out.name` is already in `used_names` for `out` itself; ensure no other live value collides.
             used_names.add(preferred)
