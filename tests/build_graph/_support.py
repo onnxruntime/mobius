@@ -275,6 +275,7 @@ _SPECIALIZED_TEST_MODEL_TYPES: set[str] = {
     "falcon_mamba",
     "mamba",
     "mamba2",
+    "mamba3",
     # Speech enhancement: "reuse" is driven by SPEECH_CONFIGS; "semamba" is
     # a bare alias of the same class, so it has no config of its own.
     "semamba",

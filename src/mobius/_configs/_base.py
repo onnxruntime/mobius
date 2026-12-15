@@ -3648,6 +3648,108 @@ class Mamba2Config(BaseModelConfig):
 
 
 @dataclasses.dataclass
+class Mamba3Config(BaseModelConfig):
+    """Configuration for Mamba-3 SISO language models in mamba-ssm's format.
+
+    Each layer is ``RMSNorm -> Mamba3 mixer -> residual add``, followed by
+    ``RMSNorm -> gated MLP -> residual add`` when ``intermediate_size`` is
+    non-zero. ``intermediate_size`` is the MLP width (mamba-ssm's
+    ``d_intermediate``); the mixer's inner width is ``num_heads * head_dim``.
+
+    State per layer:
+        angle_state: (batch, num_heads, num_rope_angles)
+        ssm_state:   (batch, num_heads, state_size, head_dim)
+        k_state:     (batch, num_heads, state_size)
+        v_state:     (batch, num_heads, head_dim)
+
+    Reference: ``mamba_ssm.models.config_mamba.MambaConfig`` with
+    ``ssm_cfg["layer"] == "Mamba3"``. Its ``config.json`` has no
+    ``model_type``; the config resolver infers ``"mamba3"`` from it.
+    """
+
+    num_heads: int = 24
+    head_dim: int = 64
+    state_size: int = 128
+    n_groups: int = 1
+    num_rope_angles: int = 32
+    a_floor: float = 1e-4
+    layer_norm_epsilon: float = 1e-5
+    chunk_size: int = 64
+
+    def __post_init__(self):
+        if self.num_heads % self.n_groups:
+            raise ValueError(
+                f"Mamba3Config: num_heads ({self.num_heads}) must be a multiple of "
+                f"n_groups ({self.n_groups})."
+            )
+        if not 0 < self.num_rope_angles <= self.state_size // 2:
+            raise ValueError(
+                f"Mamba3Config: num_rope_angles ({self.num_rope_angles}) must be in "
+                f"1..state_size // 2 ({self.state_size // 2})."
+            )
+        if self.dtype != ir.DataType.FLOAT:
+            raise ValueError(
+                f"Mamba3Config: only float32 is supported, got {self.dtype}. "
+                "The scan computes in float32."
+            )
+
+    @classmethod
+    def from_transformers(cls, config, parent_config=None) -> Mamba3Config:
+        """Read a mamba-ssm ``MambaConfig`` (raw ``config.json``) for a Mamba-3 model."""
+        del parent_config  # unused
+        ssm_cfg = dict(getattr(config, "ssm_cfg", None) or {})
+        if ssm_cfg.get("layer") != "Mamba3":
+            raise ValueError(
+                f"Mamba3Config: expected ssm_cfg.layer == 'Mamba3', got {ssm_cfg.get('layer')!r}."
+            )
+        # Variants this model does not build. Fail here rather than export a
+        # graph that silently differs from the checkpoint.
+        unsupported = {
+            "ssm_cfg.is_mimo": ssm_cfg.get("is_mimo", False),
+            "ssm_cfg.is_outproj_norm": ssm_cfg.get("is_outproj_norm", False),
+            "attn_layer_idx": bool(getattr(config, "attn_layer_idx", None)),
+            "rms_norm=False": not getattr(config, "rms_norm", False),
+        }
+        if any(unsupported.values()):
+            names = ", ".join(name for name, on in unsupported.items() if on)
+            raise NotImplementedError(f"Mamba3Config: unsupported Mamba-3 options: {names}.")
+
+        d_model = config.d_model
+        expand = ssm_cfg.get("expand", 2)
+        head_dim = ssm_cfg.get("headdim", 64)
+        d_inner = int(expand * d_model)
+        if d_inner % head_dim:
+            raise ValueError(
+                f"Mamba3Config: expand * d_model ({d_inner}) must be a multiple of "
+                f"headdim ({head_dim})."
+            )
+        state_size = ssm_cfg.get("d_state", 128)
+        # mamba_ssm.modules.mamba3.Mamba3: the first d_state * rope_fraction
+        # dimensions (rounded down to even) are rotated, one angle per pair.
+        rotary = int(state_size * ssm_cfg.get("rope_fraction", 0.5))
+        rotary -= rotary % 2
+        # MambaLMHeadModel pads the vocabulary to a multiple of pad_vocab_size_multiple.
+        vocab_size = config.vocab_size
+        multiple = getattr(config, "pad_vocab_size_multiple", 1) or 1
+        vocab_size += -vocab_size % multiple
+
+        return cls(
+            vocab_size=vocab_size,
+            hidden_size=d_model,
+            intermediate_size=getattr(config, "d_intermediate", 0),
+            num_hidden_layers=config.n_layer,
+            tie_word_embeddings=getattr(config, "tie_embeddings", True),
+            num_heads=d_inner // head_dim,
+            head_dim=head_dim,
+            state_size=state_size,
+            n_groups=ssm_cfg.get("ngroups", 1),
+            num_rope_angles=rotary // 2,
+            a_floor=ssm_cfg.get("A_floor", 1e-4),
+            chunk_size=ssm_cfg.get("chunk_size", 64),
+        )
+
+
+@dataclasses.dataclass
 class JambaConfig(ArchitectureConfig):
     """Configuration for Jamba hybrid SSM+Attention models.
 
