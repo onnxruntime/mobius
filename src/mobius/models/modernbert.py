@@ -19,6 +19,7 @@ Key differences from standard BERT:
 
 from __future__ import annotations
 
+import copy
 from typing import TYPE_CHECKING
 
 import torch
@@ -177,6 +178,42 @@ class _ModernBertLayer(nn.Module):
         return hidden_states
 
 
+def _layer_types(config: ArchitectureConfig) -> list[str]:
+    """Per-layer attention types (ModernBERT alternates global and local layers)."""
+    return list(config.layer_types or ["full_attention"] * config.num_hidden_layers)
+
+
+def _initialize_local_rope(config: ArchitectureConfig) -> nn.Module | None:
+    """RoPE for local (sliding-window) layers, which use ``local_rope_theta``.
+
+    HF ModernBERT keeps a separate ``rope_parameters["sliding_attention"]``
+    (``local_rope_theta``, 10k for ModernBERT-base) next to the global
+    ``rope_parameters["full_attention"]`` (``global_rope_theta``, 160k).
+    """
+    if "sliding_attention" not in _layer_types(config):
+        return None
+    local_config = copy.deepcopy(config)
+    local_config.rope_theta = config.rope_local_base_freq or config.rope_theta
+    local_config.rope_type = "default"
+    local_config.rope_scaling = None
+    return initialize_rope(local_config)
+
+
+def _bidirectional_sliding_window_mask(
+    op: OpBuilder, padding_mask: ir.Value, input_ids: ir.Value, sliding_window: int
+) -> ir.Value:
+    """Restrict a ``(B, 1, S, S)`` bool padding mask to ``|q - kv| <= sliding_window``.
+
+    Matches HF ``create_bidirectional_sliding_window_mask`` with
+    ``config.sliding_window = local_attention // 2``.
+    """
+    seq_len = op.Squeeze(op.Shape(input_ids, start=1, end=2))
+    positions = op.Range(op.Constant(value_int=0), seq_len, op.Constant(value_int=1))
+    distance = op.Abs(op.Sub(op.Unsqueeze(positions, [1]), op.Unsqueeze(positions, [0])))
+    band = op.LessOrEqual(distance, op.Constant(value_int=sliding_window))
+    return op.And(padding_mask, band)
+
+
 # ---------------------------------------------------------------------------
 # ModernBERT Model
 # ---------------------------------------------------------------------------
@@ -206,6 +243,10 @@ class ModernBertModel(nn.Module):
         )
         self.final_norm = LayerNormNoBias(config.hidden_size, eps=config.rms_norm_eps)
         self.rotary_emb = initialize_rope(config)
+        # Local layers attend within +/- sliding_window tokens and use local RoPE.
+        self.layer_types = _layer_types(config)
+        self.sliding_window = config.sliding_window
+        self.rotary_emb_local = _initialize_local_rope(config)
 
     def forward(
         self,
@@ -225,12 +266,20 @@ class ModernBertModel(nn.Module):
             op.Constant(value_int=1),
         )
         position_ids = op.Cast(position_ids, to=7)  # INT64
-        position_ids = op.Unsqueeze(position_ids, [0])
-        position_embeddings = self.rotary_emb(op, position_ids)
-
+        # (batch, seq): RotaryEmbedding needs cos/sin with the batch dim of x.
+        position_ids = op.Expand(op.Unsqueeze(position_ids, [0]), op.Shape(input_ids))
         padding_mask = create_padding_mask(op, input_ids, attention_mask)
-        for layer in self.layers:
-            hidden_states = layer(op, hidden_states, padding_mask, position_embeddings)
+        position_embeddings = {"full_attention": self.rotary_emb(op, position_ids)}
+        masks = {"full_attention": padding_mask}
+        if self.rotary_emb_local is not None:
+            position_embeddings["sliding_attention"] = self.rotary_emb_local(op, position_ids)
+            masks["sliding_attention"] = _bidirectional_sliding_window_mask(
+                op, padding_mask, input_ids, self.sliding_window
+            )
+        for layer, layer_type in zip(self.layers, self.layer_types):
+            hidden_states = layer(
+                op, hidden_states, masks[layer_type], position_embeddings[layer_type]
+            )
 
         hidden_states = self.final_norm(op, hidden_states)
         return hidden_states
