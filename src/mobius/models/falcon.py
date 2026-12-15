@@ -229,13 +229,23 @@ class _FalconDecoderLayer(nn.Module):
         return hidden_states, present_kv
 
 
-def _create_alibi_bias(op, num_heads: int, seq_len, total_len):
-    """Create ALiBi attention bias tensor.
+def _create_alibi_bias(
+    op,
+    input_ids,
+    attention_mask,
+    num_heads: int,
+    dtype: ir.DataType,
+):
+    """Create the ALiBi attention bias combined with causal and padding masks.
 
-    Returns attention bias of shape [1, num_heads, seq_len, total_len]
-    where bias[0, h, i, j] = -slope_h * |position_i - position_j|.
+    Returns attention bias of shape [batch, num_heads, seq_len, total_len]
+    where bias[b, h, i, j] = -slope_h * |position_i - position_j| for keys
+    the query may attend to, and the dtype's most negative value for future
+    positions and for keys whose ``attention_mask`` entry is 0 (padding).
     Slopes are geometrically spaced: 2^(-8/num_heads * (h+1)).
     """
+    seq_len = op.Shape(input_ids, start=1, end=2)
+    total_len = op.Shape(attention_mask, start=1, end=2)
     # Compute slopes
     closest_power_of_2 = 2 ** math.floor(math.log2(num_heads))
     base = 2 ** (-(2 ** -(math.log2(closest_power_of_2) - 3)))
@@ -292,15 +302,16 @@ def _create_alibi_bias(op, num_heads: int, seq_len, total_len):
     bias_2d = op.Unsqueeze(neg_distance, [0, 1])  # [1, 1, seq_len, total_len]
     alibi = op.Mul(slopes_4d, bias_2d)  # [1, num_heads, seq_len, total_len]
 
-    # Causal mask: mask future positions with large negative value
-    # CastLike before Where so only the scalar is cast (cheaper than post-broadcast)
-    causal_mask = op.Where(
-        op.GreaterOrEqual(q_with_offset, kv_expanded),
-        op.CastLike(0.0, neg_distance),
-        op.CastLike(-10000.0, neg_distance),
-    )  # [seq_len, total_len]
-    causal_4d = op.Unsqueeze(causal_mask, [0, 1])  # [1, 1, seq_len, total_len]
-    return op.Add(alibi, causal_4d)
+    # Causal + padding mask from attention_mask: [batch, 1, seq_len, total_len].
+    # HF Bloom/MPT/Falcon all drop padded keys; without this, padded
+    # positions in a batch are attended to like real tokens.
+    mask_bias = create_attention_bias(
+        op,
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        dtype=dtype,
+    )
+    return op.Add(mask_bias, op.Cast(alibi, to=dtype))
 
 
 class _FalconTextModel(nn.Module):
@@ -344,14 +355,9 @@ class _FalconTextModel(nn.Module):
 
         if self._alibi:
             # ALiBi path: compute bias once for all layers
-            seq_len = op.Shape(input_ids, start=1, end=2)
-            if past_key_values is not None and len(past_key_values) > 0:
-                past_len = op.Shape(past_key_values[0][0], start=2, end=3)
-                total_len = op.Add(seq_len, past_len)
-            else:
-                total_len = seq_len
-
-            alibi_bias = _create_alibi_bias(op, self._num_heads, seq_len, total_len)
+            alibi_bias = _create_alibi_bias(
+                op, input_ids, attention_mask, self._num_heads, self._dtype
+            )
 
             for i, layer in enumerate(self.h):
                 past_kv = past_key_values[i] if past_key_values else None
@@ -413,14 +419,9 @@ class _BloomTextModel(_FalconTextModel):
         present_key_values = []
 
         if self._alibi:
-            seq_len = op.Shape(input_ids, start=1, end=2)
-            if past_key_values is not None and len(past_key_values) > 0:
-                past_len = op.Shape(past_key_values[0][0], start=2, end=3)
-                total_len = op.Add(seq_len, past_len)
-            else:
-                total_len = seq_len
-
-            alibi_bias = _create_alibi_bias(op, self._num_heads, seq_len, total_len)
+            alibi_bias = _create_alibi_bias(
+                op, input_ids, attention_mask, self._num_heads, self._dtype
+            )
 
             for i, layer in enumerate(self.h):
                 past_kv = past_key_values[i] if past_key_values else None
