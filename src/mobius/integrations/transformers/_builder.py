@@ -13,7 +13,11 @@ from typing import Any
 import onnx_ir as ir
 from onnxscript import nn
 
-from mobius._build_context import validate_matmul_nbits_accuracy_level
+from mobius._build_context import (
+    PrefillPrefixPruning,
+    normalize_prefill_prefix_pruning,
+    validate_matmul_nbits_accuracy_level,
+)
 from mobius._builder import build_from_module, resolve_dtype
 from mobius._component_quantization import (
     attach_hf_component_sources,
@@ -342,8 +346,7 @@ def build_transformers_model(
     text_only: bool = False,
     fp8_kv_cache: bool = False,
     kv_cache_scales: dict[int, tuple[float, float]] | None = None,
-    prune_prefill_prefix: bool = False,
-    runtime_last_token_indices: bool = False,
+    prune_prefill_prefix: PrefillPrefixPruning = False,
     disable_deepstack: bool = False,
     glm_full_attention: bool = False,
     export_paged_attention: bool = False,
@@ -371,14 +374,14 @@ def build_transformers_model(
     ``GatherBlockQuantized`` or requantize weights. PersonaPlex and RE-USE
     bespoke builders do not support this option.
 
-    ``runtime_last_token_indices`` adds an INT32 ``[batch, 1, 1]`` input for
-    Qwen3-VL exports with ``prune_prefill_prefix=True``. ``disable_deepstack``
-    explicitly omits intermediate vision injection for runtimes or existing
+    ``prune_prefill_prefix`` accepts ``False``, ``True`` (last physical
+    position), or ``"runtime"``, which adds an INT32 ``last_token_indices``
+    ``[batch, 1, 1]`` input for tasks that support caller-selected positions.
+    ``disable_deepstack`` explicitly omits intermediate vision injection for runtimes or existing
     recipes that use only the final vision features; the default is unchanged.
     """
     validate_matmul_nbits_accuracy_level(matmul_nbits_accuracy_level)
-    if runtime_last_token_indices and not prune_prefill_prefix:
-        raise ValueError("runtime_last_token_indices requires prune_prefill_prefix=True")
+    prune_prefill_prefix = normalize_prefill_prefix_pruning(prune_prefill_prefix)
     if input_sampling_rate is not None and bwe_sampling_rate is not None:
         raise ValueError("input_sampling_rate and bwe_sampling_rate are mutually exclusive")
 
@@ -399,8 +402,7 @@ def build_transformers_model(
             "text_only": text_only,
             "fp8_kv_cache": fp8_kv_cache,
             "kv_cache_scales": kv_cache_scales is not None,
-            "prune_prefill_prefix": prune_prefill_prefix,
-            "runtime_last_token_indices": runtime_last_token_indices,
+            "prune_prefill_prefix": bool(prune_prefill_prefix),
             "disable_deepstack": disable_deepstack,
             "glm_full_attention": glm_full_attention,
             "export_paged_attention": export_paged_attention,
@@ -489,8 +491,7 @@ def build_transformers_model(
                 "text_only": text_only,
                 "fp8_kv_cache": fp8_kv_cache,
                 "kv_cache_scales": kv_cache_scales is not None,
-                "prune_prefill_prefix": prune_prefill_prefix,
-                "runtime_last_token_indices": runtime_last_token_indices,
+                "prune_prefill_prefix": bool(prune_prefill_prefix),
                 "disable_deepstack": disable_deepstack,
                 "glm_full_attention": glm_full_attention,
                 "export_paged_attention": export_paged_attention,
@@ -515,8 +516,10 @@ def build_transformers_model(
                 "input_sampling_rate and bwe_sampling_rate are only supported "
                 "for RE-USE speech-enhancement checkpoints"
             )
-        if runtime_last_token_indices:
-            raise ValueError("runtime_last_token_indices currently requires the qwen-vl task")
+        if prune_prefill_prefix == "runtime":
+            raise ValueError(
+                "prune_prefill_prefix='runtime' requires a Transformers generation task"
+            )
         if disable_deepstack:
             raise ValueError(
                 "disable_deepstack requires a checkpoint with DeepStack vision features"
@@ -707,7 +710,6 @@ def build_transformers_model(
         fp8_kv_cache=fp8_kv_cache,
         kv_cache_scales=kv_cache_scales,
         prune_prefill_prefix=prune_prefill_prefix,
-        runtime_last_token_indices=runtime_last_token_indices,
         component_manifest=component_manifest,
     )
     graph_source_name = (

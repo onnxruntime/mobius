@@ -16,7 +16,7 @@ from typing import ClassVar
 import onnx_ir as ir
 from onnxscript import nn
 
-from mobius._build_context import prefill_prefix_pruning
+from mobius._build_context import PrefillPrefixPruning
 from mobius._configs import ArchitectureConfig, MllamaConfig
 from mobius._model_package import ModelPackage
 from mobius.tasks._base import (
@@ -198,23 +198,14 @@ class QwenVLTask(VisionLanguageTask):
     MRoPE 3D position_ids for the decoder.
     """
 
-    _supports_prefill_prefix_pruning: ClassVar[bool] = True
+    prefill_prefix_pruning_modes: ClassVar[frozenset[PrefillPrefixPruning]] = frozenset(
+        {True, "runtime"}
+    )
 
-    def __init__(
-        self,
-        *,
-        prune_prefill_prefix: bool = False,
-        runtime_last_token_indices: bool = False,
-    ):
-        if runtime_last_token_indices and not prune_prefill_prefix:
-            raise ValueError("runtime_last_token_indices requires prune_prefill_prefix=True")
-        if prune_prefill_prefix and not self._supports_prefill_prefix_pruning:
-            raise ValueError(
-                f"{type(self).__name__} does not support prune_prefill_prefix "
-                "or runtime_last_token_indices"
-            )
-        self._prune_prefill_prefix = prune_prefill_prefix
-        self._runtime_last_token_indices = runtime_last_token_indices
+    def __init__(self, *, prune_prefill_prefix: PrefillPrefixPruning = False):
+        self._prune_prefill_prefix = self._validate_prefill_prefix_pruning(
+            prune_prefill_prefix
+        )
 
     def build(
         self,
@@ -222,21 +213,15 @@ class QwenVLTask(VisionLanguageTask):
         config: ArchitectureConfig,
     ) -> ModelPackage:
         self._validate_components(module)
-        if self._prune_prefill_prefix and config.model_type not in {
-            "qwen3_vl",
-            "qwen3_vl_text",
-        }:
-            raise ValueError("Qwen VL prefill-prefix pruning currently requires Qwen3-VL")
         deepstack = bool(getattr(config, "deepstack_visual_indexes", None))
         models: dict[str, ir.Model] = {}
-        with prefill_prefix_pruning(self._prune_prefill_prefix):
-            models["decoder"] = build_decoder_from_embeds(
-                module.decoder,
-                config,
-                mrope=True,
-                deepstack=deepstack,
-                runtime_last_token_indices=self._runtime_last_token_indices,
-            )
+        models["decoder"] = build_decoder_from_embeds(
+            module.decoder,
+            config,
+            mrope=True,
+            deepstack=deepstack,
+            prune_prefill_prefix=self._prune_prefill_prefix,
+        )
         models["vision_encoder"] = self._build_vision(module.vision_encoder, config)
         models["embedding"] = build_embedding_from_features(
             module.embedding,
@@ -302,7 +287,7 @@ class QwenVLTask(VisionLanguageTask):
 class Qwen2VLMultimediaTask(QwenVLTask):
     """Qwen2/Qwen2.5 task preserving independent image and video streams."""
 
-    _supports_prefill_prefix_pruning = False
+    prefill_prefix_pruning_modes = frozenset()
 
     def build(
         self,
@@ -397,7 +382,7 @@ class GlmOcrVLTask(QwenVLTask):
 class MuseGlimmerVLTask(QwenVLTask):
     """Muse Glimmer packed vision pipeline with standard 1D text RoPE."""
 
-    _supports_prefill_prefix_pruning = False
+    prefill_prefix_pruning_modes = frozenset()
 
     def build(
         self,
@@ -466,7 +451,7 @@ class HybridQwenVLTask(QwenVLTask):
     uses hybrid cache inputs/outputs.
     """
 
-    _supports_prefill_prefix_pruning = False
+    prefill_prefix_pruning_modes = frozenset()
 
     def build(
         self,

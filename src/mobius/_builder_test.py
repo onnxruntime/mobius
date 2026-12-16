@@ -12,15 +12,18 @@ from __future__ import annotations
 
 import onnx_ir as ir
 import pytest
+from onnxscript import nn
 
 from mobius._builder import (
-    _enable_prefill_prefix_pruning_task,
     _graph_requires_opset24,
     _maybe_apply_opset_lowering,
+    build_from_module,
     flags,
 )
 from mobius._model_package import ModelPackage
-from mobius.tasks import QwenVLTask
+from mobius._testing import make_config
+from mobius.models.base import _retain_last_sequence_token
+from mobius.tasks import TASK_REGISTRY, ModelTask, QwenVLTask, build_decoder_from_embeds
 
 pytestmark = pytest.mark.opset29
 
@@ -28,9 +31,7 @@ pytestmark = pytest.mark.opset29
 @pytest.mark.parametrize("level", [None, 0, 4])
 @pytest.mark.parametrize("bits", [4, 8])
 def test_build_from_module_applies_accuracy_override(level, bits):
-    from mobius._builder import build_from_module
     from mobius._configs import QuantizationConfig
-    from mobius._testing import make_config
     from mobius.models import CausalLMModel
 
     config = make_config(
@@ -100,41 +101,65 @@ def _standard_nodes() -> list[ir.Node]:
     return [ir.Node("", "Reshape", inputs=[_make_value("x"), _make_value("shape")])]
 
 
-def test_prefill_prefix_pruning_error_lists_supported_tasks() -> None:
-    with pytest.raises(
-        ValueError,
-        match=(
-            "text-generation, hybrid-text-generation, gemma4-text-generation, gemma4, and qwen-vl tasks"
-        ),
-    ):
-        _enable_prefill_prefix_pruning_task("feature-extraction")
+@pytest.mark.parametrize("value", ["true", 1, None, "last"])
+def test_prefill_prefix_pruning_rejects_invalid_values(value) -> None:
+    with pytest.raises(ValueError, match="must be False, True, or 'runtime'"):
+        build_from_module(nn.Module(), make_config(), prune_prefill_prefix=value)
 
 
-@pytest.mark.parametrize("task_runtime", [False, True])
-@pytest.mark.parametrize("build_runtime", [False, True])
-def test_prefill_prefix_pruning_preserves_qwen_runtime_indices(
-    task_runtime: bool, build_runtime: bool
-) -> None:
-    task = QwenVLTask(prune_prefill_prefix=True, runtime_last_token_indices=task_runtime)
-    selected = _enable_prefill_prefix_pruning_task(
-        task, runtime_last_token_indices=build_runtime
+@pytest.mark.parametrize("task_mode,build_mode", [(True, "runtime"), ("runtime", True)])
+def test_prefill_prefix_pruning_rejects_conflicting_policies(task_mode, build_mode) -> None:
+    task = QwenVLTask(prune_prefill_prefix=task_mode)
+    with pytest.raises(ValueError, match="conflicts with the supplied QwenVLTask"):
+        build_from_module(nn.Module(), make_config(), task, prune_prefill_prefix=build_mode)
+
+
+@pytest.mark.parametrize("task_object", [False, True])
+def test_runtime_prefill_pruning_uses_task_capability(monkeypatch, task_object) -> None:
+    class RuntimeDecoder(nn.Module):
+        def forward(
+            self,
+            op,
+            *,
+            inputs_embeds,
+            attention_mask,
+            position_ids,
+            past_key_values,
+        ):
+            logits = _retain_last_sequence_token(op, inputs_embeds)
+            return logits, [(op.Identity(k), op.Identity(v)) for k, v in past_key_values]
+
+    class EmbedsDecoderTask(ModelTask):
+        prefill_prefix_pruning_modes = frozenset({"runtime"})
+
+        def __init__(self, output_name: str = "decoder"):
+            self.output_name = output_name
+
+        def build(self, module, config):
+            decoder = build_decoder_from_embeds(
+                module, config, prune_prefill_prefix=self._prune_prefill_prefix
+            )
+            return ModelPackage({self.output_name: decoder}, config=config)
+
+    name = "custom-embeds-generation"
+    monkeypatch.setitem(TASK_REGISTRY, name, EmbedsDecoderTask)
+    task = EmbedsDecoderTask("custom_decoder") if task_object else name
+    key = "custom_decoder" if task_object else "decoder"
+    config = make_config()
+    package = build_from_module(
+        RuntimeDecoder(),
+        config,
+        task,
+        execution_provider="cpu",
+        prune_prefill_prefix="runtime",
     )
-    assert isinstance(selected, QwenVLTask)
-    assert selected._prune_prefill_prefix is True
-    assert selected._runtime_last_token_indices is (task_runtime or build_runtime)
-    assert task._runtime_last_token_indices is task_runtime
+    indices = next(v for v in package[key].graph.inputs if v.name == "last_token_indices")
+    assert indices.dtype == ir.DataType.INT32
+    assert list(indices.shape)[1:] == [1, 1]
+    assert package[key].graph.outputs[0].shape[1] == 1
 
-
-@pytest.mark.parametrize("runtime_indices", [False, True])
-def test_prefill_prefix_pruning_qwen_task_name_runtime_indices(
-    runtime_indices: bool,
-) -> None:
-    selected = _enable_prefill_prefix_pruning_task(
-        "qwen-vl", runtime_last_token_indices=runtime_indices
-    )
-    assert isinstance(selected, QwenVLTask)
-    assert selected._prune_prefill_prefix is True
-    assert selected._runtime_last_token_indices is runtime_indices
+    unpruned = build_from_module(RuntimeDecoder(), config, task, execution_provider="cpu")
+    assert all(v.name != "last_token_indices" for v in unpruned[key].graph.inputs)
 
 
 def test_graph_requires_opset24_tensor_scatter() -> None:

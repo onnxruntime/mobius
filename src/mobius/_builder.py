@@ -24,7 +24,11 @@ import torch
 from onnx_ir import tensor_adapters
 from onnxscript import nn
 
-from mobius._build_context import build_context
+from mobius._build_context import (
+    PrefillPrefixPruning,
+    build_context,
+    normalize_prefill_prefix_pruning,
+)
 from mobius._component_manifest import ComponentManifest
 from mobius._component_quantization import configure_component_quantization
 from mobius._configs import BaseModelConfig
@@ -70,62 +74,6 @@ def _cast_module_dtype(module: nn.Module, dtype: ir.DataType) -> None:
             param.const_value = tensor_adapters.TorchTensor(cast_tensor)
 
 
-def _enable_prefill_prefix_pruning_task(
-    task: str | ModelTask,
-    *,
-    runtime_last_token_indices: bool = False,
-) -> str | ModelTask:
-    """Return a task equivalent to *task* with prefill-prefix pruning enabled."""
-    from mobius.tasks import (
-        CausalLMTask,
-        Gemma4Task,
-        Gemma4TextCausalLMTask,
-        HybridCausalLMTask,
-        QwenVLTask,
-    )
-
-    if task == "qwen-vl" or type(task) is QwenVLTask:
-        return QwenVLTask(
-            prune_prefill_prefix=True,
-            runtime_last_token_indices=runtime_last_token_indices
-            or getattr(task, "_runtime_last_token_indices", False),
-        )
-    if runtime_last_token_indices:
-        raise ValueError("runtime_last_token_indices currently requires the qwen-vl task")
-    if task == "text-generation":
-        return CausalLMTask(prune_prefill_prefix=True)
-    if task == "hybrid-text-generation":
-        return HybridCausalLMTask(prune_prefill_prefix=True)
-    if task == "gemma4-text-generation":
-        return Gemma4TextCausalLMTask(prune_prefill_prefix=True)
-    if task == "gemma4":
-        return Gemma4Task(prune_prefill_prefix=True)
-    if isinstance(task, CausalLMTask):
-        return CausalLMTask(
-            static_cache=getattr(task, "_static_cache", False),
-            max_seq_len=getattr(task, "_max_seq_len", None),
-            prune_prefill_prefix=True,
-        )
-    if isinstance(task, HybridCausalLMTask):
-        return HybridCausalLMTask(prune_prefill_prefix=True)
-    if isinstance(task, Gemma4TextCausalLMTask):
-        return Gemma4TextCausalLMTask(
-            static_cache=getattr(task, "_static_cache", False),
-            max_seq_len=getattr(task, "_max_seq_len", None),
-            prune_prefill_prefix=True,
-        )
-    if isinstance(task, Gemma4Task):
-        return Gemma4Task(
-            static_cache=getattr(task, "_static_cache", False),
-            max_seq_len=getattr(task, "_max_seq_len", None),
-            prune_prefill_prefix=True,
-        )
-    raise ValueError(
-        "prune_prefill_prefix=True is only supported for text-generation, "
-        "hybrid-text-generation, gemma4-text-generation, gemma4, and qwen-vl tasks."
-    )
-
-
 # Map ModelPackage entry names to semantic model roles. GQA fusion is only
 # applied to decoder-role models.
 _MODEL_ROLE_MAP: dict[str, str] = {
@@ -151,8 +99,7 @@ def build_from_module(
     trace_optimization: bool = False,
     fp8_kv_cache: bool = False,
     kv_cache_scales: dict[int, tuple[float, float]] | None = None,
-    prune_prefill_prefix: bool = False,
-    runtime_last_token_indices: bool = False,
+    prune_prefill_prefix: PrefillPrefixPruning = False,
     component_manifest: ComponentManifest | None = None,
 ) -> ModelPackage:
     """Build an ONNX :class:`ModelPackage` from a module instance and config.
@@ -171,25 +118,23 @@ def build_from_module(
         trace_optimization: Log optimization diagnostics when true.
         fp8_kv_cache: Store supported decoder KV caches as FLOAT8E4M3FN.
         kv_cache_scales: Optional per-layer FP8 key/value scales.
-        prune_prefill_prefix: Retain only the final sequence position before
-            the LM head for supported causal generation tasks.
-        runtime_last_token_indices: Use runtime-provided final-token indices
-            for Qwen3-VL pruning, including right-padded batches. An enabled
-            setting on a supplied QwenVLTask is preserved when pruning is enabled.
+        prune_prefill_prefix: Prefill logit pruning policy for supported
+            causal generation tasks. ``False`` keeps all logits, ``True``
+            keeps the last physical sequence position, and ``"runtime"``
+            adds an INT32 ``last_token_indices`` ``[batch, 1, 1]`` input
+            selecting each sequence's position (for right-padded batches).
+            A supplied task enabling a different mode is rejected.
 
     Returns:
         The built :class:`ModelPackage`.
     """
-    if runtime_last_token_indices and not prune_prefill_prefix:
-        raise ValueError("runtime_last_token_indices requires prune_prefill_prefix=True")
+    prune_prefill_prefix = normalize_prefill_prefix_pruning(prune_prefill_prefix)
     if hasattr(config, "validate"):
         config.validate()
     dtype = getattr(config, "dtype", ir.DataType.FLOAT)
-    if prune_prefill_prefix:
-        task = _enable_prefill_prefix_pruning_task(
-            task, runtime_last_token_indices=runtime_last_token_indices
-        )
     resolved_task = get_task(task)
+    if prune_prefill_prefix:
+        resolved_task = resolved_task._with_prefill_prefix_pruning(prune_prefill_prefix)
     component_manifest = configure_component_quantization(
         module,
         config,

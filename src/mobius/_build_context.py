@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextvars
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import Literal
 
 import onnx_ir as ir
 
@@ -38,6 +39,7 @@ __all__ = [
     "ep_capabilities",
     "get_build_dtype",
     "get_build_opset_version",
+    "get_last_token_indices",
     "get_matmul_nbits_accuracy_level",
     "is_prefill_prefix_pruning_enabled",
     "prefill_prefix_pruning",
@@ -60,6 +62,9 @@ _matmul_nbits_accuracy_level: contextvars.ContextVar[int | None] = contextvars.C
 )
 _prune_prefill_prefix: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "mobius_prune_prefill_prefix", default=False
+)
+_last_token_indices: contextvars.ContextVar[ir.Value | None] = contextvars.ContextVar(
+    "mobius_last_token_indices", default=None
 )
 
 
@@ -165,16 +170,47 @@ def get_build_dtype() -> ir.DataType:
     return _current_dtype.get()
 
 
+PrefillPrefixPruning = bool | Literal["runtime"]
+"""``prune_prefill_prefix`` policy.
+
+``False`` keeps every logit, ``True`` keeps the last physical sequence
+position, and ``"runtime"`` keeps a caller-provided position per sequence
+through an INT32 ``last_token_indices`` ``[batch, 1, 1]`` graph input.
+"""
+
+
+def normalize_prefill_prefix_pruning(value: object) -> PrefillPrefixPruning:
+    """Validate a ``prune_prefill_prefix`` value and return it unchanged."""
+    if value is False or value is True or value == "runtime":
+        return value  # type: ignore[return-value]
+    raise ValueError(f"prune_prefill_prefix must be False, True, or 'runtime'; got {value!r}")
+
+
 @contextmanager
-def prefill_prefix_pruning(enabled: bool) -> Iterator[None]:
-    """Enable or disable prefill token-prefix pruning during graph construction."""
+def prefill_prefix_pruning(
+    enabled: bool, last_token_indices: ir.Value | None = None
+) -> Iterator[None]:
+    """Enable or disable prefill token-prefix pruning during graph construction.
+
+    With *last_token_indices*, models keep that position per sequence instead of
+    the last physical position.
+    """
+    if last_token_indices is not None and not enabled:
+        raise ValueError("last_token_indices requires prefill prefix pruning to be enabled.")
     token = _prune_prefill_prefix.set(enabled)
+    indices_token = _last_token_indices.set(last_token_indices)
     try:
         yield
     finally:
+        _last_token_indices.reset(indices_token)
         _prune_prefill_prefix.reset(token)
 
 
 def is_prefill_prefix_pruning_enabled() -> bool:
     """Return whether the active task discards prefill tokens before the final token."""
     return _prune_prefill_prefix.get()
+
+
+def get_last_token_indices() -> ir.Value | None:
+    """Return the active runtime ``last_token_indices`` graph input, if any."""
+    return _last_token_indices.get()

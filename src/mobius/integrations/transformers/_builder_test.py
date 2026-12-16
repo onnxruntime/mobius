@@ -104,8 +104,7 @@ def test_qwen_prefill_options_preserve_or_explicitly_disable_deepstack(
     result = transformers_builder.build_transformers_model(
         "local-qwen",
         load_weights=False,
-        prune_prefill_prefix=True,
-        runtime_last_token_indices=True,
+        prune_prefill_prefix="runtime",
         disable_deepstack=disable_deepstack,
     )
 
@@ -113,16 +112,16 @@ def test_qwen_prefill_options_preserve_or_explicitly_disable_deepstack(
     built_config = core_build.call_args.args[1]
     assert built_config.deepstack_visual_indexes == (None if disable_deepstack else [0])
     assert config.deepstack_visual_indexes == [0]
-    assert core_build.call_args.kwargs["prune_prefill_prefix"] is True
-    assert core_build.call_args.kwargs["runtime_last_token_indices"] is True
+    assert core_build.call_args.kwargs["prune_prefill_prefix"] == "runtime"
 
 
-def test_runtime_last_token_indices_requires_pruning_before_loading(monkeypatch):
+@pytest.mark.parametrize("value", ["true", 1, None])
+def test_invalid_prune_prefill_prefix_rejected_before_loading(monkeypatch, value):
     loader = mock.Mock(side_effect=AssertionError("must validate before model loading"))
     monkeypatch.setattr(transformers_builder, "_load_transformers_config", loader)
-    with pytest.raises(ValueError, match="requires prune_prefill_prefix=True"):
+    with pytest.raises(ValueError, match="must be False, True, or 'runtime'"):
         transformers_builder.build_transformers_model(
-            "local-model", runtime_last_token_indices=True
+            "local-model", prune_prefill_prefix=value
         )
     loader.assert_not_called()
 
@@ -131,14 +130,14 @@ def test_runtime_last_token_indices_requires_pruning_before_loading(monkeypatch)
     "options",
     [
         {"disable_deepstack": True},
-        {"prune_prefill_prefix": True, "runtime_last_token_indices": True},
+        {"prune_prefill_prefix": "runtime"},
     ],
 )
 def test_personaplex_rejects_qwen_compatibility_options(monkeypatch, options):
     from mobius.integrations import _moshi
 
     monkeypatch.setattr(_moshi, "_is_personaplex_checkpoint", lambda *a, **k: True)
-    with pytest.raises(ValueError, match=r"disable_deepstack|runtime_last_token_indices"):
+    with pytest.raises(ValueError, match=r"disable_deepstack|prune_prefill_prefix"):
         transformers_builder.build_transformers_model("local-personaplex", **options)
 
 
@@ -1496,7 +1495,7 @@ def test_glm_full_attention_rejects_non_glm_model_type(monkeypatch) -> None:
 @pytest.mark.parametrize(
     "options",
     [
-        {"prune_prefill_prefix": True, "runtime_last_token_indices": True},
+        {"prune_prefill_prefix": "runtime"},
         {"disable_deepstack": True},
     ],
 )
@@ -1510,7 +1509,7 @@ def test_diffusers_fallback_rejects_qwen_compatibility_options(monkeypatch, opti
     )
     monkeypatch.setattr(_config_resolver, "_try_load_config_json", lambda *a, **k: None)
     monkeypatch.setattr(diffusers_builder, "build_diffusers_pipeline", pipeline)
-    with pytest.raises(ValueError, match=r"runtime_last_token_indices|disable_deepstack"):
+    with pytest.raises(ValueError, match=r"prune_prefill_prefix='runtime'|disable_deepstack"):
         transformers_builder.build_transformers_model(
             "fake/diffusers", load_weights=False, **options
         )

@@ -64,19 +64,16 @@ class TestBuildGraphVisionLanguage:
             Qwen4ExpVisionLanguageTask,
         ],
     )
-    @pytest.mark.parametrize("runtime_indices", [False, True])
-    def test_qwen_vl_subclasses_reject_pruning(self, task_class, runtime_indices):
+    @pytest.mark.parametrize("mode", [True, "runtime"])
+    def test_qwen_vl_subclasses_reject_pruning(self, task_class, mode):
         with pytest.raises(ValueError, match="does not support prune_prefill_prefix"):
-            task_class(
-                prune_prefill_prefix=True,
-                runtime_last_token_indices=runtime_indices,
-            )
+            task_class(prune_prefill_prefix=mode)
 
-    @pytest.mark.parametrize(
-        "prune,runtime_indices", [(False, False), (True, False), (True, True)]
-    )
+    @pytest.mark.parametrize("mode", [False, True, "runtime"])
     @pytest.mark.parametrize("deepstack", [False, True])
-    def test_qwen3_vl_last_token_contract(self, prune, runtime_indices, deepstack):
+    def test_qwen3_vl_last_token_contract(self, mode, deepstack):
+        prune = bool(mode)
+        runtime_indices = mode == "runtime"
         config = _base_config(
             model_type="qwen3_vl",
             attn_qk_norm=True,
@@ -102,8 +99,7 @@ class TestBuildGraphVisionLanguage:
             config,
             task="qwen-vl",
             execution_provider="cpu",
-            prune_prefill_prefix=prune,
-            runtime_last_token_indices=runtime_indices,
+            prune_prefill_prefix=mode,
         )
         decoder = package["decoder"]
         inputs = {value.name: value for value in decoder.graph.inputs}

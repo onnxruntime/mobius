@@ -942,7 +942,6 @@ class Qwen3VLDecoderModel(nn.Module):
         position_ids: ir.Value,
         past_key_values: list | None = None,
         per_layer_inputs: ir.Value | None = None,
-        last_token_indices: ir.Value | None = None,
     ):
         hidden_states, present_key_values = self.model(
             op,
@@ -953,7 +952,7 @@ class Qwen3VLDecoderModel(nn.Module):
             inputs_embeds=inputs_embeds,
             deepstack_embeds=split_per_layer_inputs(op, per_layer_inputs, self.config),
         )
-        hidden_states = _retain_last_sequence_token(op, hidden_states, last_token_indices)
+        hidden_states = _retain_last_sequence_token(op, hidden_states)
         logits = self.lm_head(op, hidden_states)
         return logits, present_key_values
 

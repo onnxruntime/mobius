@@ -14,8 +14,7 @@ def build_from_module(
     config: BaseModelConfig,
     task: str | ModelTask = "text-generation",
     *,
-    prune_prefill_prefix: bool = False,
-    runtime_last_token_indices: bool = False,
+    prune_prefill_prefix: bool | Literal["runtime"] = False,
 ) -> ModelPackage:
 ```
 
@@ -26,8 +25,7 @@ def build_from_module(
 | `module` | `nn.Module` | (required) | An `onnxscript.nn.Module` instance. Its `forward()` signature must be compatible with the task. |
 | `config` | `BaseModelConfig` | (required) | Architecture configuration. The `dtype` field controls precision. |
 | `task` | `str \| ModelTask` | `"text-generation"` | Task name string or `ModelTask` instance. |
-| `prune_prefill_prefix` | `bool` | `False` | Enable prefill-prefix pruning for supported causal generation tasks. |
-| `runtime_last_token_indices` | `bool` | `False` | Enable runtime-selected final-token indices for Qwen3-VL pruning, including right-padded batches. Requires `prune_prefill_prefix=True`. |
+| `prune_prefill_prefix` | `bool \| "runtime"` | `False` | Prefill logit pruning for supported causal generation tasks. `False` keeps all logits, `True` keeps the last physical position, and `"runtime"` keeps a caller-provided position per sequence (including right-padded batches) through an INT32 `last_token_indices` `[batch, 1, 1]` input. |
 
 ## Returns
 
@@ -64,8 +62,11 @@ pkg["model"]  # ir.Model
 3. Resolves the task and builds the ONNX graph
 4. Applies optimization passes (identity elimination, CSE, etc.)
 
-Enabling `prune_prefill_prefix` preserves a supplied `QwenVLTask`'s
-`runtime_last_token_indices` setting. Runtime indices are enabled when requested
-by either the task or the builder flag; the default `False` does not clear an
-already-enabled task setting. To keep indices disabled, configure the task with
-`runtime_last_token_indices=False` and leave the builder flag disabled.
+The builder resolves the task normally, then checks its declared pruning modes
+in `prefill_prefix_pruning_modes`. A supplied task retains its other options;
+if it already enables a different pruning mode, the build raises `ValueError`
+rather than merging the two. The default `False` uses the supplied task's own
+setting. Tasks create `last_token_indices` and expose it to models through the
+build context, so model `forward` signatures do not change. The build verifies
+that logits are `[batch, 1, vocab]` and, for `"runtime"`, that the model
+consumes `last_token_indices`.

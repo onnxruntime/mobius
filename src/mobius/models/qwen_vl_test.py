@@ -27,6 +27,7 @@ from mobius.models.qwen_vl import (
 )
 from mobius.rewrite_rules._testing_utils import fill_random_weights
 from mobius.tasks import QwenVLTask
+from mobius.tasks._base import build_decoder_from_embeds
 
 # Tiny config for weight preprocessing tests (no graph build needed)
 _BASE_CONFIG = ArchitectureConfig(
@@ -75,20 +76,13 @@ def test_qwen3_vl_pruned_decoder_shared_weight_parity(runtime_indices, deepstack
     full = build_from_module(module, config, task="qwen-vl", execution_provider="cpu")[
         "decoder"
     ]
+    mode = "runtime" if runtime_indices else True
     pruned = build_from_module(
         Qwen3VL3ModelCausalLMModel(config),
         config,
-        task=(
-            QwenVLTask(
-                prune_prefill_prefix=True,
-                runtime_last_token_indices=runtime_indices,
-            )
-            if task_object
-            else "qwen-vl"
-        ),
+        task=QwenVLTask(prune_prefill_prefix=mode) if task_object else "qwen-vl",
         execution_provider="cpu",
-        prune_prefill_prefix=True,
-        runtime_last_token_indices=runtime_indices and not task_object,
+        prune_prefill_prefix=mode,
     )["decoder"]
     indices_input = next(
         (value for value in pruned.graph.inputs if value.name == "last_token_indices"),
@@ -196,6 +190,20 @@ def test_qwen3_vl_pruned_decoder_shared_weight_parity(runtime_indices, deepstack
                 )
             )
             np.testing.assert_allclose(actual[name], expected[name], rtol=1e-4, atol=1e-4)
+
+
+def test_runtime_prefill_pruning_requires_decoder_capability():
+    config = dataclasses.replace(_BASE_CONFIG, dtype=ir.DataType.FLOAT)
+    with pytest.raises(
+        ValueError,
+        match=r"Qwen25VLDecoderModel does not support prune_prefill_prefix",
+    ):
+        build_decoder_from_embeds(
+            Qwen25VLDecoderModel(config),
+            config,
+            mrope=True,
+            prune_prefill_prefix="runtime",
+        )
 
 
 def _fake_state_dict_qwen25vl() -> dict[str, torch.Tensor]:
