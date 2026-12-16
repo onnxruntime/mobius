@@ -59,7 +59,7 @@ from mobius.integrations.gguf._upstream import upstream_architectures
 #: Number of importable architectures. Pinned so that adding support is a
 #: deliberate act that also updates the documented support matrix, and so that
 #: accidentally losing an architecture is a failure rather than a silence.
-_EXPECTED_SUPPORTED_COUNT = 105
+_EXPECTED_SUPPORTED_COUNT = 106
 _PROMOTED_CONVENTIONAL_DECODERS = frozenset(
     {
         "bitnet",
@@ -80,6 +80,7 @@ _PROMOTED_CONVENTIONAL_DECODERS = frozenset(
         "plm",
         "plamo",
         "qwen",
+        "qwen4exp",
         "refact",
         "gemma-embedding",
         "llama-embed",
@@ -314,6 +315,7 @@ class TestCapabilityClosure:
         }
         assert set(actual) == set(supported_architectures())
         rejected = {
+            "qwen4exp",
             "bitnet",
             "chatglm",
             "ernie4_5",

@@ -13,9 +13,12 @@ import torch
 import torch.nn.functional as torch_functional
 from onnxscript import nn
 
+from mobius._build_context import build_context
 from mobius._builder import build_from_module
 from mobius._configs import ArchitectureConfig
 from mobius._configs._sub_configs import VisionConfig
+from mobius._execution_providers import ep_registry
+from mobius._flags import override_flags
 from mobius._pipeline_contract import component_presence
 from mobius._testing import create_test_builder, create_test_input
 from mobius.components._ocr_encoders import (
@@ -34,6 +37,7 @@ from mobius.components._ocr_encoders import (
     YouTuVLVisionEncoder,
 )
 from mobius.components._sam_vision import SAMVisionEncoder
+from mobius.functions._lowering_test_utils import expand_grouped_matmul
 from mobius.tasks import (
     GGUFAudioProjectorModel,
     GGUFAudioProjectorTask,
@@ -44,7 +48,7 @@ from mobius.tasks import (
 )
 
 
-def _run(module, inputs: dict[str, np.ndarray], *, seed: int = 0):
+def _run(module, inputs: dict[str, np.ndarray], *, seed: int = 0, grouped_moe=False):
     builder, op, graph = create_test_builder()
     values = [
         create_test_input(
@@ -55,7 +59,14 @@ def _run(module, inputs: dict[str, np.ndarray], *, seed: int = 0):
         )
         for name, value in inputs.items()
     ]
-    output = module(op, *values)
+    if grouped_moe:
+        with (
+            override_flags(experimental_opset29=True),
+            build_context(ep_registry.require("onnx-standard")),
+        ):
+            output = module(op, *values)
+    else:
+        output = module(op, *values)
     graph.outputs.append(output)
 
     rng = np.random.default_rng(seed)
@@ -71,8 +82,12 @@ def _run(module, inputs: dict[str, np.ndarray], *, seed: int = 0):
         parameter.const_value = ir.tensor(array)
         state[name] = torch.from_numpy(array)
 
+    model = ir.Model(graph, ir_version=11)
+    if grouped_moe:
+        model.graph.opset_imports[""] = 29
+        model = expand_grouped_matmul(model)
     session = ort.InferenceSession(
-        ir.serde.serialize_model(ir.Model(graph, ir_version=11)).SerializeToString(),
+        ir.serde.serialize_model(model).SerializeToString(),
         providers=["CPUExecutionProvider"],
     )
     return session.run(None, inputs)[0], state, graph
@@ -290,7 +305,7 @@ def test_dots_sigmoid_moe_uses_bias_only_for_selection():
     module = SigmoidTopKVisionMoE(4, 6, num_experts=3, top_k=2)
     features = np.random.default_rng(3).normal(size=(5, 4)).astype(np.float32)
 
-    actual, state, _ = _run(module, {"features": features}, seed=4)
+    actual, state, _ = _run(module, {"features": features}, seed=4, grouped_moe=True)
     x = torch.from_numpy(features)
     probabilities = torch.sigmoid(x @ state["ffn_gate_inp"].T)
     selected = torch.topk(probabilities + state["exp_probs_b"], k=2, dim=-1).indices

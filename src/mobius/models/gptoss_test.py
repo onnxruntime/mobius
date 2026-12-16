@@ -12,6 +12,7 @@ import onnx_ir as ir
 import pytest
 import torch
 
+from mobius import SparseMoEExportError
 from mobius._build_context import build_context
 from mobius._builder import _cast_module_dtype
 from mobius._configs import (
@@ -674,83 +675,8 @@ class TestGPTOSSNativeMXFP4Preprocess:
     def test_packed_experts_without_native_descriptor_are_rejected(self):
         model = GPTOSSCausalLMModel(_gptoss_config())
 
-        with pytest.raises(ValueError, match="does not declare native MXFP4"):
+        with pytest.raises(SparseMoEExportError, match="does not declare native MXFP4"):
             model.preprocess_weights(_native_expert_state())
-
-    def test_explicit_dense_mxfp4_dequantizes_then_splits_experts(self):
-        model = GPTOSSCausalLMModel(_gptoss_config())
-        model._dequantize_mxfp4_checkpoint = True
-        state = _native_expert_state()
-
-        def dequantize(blocks, scales, *, dtype):
-            assert blocks.dtype == torch.uint8
-            assert scales.dtype == torch.uint8
-            assert dtype == torch.bfloat16
-            if blocks.shape[2] == _H // 32:
-                return (
-                    torch.arange(
-                        _E * _H * 2 * _I,
-                        dtype=torch.float32,
-                    )
-                    .reshape(_E, _H, 2 * _I)
-                    .to(dtype)
-                )
-            return (
-                torch.arange(
-                    _E * _I * _H,
-                    dtype=torch.float32,
-                )
-                .reshape(_E, _I, _H)
-                .to(dtype)
-            )
-
-        with patch(
-            "transformers.integrations.mxfp4._convert_moe_packed_tensors",
-            side_effect=dequantize,
-        ) as convert:
-            result = model.preprocess_weights(state)
-
-        assert convert.call_count == 2
-        assert f"{_LAYER}.fc1_experts_weights" not in result
-        assert f"{_LAYER}.fc2_experts_weights" not in result
-        assert result[f"{_LAYER}.experts.0.gate_proj.weight"].shape == (_I, _H)
-        assert result[f"{_LAYER}.experts.0.up_proj.weight"].shape == (_I, _H)
-        assert result[f"{_LAYER}.experts.0.down_proj.weight"].shape == (_H, _I)
-        assert result[f"{_LAYER}.experts.0.gate_proj.weight"].dtype == torch.bfloat16
-        assert not any(key.endswith(("_blocks", "_scales")) for key in result)
-
-    @pytest.mark.parametrize(
-        "malformation",
-        ["missing_projection", "wrong_dtype", "wrong_shape", "invalid_scale"],
-    )
-    def test_dense_preflight_rejects_before_mutation_or_converter(self, malformation):
-        model = GPTOSSCausalLMModel(_gptoss_config())
-        model._dequantize_mxfp4_checkpoint = True
-        state = _native_expert_state()
-        if malformation == "missing_projection":
-            del state[f"{_LAYER}.experts.down_proj_blocks"]
-        elif malformation == "wrong_dtype":
-            key = f"{_LAYER}.experts.gate_up_proj_blocks"
-            state[key] = state[key].to(torch.int16)
-        elif malformation == "wrong_shape":
-            key = f"{_LAYER}.experts.down_proj_scales"
-            state[key] = state[key][..., :-1]
-        else:
-            state[f"{_LAYER}.experts.gate_up_proj_scales"].reshape(-1)[-1] = 0xFF
-        original_objects = dict(state)
-        original_values = {key: tensor.clone() for key, tensor in state.items()}
-
-        with (
-            patch("transformers.integrations.mxfp4._convert_moe_packed_tensors") as convert,
-            pytest.raises((TypeError, ValueError)),
-        ):
-            model.preprocess_weights(state)
-
-        convert.assert_not_called()
-        assert state.keys() == original_objects.keys()
-        for key, tensor in state.items():
-            assert tensor is original_objects[key]
-            torch.testing.assert_close(tensor, original_values[key])
 
 
 class TestGPTOSSNativeMXFP4Graph:
@@ -882,27 +808,15 @@ class TestGPTOSSNativeMXFP4Graph:
         # no manual attention Softmax core can remain in this supported slice.
         assert not any(node.op_type == "Softmax" for node in graph)
 
-    def test_native_and_unquantized_serialization_use_universal_ir12(self, tmp_path):
-        packages = {}
+    def test_native_serialization_uses_universal_ir12(self, tmp_path):
         with build_context(EpCapabilities(name="cuda"), ir.DataType.FLOAT16):
-            for name, native_mxfp4 in (("native", True), ("unquantized", False)):
-                config = _gptoss_config(
-                    native_mxfp4=native_mxfp4,
-                    dtype=ir.DataType.FLOAT16,
-                )
-                packages[name] = CausalLMTask().build(GPTOSSCausalLMModel(config), config)
-
-        for name, package in packages.items():
-            assert package["model"].ir_version == 12
-            output = tmp_path / name
-            package.save(str(output), check_weights=False, progress_bar=False)
-            loaded = ir.load(output / "model.onnx")
-
-            assert loaded.ir_version == 12
-            assert loaded.graph.opset_imports == {
-                "": 24,
-                "com.microsoft": 1,
-            }
+            config = _gptoss_config(native_mxfp4=True, dtype=ir.DataType.FLOAT16)
+            package = CausalLMTask().build(GPTOSSCausalLMModel(config), config)
+        assert package["model"].ir_version == 12
+        package.save(str(tmp_path), check_weights=False, progress_bar=False)
+        loaded = ir.load(tmp_path / "model.onnx")
+        assert loaded.ir_version == 12
+        assert loaded.graph.opset_imports == {"": 24, "com.microsoft": 1}
 
     @pytest.mark.parametrize(
         ("num_experts", "profile"),
@@ -926,7 +840,7 @@ class TestGPTOSSNativeMXFP4Graph:
         assert layer.fc2_experts_weights.shape == ir.Shape([num_experts, 2880, 1440])
 
     def test_explicit_qmoe_disable_has_no_silent_dense_fallback(self):
-        with pytest.raises(ValueError, match="disable_qmoe=True"):
+        with pytest.raises(SparseMoEExportError, match="disable_qmoe=True"):
             _GptOssMoELayer(_gptoss_config(native_mxfp4=True, disable_qmoe=True))
 
     @pytest.mark.parametrize("target_ep", ["default", "cpu"])
@@ -949,7 +863,7 @@ class TestGPTOSSNativeMXFP4Graph:
 
         with (
             build_context(EpCapabilities(name="cuda"), ir.DataType.FLOAT),
-            pytest.raises(ValueError, match=r"--dtype f16 \(or bf16\)"),
+            pytest.raises(SparseMoEExportError, match=r"--dtype f16 \(or bf16\)"),
         ):
             CausalLMTask().build(module, config)
 
@@ -960,16 +874,10 @@ class TestGPTOSSNativeMXFP4Graph:
         assert supported_qmoe_quantization(quantization) is None
         assert linear_class_for_config(config) is None
 
-    def test_dense_graph_uses_portable_experts_and_not_native_qmoe(self):
+    def test_unquantized_routed_experts_have_no_fallback(self):
         config = _gptoss_config(dtype=ir.DataType.FLOAT16)
-        module = GPTOSSCausalLMModel(config)
-
-        with build_context(EpCapabilities(name="default"), ir.DataType.FLOAT16):
-            graph = CausalLMTask().build(module, config)["model"].graph
-
-        assert module.model.layers[0].mlp.experts is not None
-        assert not any(node.op_type == "QMoE" for node in graph)
-        assert not any(node.op_type == "GroupQueryAttention" for node in graph)
+        with pytest.raises(SparseMoEExportError, match="requires native CUDA MXFP4"):
+            CausalLMTask().build(GPTOSSCausalLMModel(config), config)
 
     @pytest.mark.parametrize("sequence_length", [3, 1], ids=["prefill", "decode"])
     def test_cuda_native_qmoe_checkpoint_layout_matches_independent_reference(
@@ -1198,16 +1106,7 @@ class TestGPTOSSUnquantized:
         with pytest.raises(ValueError, match="require a positive sliding_window"):
             GPTOSSCausalLMModel(config)
 
-    def test_cuda_full_precision_fallback_keeps_decomposed_attention(self):
-        config = _gptoss_config()
-
-        with build_context(EpCapabilities(name="cuda"), ir.DataType.FLOAT16):
-            graph = CausalLMTask().build(GPTOSSCausalLMModel(config), config)["model"].graph
-
-        assert not any(node.op_type == "GroupQueryAttention" for node in graph)
-        assert any(node.op_type == "Softmax" for node in graph)
-
-    def test_full_precision_experts_still_use_dense_loop_and_split_weights(self):
+    def test_full_precision_expert_weight_names_are_preserved(self):
         config = _gptoss_config()
         model = GPTOSSCausalLMModel(config)
         layer = model.model.layers[0].mlp

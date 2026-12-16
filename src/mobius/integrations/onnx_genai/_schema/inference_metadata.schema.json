@@ -4,6 +4,7 @@
       "additionalProperties": false,
       "properties": {
         "alpha": {
+          "description": "Finite nonzero alpha; negative values require schema v1.21.",
           "format": "double",
           "type": "number"
         },
@@ -78,26 +79,47 @@
       },
       "type": "object"
     },
-    "AdapterDiscoveryFallback": {
-      "oneOf": [
-        {
-          "enum": [
-            "disabled"
-          ],
-          "type": "string"
-        },
-        {
-          "const": "tooling_only",
-          "description": "Tooling/load-time graph discovery may produce a resolved manifest; execution may not guess.",
-          "type": "string"
-        }
-      ]
-    },
     "AdapterEvictionPolicy": {
       "enum": [
         "lru"
       ],
       "type": "string"
+    },
+    "AdapterFactorStorage": {
+      "description": "Exact saved A/B factor encodings. Quantization is a wire layout, not a model dtype guess.",
+      "enum": [
+        "float32",
+        "float16",
+        "bfloat16",
+        "gguf:q4_0",
+        "gguf:q4_1",
+        "gguf:q5_0",
+        "gguf:q5_1",
+        "gguf:q2_k",
+        "gguf:q3_k",
+        "gguf:q4_k",
+        "gguf:q5_k",
+        "gguf:q6_k",
+        "gguf:q8_0"
+      ],
+      "type": "string"
+    },
+    "AdapterFactorStoragePair": {
+      "additionalProperties": false,
+      "description": "Per-binding GGUF saved storage; absent uses the uniform artifact dtype.",
+      "properties": {
+        "a": {
+          "$ref": "#/$defs/AdapterFactorStorage"
+        },
+        "b": {
+          "$ref": "#/$defs/AdapterFactorStorage"
+        }
+      },
+      "required": [
+        "a",
+        "b"
+      ],
+      "type": "object"
     },
     "AdapterPlanningContract": {
       "additionalProperties": false,
@@ -159,41 +181,70 @@
       ]
     },
     "AdapterSelectionContract": {
-      "additionalProperties": false,
-      "properties": {
-        "active": {
-          "description": "Optional bool[batch]; inactive rows never load or apply adapters.",
-          "type": [
-            "string",
-            "null"
-          ]
+      "description": "Native request selections do not invent workflow SSA ports.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "request",
+              "type": "string"
+            },
+            "max_adapters": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "max_adapters"
+          ],
+          "type": "object"
         },
-        "adapter_counts": {
-          "description": "Int64[batch] number of valid adapter IDs in each row.",
-          "type": "string"
-        },
-        "max_adapters": {
-          "description": "Fixed second dimension of segments and scales.",
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "scales": {
-          "description": "Float32[batch,max_adapters] effective request scales.",
-          "type": "string"
-        },
-        "segments": {
-          "description": "Int64[batch,max_adapters] segment IDs in composition order.",
-          "type": "string"
+        {
+          "additionalProperties": false,
+          "properties": {
+            "active": {
+              "description": "Optional bool[batch]; inactive rows never load or apply adapters.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "adapter_counts": {
+              "description": "Int64[batch] number of valid adapter IDs in each row.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "workflow_ports",
+              "type": "string"
+            },
+            "max_adapters": {
+              "description": "Fixed second dimension of segments and scales.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "scales": {
+              "description": "Float32[batch,max_adapters] effective request scales.",
+              "type": "string"
+            },
+            "segments": {
+              "description": "Int64[batch,max_adapters] segment IDs in composition order.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "segments",
+            "adapter_counts",
+            "scales",
+            "max_adapters"
+          ],
+          "type": "object"
         }
-      },
-      "required": [
-        "segments",
-        "adapter_counts",
-        "scales",
-        "max_adapters"
-      ],
-      "type": "object"
+      ]
     },
     "AdapterServiceContract": {
       "additionalProperties": false,
@@ -216,11 +267,6 @@
             "max_entries": 16
           }
         },
-        "discovery_fallback": {
-          "$ref": "#/$defs/AdapterDiscoveryFallback",
-          "default": "disabled",
-          "description": "Explicit load-time tooling fallback. Runtime execution never guesses targets."
-        },
         "planning": {
           "$ref": "#/$defs/AdapterPlanningContract",
           "default": {
@@ -237,28 +283,139 @@
           "$ref": "#/$defs/AdapterSelectionContract",
           "description": "Request-scoped adapter-set inputs. These are immutable SSA inputs for one request."
         },
-        "target_manifest": {
-          "$ref": "#/$defs/LoraTargetManifest",
-          "description": "Authoritative, architecture-neutral bindings resolved by producer/import tooling."
+        "targets": {
+          "$ref": "#/$defs/AdapterTargetRequest",
+          "description": "Authored explicit mapping or an unresolved runtime discovery request.\nOnly the executor's separate resolved catalogue is execution authority."
         }
       },
       "required": [
-        "target_manifest",
+        "targets",
         "selection",
         "application_capability"
       ],
       "type": "object"
     },
+    "AdapterSourceParameterIdentity": {
+      "description": "Literal source identities; no module/family/shape-based matching is allowed.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "exact_initializer_names",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "original_parameter_names",
+              "type": "string"
+            },
+            "metadata_property": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "metadata_property"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "AdapterSourceParameterStorage": {
+      "description": "Proven physical weight axes relative to the source A/B feature axes.\nThis is an importer contract, not an inference from square/non-square shape.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Every actual linear consumer must prove the same coefficient orientation.\nNeither matrix dimensions nor initializer spelling chooses these axes.",
+          "properties": {
+            "kind": {
+              "const": "graph_uses",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Coefficient delta is B@A in [output_features,input_features] axes.\nFor packed sources these are decoded coefficient axes, not blob dimensions.",
+          "properties": {
+            "kind": {
+              "const": "out_in",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Coefficient delta is A.T@B.T in [input_features,output_features] axes.",
+          "properties": {
+            "kind": {
+              "const": "in_out",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Each initializer declares exactly out_in or in_out under this property.\nMixed exported orientations need no module-name/family heuristic.",
+          "properties": {
+            "kind": {
+              "const": "metadata_property",
+              "type": "string"
+            },
+            "metadata_property": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "metadata_property"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "AdapterTargetBinding": {
       "additionalProperties": false,
       "properties": {
         "alpha": {
-          "description": "Per-target alpha override; absent uses the artifact alpha.",
+          "description": "Finite nonzero per-target alpha; negative values require v1.21.\nAbsent uses the artifact alpha.",
           "format": "double",
           "type": [
             "number",
             "null"
           ]
+        },
+        "factor_storage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AdapterFactorStoragePair"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Exact A/B saved factor encodings, available only for GGUF sources."
         },
         "rank": {
           "description": "Per-target rank override; absent uses the artifact rank.",
@@ -283,6 +440,53 @@
         "weight_key"
       ],
       "type": "object"
+    },
+    "AdapterTargetRequest": {
+      "description": "Target selection is authored intent, not proof that an executor can apply it.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "explicit",
+              "type": "string"
+            },
+            "manifest": {
+              "$ref": "#/$defs/LoraTargetManifest"
+            }
+          },
+          "required": [
+            "kind",
+            "manifest"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "component": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "discover",
+              "type": "string"
+            },
+            "source_identity": {
+              "$ref": "#/$defs/AdapterSourceParameterIdentity"
+            },
+            "source_storage": {
+              "$ref": "#/$defs/AdapterSourceParameterStorage"
+            }
+          },
+          "required": [
+            "kind",
+            "component",
+            "source_identity",
+            "source_storage"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "AdapterWeightArtifact": {
       "additionalProperties": false,
@@ -337,6 +541,11 @@
         {
           "const": "safetensors",
           "description": "Manifest-keyed safetensors parameter bundle.",
+          "type": "string"
+        },
+        {
+          "const": "gguf",
+          "description": "Explicitly bound GGUF LoRA factor container.",
           "type": "string"
         }
       ]
@@ -481,7 +690,7 @@
           "description": "Element type of the emitted tensor."
         },
         "name": {
-          "description": "Workflow SSA value this output binds to.",
+          "description": "Workflow SSA value (audio-preprocess@1) or component output port (@2).",
           "examples": [
             "audio.input_features"
           ],
@@ -500,15 +709,6 @@
           "format": "double",
           "type": [
             "number",
-            "null"
-          ]
-        },
-        "rank": {
-          "description": "Tensor rank of the emitted tensor.\n\nRedundant with `contract.rank` and retained only for programs that\ndeclare no full contract; workflow packages declare `contract`.",
-          "format": "uint",
-          "minimum": 0,
-          "type": [
-            "integer",
             "null"
           ]
         },
@@ -571,7 +771,7 @@
       "description": "Generic audio preprocessing program: an ordered transform pipeline plus the\nnamed workflow SSA tensor outputs it emits.\n\nThe program is expressed entirely as parameterized, architecture-neutral\ndata, mirroring `VisionPreprocessingProgram`. Transform operations are\ngeneric (decode, resample, downmix, rescale, normalize, pad, frame,\nspectrogram, log_mel). In workflow metadata, outputs are materialized by a\nmanifest-pinned preprocessing adapter invocation and bind processor-local\nvalues to typed SSA names. A package may name an output `input_values`,\n`input_features`, `attention_mask`, or anything else without introducing\nruntime model-family dispatch.\n\nOne program type covers every audio family. A CTC acoustic model declares\nresample/downmix/zero_mean_unit_variance over raw samples; an\nencoder-decoder speech model declares resample/pad/log_mel over a fixed\nwindow. The runtime reads the same fields either way.",
       "properties": {
         "outputs": {
-          "description": "Named tensor outputs the program emits, each bound to a workflow SSA value.",
+          "description": "Named tensor outputs; the adapter ABI selects workflow values or component-local ports.",
           "items": {
             "$ref": "#/$defs/AudioOutputBinding"
           },
@@ -594,6 +794,13 @@
     "AudioTransform": {
       "description": "One generic audio transform operation.\n\n`op` selects the operation from a generic vocabulary; the remaining fields\nare the parameters that operation reads (only the relevant ones are set).\nEvery parameter is model DATA — concrete sample rates, channel counts, mel\nbin counts, and so on live in a model's fixture, never as constants baked\ninto this schema.",
       "properties": {
+        "center_padding": {
+          "description": "Centered spectral sample boundary: `reflect` (default) or `zero`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "channels": {
           "description": "Target channel count for a `downmix` operation.",
           "format": "uint",
@@ -603,11 +810,40 @@
             "null"
           ]
         },
+        "coefficient": {
+          "description": "Lag-one coefficient for `preemphasis`: y[n] = x[n] - coefficient*x[n-1].\nThe operation's mode declares its first-sample boundary convention.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "epsilon": {
           "description": "Numerical stabilizer added to the variance for `zero_mean_unit_variance`.",
           "format": "double",
           "type": [
             "number",
+            "null"
+          ]
+        },
+        "epsilon_placement": {
+          "description": "Per-feature epsilon placement: `inside_sqrt` (default) or `after_sqrt`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "frame_count": {
+          "description": "Spectral frame selection: `hop_floor` (default) or `complete_windows`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "frame_selection": {
+          "description": "Per-feature statistics frame extent: `intersecting_hop_bins` (default) or `complete_hop_bins`.",
+          "type": [
+            "string",
             "null"
           ]
         },
@@ -632,6 +868,28 @@
             "null"
           ]
         },
+        "log_base": {
+          "description": "Raw mel logarithm: `base10` (default) or `natural`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mel_floor": {
+          "description": "Positive finite float32 mel energy floor (default 1e-10).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "mel_floor_mode": {
+          "description": "Mel floor arithmetic: `clamp` (default) or `add`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "mel_scale": {
           "description": "Mel scale convention — generic string data (e.g. `slaney`, `htk`).",
           "minLength": 1,
@@ -641,7 +899,7 @@
           ]
         },
         "mode": {
-          "description": "Padding side / normalization mode selector — generic string data\n(e.g. `right`, `left`, `fixed_window`).",
+          "description": "Padding side / normalization mode selector — generic string data\n(e.g. `right`, `left`, `fixed_window`). Preemphasis accepts\n`zero_history` (default, preserves the first real sample) or\n`replicate_first` (scales that sample by 1-coefficient).",
           "minLength": 1,
           "type": [
             "string",
@@ -690,6 +948,13 @@
             "null"
           ]
         },
+        "projection": {
+          "description": "Spectrum used by `log_mel`: `power` (default) or `magnitude`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "sample_rate": {
           "description": "Target sample rate in Hz for a `resample` operation, and the analysis\nrate a mel filterbank is built for.",
           "format": "uint32",
@@ -711,6 +976,15 @@
           "description": "Fixed target length in samples or frames for a `pad`/`trim` operation.",
           "format": "uint",
           "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "variance_correction": {
+          "description": "Per-feature variance denominator is selected frames minus this correction (default0).",
+          "format": "uint",
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -748,6 +1022,7 @@
             "resample",
             "downmix",
             "rescale",
+            "preemphasis",
             "zero_mean_unit_variance",
             "normalize",
             "pad",
@@ -770,6 +1045,7 @@
               "resample",
               "downmix",
               "rescale",
+              "preemphasis",
               "zero_mean_unit_variance",
               "normalize",
               "pad",
@@ -898,6 +1174,49 @@
         }
       ]
     },
+    "CandidateTreeTopology": {
+      "description": "One of the two non-interchangeable candidate-tree topology encodings.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "One parent index per flattened candidate (`-1`/a declared root sentinel\nis represented by the producer's tensor contract).",
+          "properties": {
+            "kind": {
+              "const": "parent_indices",
+              "type": "string"
+            },
+            "output": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "output"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Boolean ancestor matrix over flattened candidates.",
+          "properties": {
+            "kind": {
+              "const": "ancestor_mask",
+              "type": "string"
+            },
+            "output": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "output"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "CapacityBudget": {
       "additionalProperties": false,
       "description": "One materialized-footprint bound of an assembled invocation.\n\nA budget bounds what the invocation materializes, not what is nominally\nvalid. A packed dimension's footprint is the sum of the items' valid extents,\nwhich is exactly the packed extent because packing stores no padding; a\npadded dimension's footprint is the enclosing count times the padded extent,\nwhich is the rectangle the runtime allocates and the kernel reads. Budgeting\nthe valid sum instead would let one long and fifteen short items pass a bound\nthe group then blows through.",
@@ -1000,6 +1319,20 @@
     },
     "ComponentImplementation": {
       "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "In-memory IR held by an admitted prepared product, bound by component key.\nA file-only package loader must reject this declaration without that product.",
+          "properties": {
+            "kind": {
+              "const": "graph",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
         {
           "additionalProperties": false,
           "properties": {
@@ -1108,6 +1441,39 @@
       ],
       "type": "object"
     },
+    "CompressedRecordFormat": {
+      "description": "Graph-visible storage format of compressed attention KV records.",
+      "oneOf": [
+        {
+          "enum": [
+            "f32",
+            "fp8_e4m3_block64"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "fp4_e2m1_block32",
+          "description": "The learned-index representation. It is expressible so a runtime can\nissue a typed refusal when incorrectly declared for KV records.",
+          "type": "string"
+        }
+      ]
+    },
+    "CompressionRatio": {
+      "description": "Supported token-to-record cadences for compressed attention.",
+      "enum": [
+        "ratio4",
+        "ratio128"
+      ],
+      "type": "string"
+    },
+    "CompressionRecurrence": {
+      "description": "Recurrence discipline of a compressed-attention state group.",
+      "enum": [
+        "standard",
+        "multi_token_prediction"
+      ],
+      "type": "string"
+    },
     "ConstraintLanguageFacts": {
       "additionalProperties": false,
       "description": "A constraint language the package's parser accepts.\n\nThe parser implementation may be native; only the dialect and version are\nportable facts. A request carries the grammar or JSON Schema itself.",
@@ -1134,6 +1500,355 @@
         "component"
       ],
       "type": "object"
+    },
+    "DFlashBlockLayout": {
+      "additionalProperties": false,
+      "description": "Flat anchor-plus-mask block presented to one DFlash invocation.",
+      "properties": {
+        "anchor_position": {
+          "description": "Position holding the verifier-produced anchor token.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "attention_mask_input": {
+          "description": "Proposer input receiving validity for target context followed by the\nflat block.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "first_candidate_position": {
+          "description": "First position predicted in parallel. Validation requires this to be\nexactly one past `anchor_position`.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mask_token_id": {
+          "description": "Token whose shared target embedding initializes masked positions.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "masked_positions_input": {
+          "description": "Proposer input receiving a boolean tensor with `true` exactly at masked\ncandidate positions and `false` at the anchor.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "noise_embeddings_input": {
+          "description": "Proposer input receiving target-embedding rows for the anchor followed\nby the masked candidate positions.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "position_ids_input": {
+          "description": "Proposer input receiving absolute positions for target context followed\nby the flat block.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "noise_embeddings_input",
+        "masked_positions_input",
+        "position_ids_input",
+        "attention_mask_input",
+        "anchor_position",
+        "first_candidate_position",
+        "mask_token_id"
+      ],
+      "type": "object"
+    },
+    "DFlashConditioning": {
+      "additionalProperties": false,
+      "description": "Explicit target-feature conditioning for a DFlash proposer.",
+      "properties": {
+        "combination": {
+          "$ref": "#/$defs/DFlashFeatureCombination",
+          "description": "Structural operation used to combine multiple sources."
+        },
+        "proposer_input": {
+          "description": "Proposer input receiving the fused target features.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "sources": {
+          "description": "Target component outputs, in concatenation order.\n\nA source must be a floating rank-3 `[batch, sequence, hidden]` output\nwith semantic role `hidden_states`. Layer selection is therefore\nproducer-authored provenance, not a runtime model-family lookup.",
+          "items": {
+            "$ref": "#/$defs/SpeculativeValueRef"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "sources",
+        "proposer_input",
+        "combination"
+      ],
+      "type": "object"
+    },
+    "DFlashConvolutionContract": {
+      "additionalProperties": false,
+      "description": "DFlash 2 block-local grouped dynamic convolution ABI.",
+      "properties": {
+        "first_position_reads_anchor": {
+          "description": "The first candidate reads the anchor representation as its predecessor.",
+          "type": "boolean"
+        },
+        "group_size": {
+          "format": "uint",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "kernel_size": {
+          "format": "uint",
+          "minimum": 2,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kernel_size",
+        "group_size",
+        "first_position_reads_anchor"
+      ],
+      "type": "object"
+    },
+    "DFlashFeatureCombination": {
+      "description": "How target hidden features are fused before DFlash consumes them.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Concatenate sources in declaration order along `axis`.",
+          "properties": {
+            "axis": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "concatenate",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "axis"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "DFlashOutputProjection": {
+      "additionalProperties": false,
+      "description": "Target LM-head initializer and the proposer input that borrows it.",
+      "properties": {
+        "component": {
+          "description": "Component owning the immutable initializer.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "initializer": {
+          "description": "Exact initializer name.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "layout": {
+          "$ref": "#/$defs/DFlashProjectionLayout",
+          "description": "Matrix layout required by the proposer graph."
+        },
+        "proposer_input": {
+          "description": "Proposer input receiving the initializer as a read-only tensor.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "component",
+        "initializer",
+        "proposer_input",
+        "layout"
+      ],
+      "type": "object"
+    },
+    "DFlashOutputs": {
+      "additionalProperties": false,
+      "description": "Typed outputs of DFlash proposal and verification.",
+      "properties": {
+        "candidate_tokens": {
+          "description": "Proposer output containing selected candidate token ids\n`[batch, proposal]`.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "proposal_probabilities": {
+          "description": "Full-vocabulary proposal probabilities `[batch, proposal, vocabulary]`.\n\nAbsence is valid for greedy-only execution. A sampling request must be\nrejected before invoking the proposer when this field is absent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verifier_logits": {
+          "$ref": "#/$defs/SpeculativeValueRef",
+          "description": "Target output containing exact verification logits\n`[batch, proposal_plus_bonus, vocabulary]`."
+        }
+      },
+      "required": [
+        "candidate_tokens",
+        "verifier_logits"
+      ],
+      "type": "object"
+    },
+    "DFlashProjectionLayout": {
+      "description": "Layout of the shared output projection.",
+      "enum": [
+        "hidden_vocabulary",
+        "vocabulary_hidden"
+      ],
+      "type": "string"
+    },
+    "DFlashSelectorContract": {
+      "additionalProperties": false,
+      "description": "DFlash 2 adjacent-candidate selector ABI.",
+      "properties": {
+        "candidate_ids_output": {
+          "description": "Proposer output containing top-k candidate ids\n`[batch, proposal, candidates]`.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "conditional_probabilities_output": {
+          "description": "Proposer output containing the selected conditional distribution over\n`candidate_ids_output`, required for sampling.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rank": {
+          "format": "uint",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "selected_tokens_output": {
+          "description": "Proposer output containing the selected path `[batch, proposal]`.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "top_k": {
+          "format": "uint",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "selected_tokens_output",
+        "candidate_ids_output",
+        "top_k",
+        "rank"
+      ],
+      "type": "object"
+    },
+    "DFlashSharedWeights": {
+      "additionalProperties": false,
+      "description": "Immutable target weights DFlash reuses.",
+      "properties": {
+        "input_embedding": {
+          "$ref": "#/$defs/TokenEmbeddingSource",
+          "description": "Target token embedding table used for anchor and mask rows."
+        },
+        "output_projection": {
+          "$ref": "#/$defs/DFlashOutputProjection",
+          "description": "Target output projection passed read-only to the proposer."
+        }
+      },
+      "required": [
+        "input_embedding",
+        "output_projection"
+      ],
+      "type": "object"
+    },
+    "DFlashStateCommit": {
+      "description": "How one speculative state cell is reduced to the accepted prefix.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "The component's ordinary state output grows on its declared sequence\naxis and is truncated to `baseline + accepted`.",
+          "properties": {
+            "kind": {
+              "const": "sequence",
+              "type": "string"
+            },
+            "source": {
+              "$ref": "#/$defs/SpeculativeValueRef"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The component emits one complete fixed-state snapshot for each possible\naccepted length, including prefix zero.",
+          "properties": {
+            "axis": {
+              "description": "Axis enumerating prefix lengths `0..=proposal`.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "prefix_snapshots",
+              "type": "string"
+            },
+            "source": {
+              "$ref": "#/$defs/SpeculativeValueRef"
+            }
+          },
+          "required": [
+            "kind",
+            "source",
+            "axis"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "DFlashStructure": {
+      "description": "Exact DFlash structural family.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Base DFlash: parallel masked-block prediction with target KV injection.",
+          "properties": {
+            "kind": {
+              "const": "base",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "DFlash 2: base DFlash plus an explicit adjacent-candidate selector and\nblock-local dynamic convolution.",
+          "properties": {
+            "convolution": {
+              "$ref": "#/$defs/DFlashConvolutionContract"
+            },
+            "kind": {
+              "const": "selector_convolution_v1",
+              "type": "string"
+            },
+            "selector": {
+              "$ref": "#/$defs/DFlashSelectorContract"
+            }
+          },
+          "required": [
+            "kind",
+            "selector",
+            "convolution"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "DType": {
       "description": "Scalar dtype vocabulary with common ONNX and runtime aliases.",
@@ -1185,6 +1900,694 @@
           "title": "Forward-compatible extension value",
           "type": "string"
         }
+      ],
+      "type": "string"
+    },
+    "DecisionAttentionDirection": {
+      "description": "Direction is authored independently of packed question isolation.",
+      "enum": [
+        "causal",
+        "bidirectional"
+      ],
+      "type": "string"
+    },
+    "DecisionBoolean": {
+      "additionalProperties": false,
+      "properties": {
+        "criteria": {
+          "$ref": "#/$defs/DecisionBooleanCriteria"
+        },
+        "order": {
+          "$ref": "#/$defs/DecisionBooleanOrder"
+        }
+      },
+      "required": [
+        "order",
+        "criteria"
+      ],
+      "type": "object"
+    },
+    "DecisionBooleanCriteria": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "forbidden",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "descriptions": {
+              "$ref": "#/$defs/DecisionPayload"
+            },
+            "kind": {
+              "const": "strict",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "descriptions"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "permissive",
+              "type": "string"
+            },
+            "no_yes_aliases": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "no_yes_aliases"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "DecisionBooleanOrder": {
+      "enum": [
+        "false_first",
+        "true_first",
+        "criteria_true_first"
+      ],
+      "type": "string"
+    },
+    "DecisionChoices": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "descriptions": {
+              "$ref": "#/$defs/DecisionPayload"
+            },
+            "kind": {
+              "const": "dynamic",
+              "type": "string"
+            },
+            "minimum": {
+              "format": "uint",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "nonempty_keys": {
+              "type": "boolean"
+            },
+            "order": {
+              "$ref": "#/$defs/DecisionOrder"
+            }
+          },
+          "required": [
+            "kind",
+            "minimum",
+            "order",
+            "descriptions",
+            "nonempty_keys"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "fixed",
+              "type": "string"
+            },
+            "options": {
+              "items": {
+                "$ref": "#/$defs/DecisionOption"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "options"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "DecisionConfidence": {
+      "enum": [
+        "uniform_margin",
+        "mode_distance",
+        "normalized_entropy",
+        "maximum_probability"
+      ],
+      "type": "string"
+    },
+    "DecisionInputPolicy": {
+      "additionalProperties": false,
+      "description": "Complete model-authored request rules. Absent task policies disable that type.",
+      "properties": {
+        "choice": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DecisionChoices"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "default_type": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DecisionKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "instructions": {
+          "$ref": "#/$defs/DecisionInstructions"
+        },
+        "max_questions": {
+          "format": "uint",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "noul": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DecisionBoolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "score": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DecisionLevels"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/DecisionPayload"
+        }
+      },
+      "required": [
+        "state",
+        "instructions"
+      ],
+      "type": "object"
+    },
+    "DecisionInstructions": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "required",
+              "type": "string"
+            },
+            "payload": {
+              "$ref": "#/$defs/DecisionPayload"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "default": true,
+            "kind": {
+              "const": "optional",
+              "type": "string"
+            },
+            "payload": {
+              "$ref": "#/$defs/DecisionPayload"
+            }
+          },
+          "required": [
+            "kind",
+            "default",
+            "payload"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "forbidden",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "DecisionKind": {
+      "description": "Decision question categories shared by metadata, preparation and transport.",
+      "enum": [
+        "choice",
+        "score",
+        "noul"
+      ],
+      "type": "string"
+    },
+    "DecisionLegend": {
+      "enum": [
+        "structured",
+        "canonical_json_text"
+      ],
+      "type": "string"
+    },
+    "DecisionLevels": {
+      "additionalProperties": false,
+      "properties": {
+        "descriptions": {
+          "$ref": "#/$defs/DecisionPayload"
+        },
+        "legend": {
+          "$ref": "#/$defs/DecisionLegend"
+        },
+        "maximum": {
+          "format": "uint",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "minimum": {
+          "format": "uint",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "minimum",
+        "maximum",
+        "descriptions",
+        "legend"
+      ],
+      "type": "object"
+    },
+    "DecisionMediaBinding": {
+      "additionalProperties": false,
+      "properties": {
+        "input": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/EncodedMediaKind"
+        }
+      },
+      "required": [
+        "kind",
+        "input"
+      ],
+      "type": "object"
+    },
+    "DecisionOption": {
+      "additionalProperties": false,
+      "properties": {
+        "description": true,
+        "key": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "description"
+      ],
+      "type": "object"
+    },
+    "DecisionOrder": {
+      "enum": [
+        "lexical",
+        "request"
+      ],
+      "type": "string"
+    },
+    "DecisionPayload": {
+      "enum": [
+        "any",
+        "any_non_null",
+        "payload",
+        "payload_or_null",
+        "nonempty_payload",
+        "text"
+      ],
+      "type": "string"
+    },
+    "DecisionPieceText": {
+      "description": "Request values can only populate template variables. They cannot create roles,\nintroduce a new piece, or opt into special-token parsing.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "parse_special": {
+              "type": "boolean"
+            },
+            "source": {
+              "const": "literal",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "text",
+            "parse_special"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "source": {
+              "const": "rendered",
+              "type": "string"
+            },
+            "template": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "template"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "DecisionScore": {
+      "enum": [
+        "expected_level",
+        "median_level"
+      ],
+      "type": "string"
+    },
+    "DecisionSetExecution": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "const": "joint",
+              "type": "string"
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "max_questions": {
+              "format": "uint",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "mode": {
+              "const": "packed",
+              "type": "string"
+            },
+            "spoken": {
+              "$ref": "#/$defs/PackedSpokenPolicy"
+            }
+          },
+          "required": [
+            "mode",
+            "max_questions",
+            "spoken"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "DecisionSetInputs": {
+      "additionalProperties": false,
+      "description": "Every field names a real workflow input; metadata validation must prove its\ndtype/rank/dynamic axes and reject duplicate or unconsumed bindings.",
+      "properties": {
+        "answer_positions": {
+          "description": "Int64 [Q], actual final answer-marker token positions.",
+          "type": "string"
+        },
+        "attention_bias": {
+          "description": "Float32 [1,1,S,S], causal shared-prefix + isolated question attention.",
+          "type": "string"
+        },
+        "label_ids": {
+          "description": "Int64 [O,K], multi-token label groups, padded with zero and masked.",
+          "type": "string"
+        },
+        "label_mask": {
+          "description": "Int64 [O,K], one for actual label IDs, zero for padding.",
+          "type": "string"
+        },
+        "label_questions": {
+          "description": "Int64 [O], maps each offered option to its question ordinal.",
+          "type": "string"
+        },
+        "token_spans": {
+          "description": "Int64 [S,4]: role code, question ordinal, option ordinal, scope ordinal.\nRole code values are declared below, not inferred from token spelling.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "attention_bias",
+        "token_spans",
+        "answer_positions",
+        "label_ids",
+        "label_mask",
+        "label_questions"
+      ],
+      "type": "object"
+    },
+    "DecisionSetMediaOrder": {
+      "enum": [
+        "declared_mixed",
+        "grouped_kinds"
+      ],
+      "type": "string"
+    },
+    "DecisionSetRecipe": {
+      "additionalProperties": false,
+      "properties": {
+        "answer": {
+          "$ref": "#/$defs/DecisionPieceText"
+        },
+        "option": {
+          "$ref": "#/$defs/DecisionPieceText"
+        },
+        "question": {
+          "$ref": "#/$defs/DecisionPieceText"
+        },
+        "shared": {
+          "$ref": "#/$defs/DecisionPieceText"
+        }
+      },
+      "required": [
+        "shared",
+        "question",
+        "option",
+        "answer"
+      ],
+      "type": "object"
+    },
+    "DecisionSetSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "attention": {
+          "$ref": "#/$defs/DecisionAttentionDirection"
+        },
+        "execution": {
+          "$ref": "#/$defs/DecisionSetExecution"
+        },
+        "inputs": {
+          "$ref": "#/$defs/DecisionSetInputs"
+        },
+        "labels": {
+          "description": "One label string per admitted option, in authored order. Independently\ntokenize each with parse_special=false; no one-token-label assumption.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "media_order": {
+          "$ref": "#/$defs/DecisionSetMediaOrder"
+        },
+        "recipe": {
+          "$ref": "#/$defs/DecisionSetRecipe"
+        },
+        "span_codes": {
+          "$ref": "#/$defs/DecisionSpanCodes"
+        }
+      },
+      "required": [
+        "execution",
+        "media_order",
+        "attention",
+        "recipe",
+        "inputs",
+        "span_codes",
+        "labels"
+      ],
+      "type": "object"
+    },
+    "DecisionSpanCodes": {
+      "additionalProperties": false,
+      "properties": {
+        "answer": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "choice": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "noul": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "option": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "score": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "shared": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "shared",
+        "choice",
+        "score",
+        "noul",
+        "option",
+        "answer"
+      ],
+      "type": "object"
+    },
+    "DecisionSpec": {
+      "additionalProperties": false,
+      "description": "Model-authored decision semantics; calibration belongs to the workflow.",
+      "properties": {
+        "choice_confidence": {
+          "$ref": "#/$defs/DecisionConfidence"
+        },
+        "images": {
+          "description": "Ordered encoded state-image workflow endpoints (decision v2).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "input_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DecisionInputPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Request semantics authored explicitly in schema v1.11 and newer."
+        },
+        "max_options": {
+          "format": "uint",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "media": {
+          "description": "Ordered typed state-media endpoints (decision v3).",
+          "items": {
+            "$ref": "#/$defs/DecisionMediaBinding"
+          },
+          "type": "array"
+        },
+        "prompt_template": {
+          "default": "",
+          "description": "Jinja context: state, instructions, type, options (key/description), variant.",
+          "type": "string"
+        },
+        "score": {
+          "$ref": "#/$defs/DecisionScore"
+        },
+        "score_confidence": {
+          "$ref": "#/$defs/DecisionConfidence"
+        },
+        "set": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DecisionSetSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Independently tokenized typed sets with a real label/attention workflow."
+        },
+        "spoken_instructions": {
+          "description": "Encoded audio endpoint for a spoken question (decision v3).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "variants": {
+          "$ref": "#/$defs/DecisionVariants"
+        },
+        "workflow": {
+          "description": "Explicit package-authored program selector, available to every decision version.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "max_options",
+        "variants",
+        "choice_confidence",
+        "score_confidence",
+        "score"
+      ],
+      "type": "object"
+    },
+    "DecisionVariants": {
+      "enum": [
+        "direct",
+        "reverse_average"
       ],
       "type": "string"
     },
@@ -1301,6 +2704,14 @@
         }
       ]
     },
+    "EncodedMediaKind": {
+      "description": "Declared encoded-media kind; no content or model-family guessing.",
+      "enum": [
+        "image",
+        "audio"
+      ],
+      "type": "string"
+    },
     "EquivalenceClass": {
       "description": "Correctness bound on substituting an equivalent component implementation.",
       "oneOf": [
@@ -1376,7 +2787,7 @@
       "type": "object"
     },
     "GenerationDefaults": {
-      "description": "Author-declared text-generation defaults (sampling and beam search).\n\nMirrors the `search` section of an onnxruntime-genai `genai_config.json`.\nEvery field is optional so only values the author declared are carried over.",
+      "description": "Author-declared text-generation defaults (sampling and beam search).\n\nEvery field is optional so only values the author declared are carried over.",
       "properties": {
         "diversity_penalty": {
           "description": "Diversity penalty for diverse beam groups.",
@@ -1596,6 +3007,56 @@
       },
       "type": "object"
     },
+    "InfillOrder": {
+      "enum": [
+        "psm",
+        "spm"
+      ],
+      "type": "string"
+    },
+    "InfillSpec": {
+      "additionalProperties": false,
+      "description": "Model-authored fill-in-the-middle wire facts; filenames are caller-owned labels.",
+      "properties": {
+        "additional_stop_tokens": {
+          "description": "Additional exact tokenizer spellings terminating FIM generation.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "extra_context_template": {
+          "description": "Bounded Jinja template over input_extra (ordered filename/text objects).\nNative `/infill` prepends its result before the FIM control envelope, including\nfor an empty list. Other FIM entrypoints apply only the control roles.\nNo filesystem lookup.",
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "middle_token": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "order": {
+          "$ref": "#/$defs/InfillOrder",
+          "default": "psm"
+        },
+        "prefix_token": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "suffix_token": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "prefix_token",
+        "middle_token",
+        "suffix_token"
+      ],
+      "type": "object"
+    },
     "KeySequenceLengthsSpec": {
       "description": "Explicit compatibility rules for attention key-sequence-length metadata.",
       "properties": {
@@ -1612,6 +3073,38 @@
         }
       },
       "type": "object"
+    },
+    "KeyedWeightFileSpec": {
+      "additionalProperties": false,
+      "description": "One immutable keyed container supplying external initializers of an ONNX\ngraph. Tensor geometry and element/packed representation come from the\ngraph and container; the runtime never casts, reshapes or guesses a mapping.",
+      "properties": {
+        "format": {
+          "$ref": "#/$defs/KeyedWeightFormat"
+        },
+        "path": {
+          "description": "Package-relative file path, resolved beneath the admitted package root.",
+          "type": "string"
+        },
+        "renames": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Container tensor key -> ONNX initializer name. Unmapped keys retain\ntheir names; the loader rejects ambiguous matches and unmatched renames.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "path",
+        "format"
+      ],
+      "type": "object"
+    },
+    "KeyedWeightFormat": {
+      "enum": [
+        "gguf",
+        "safetensors"
+      ],
+      "type": "string"
     },
     "LiteralValue": {
       "anyOf": [
@@ -1659,7 +3152,7 @@
           "description": "Projection activation dtype used by graph-native delta application."
         },
         "alpha": {
-          "description": "Optional alpha policy for artifacts binding this target.",
+          "description": "Optional exact finite nonzero alpha policy; negative values require v1.21.",
           "format": "double",
           "type": [
             "number",
@@ -1768,6 +3261,7 @@
       "additionalProperties": false,
       "properties": {
         "alpha": {
+          "description": "Optional exact finite nonzero slice alpha; negative values require v1.21.",
           "format": "double",
           "type": [
             "number",
@@ -2163,8 +3657,13 @@
           ],
           "description": "Legal tensor, pipeline, and expert sharding facts.\n\nThe caller and runtime choose degree, device mapping, and collective\nbackend. Portable metadata never standardizes a cross-runtime KV or\ncache wire format."
         },
+        "target_verification": {
+          "$ref": "#/$defs/TargetVerification",
+          "default": "sequential",
+          "description": "Complete target prefix-equivalence, never inferred from an absent RNG\npayload or model identity. Absence chooses actual sequential verification."
+        },
         "vocab_size": {
-          "description": "Vocabulary size (rows of the token-embedding / logits table).",
+          "description": "Output vocabulary width (rows of the logits projection).\nInput embedding capacity may be larger for input-only token IDs; it is\ndeclared by the actual graph, with the tokenizer inventory recorded in\npackage.tokenizer.vocab_size rather than forcing both tables to match.",
           "format": "uint",
           "minimum": 1,
           "type": [
@@ -2173,6 +3672,134 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "MtpConditioningInitialization": {
+      "description": "The workflow initializer materializes cold/reset backing. The first actual\nhead input after that event adopts the matching-position target hidden seed;\nlater aligned inputs consume the cell's real output, never a second feed.",
+      "enum": [
+        "target_hidden_on_cold_or_reset"
+      ],
+      "type": "string"
+    },
+    "MtpConditioningState": {
+      "additionalProperties": false,
+      "description": "One declared owner for an MTP conditioning port that is also recurrent.",
+      "properties": {
+        "initialization": {
+          "$ref": "#/$defs/MtpConditioningInitialization"
+        },
+        "state": {
+          "description": "The same workflow cell named by exactly one recurrent input binding.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "state",
+        "initialization"
+      ],
+      "type": "object"
+    },
+    "MtpHiddenStateLayout": {
+      "description": "Layout of the target activation consumed by an MTP head.",
+      "oneOf": [
+        {
+          "const": "bsh",
+          "description": "`[batch, sequence, hidden]`.",
+          "type": "string"
+        },
+        {
+          "const": "bshc",
+          "description": "`[batch, sequence, hc_mult, hidden]`.",
+          "type": "string"
+        }
+      ]
+    },
+    "MtpKernelStateLifetime": {
+      "description": "Declared lifetime of opaque MTP kernel state, separate from tensor recurrence.",
+      "oneOf": [
+        {
+          "const": "proposal_local",
+          "description": "Restore the declared initial kernel boundary on every proposal outcome.",
+          "type": "string"
+        },
+        {
+          "const": "accepted_prefix",
+          "description": "Keep only state aligned to the accepted prefix through an explicit participant.",
+          "type": "string"
+        },
+        {
+          "const": "session_retained",
+          "description": "Preserve the successful attempt stream across this logical session.",
+          "type": "string"
+        }
+      ]
+    },
+    "MtpProposalState": {
+      "description": "Whether MTP private state is reset or retained after a proposal.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Private tensors reset on every outcome. Without an explicit independent\nkernel lifetime, the entire head also resets on every outcome and cannot\nbecome a hidden transaction participant.",
+          "properties": {
+            "kind": {
+              "const": "proposal_local",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The head state is retained only through the accepted prefix. Every\nnamed cell must be a rollback participant.",
+          "properties": {
+            "conditioning": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MtpConditioningState"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Schema v1.24+. Required exactly when a recurrent cell owns target_hidden_input.\nIts explicit cold/reset event replaces the workflow literal seed;\naligned subsequent steps use this one cell's actual carried output."
+            },
+            "kind": {
+              "const": "accepted_prefix",
+              "type": "string"
+            },
+            "recurrent": {
+              "items": {
+                "$ref": "#/$defs/SpeculativeRecurrenceBinding"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "MtpSharedWeights": {
+      "additionalProperties": false,
+      "description": "Exact immutable weight sharing used by an MTP head.",
+      "properties": {
+        "embedding": {
+          "$ref": "#/$defs/SpeculativeInitializerRef"
+        },
+        "lm_head": {
+          "$ref": "#/$defs/SpeculativeInitializerRef"
+        }
+      },
+      "required": [
+        "embedding",
+        "lm_head"
+      ],
       "type": "object"
     },
     "OutputStage": {
@@ -2225,6 +3852,17 @@
           },
           "type": "array"
         },
+        "infill": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InfillSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Explicit fill-in-the-middle control roles and extra-context serialization."
+        },
         "tokenizer": {
           "anyOf": [
             {
@@ -2235,6 +3873,17 @@
             }
           ],
           "description": "Exact tokenizer and vocabulary facts."
+        },
+        "tool_protocol": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolProtocolDeclaration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Exact, versioned tool-call protocol used to render caller-owned tools\nand parse model-produced envelopes.  Absence means this package does\nnot support tool calls; it is intentionally not a boolean capability."
         }
       },
       "type": "object"
@@ -2254,6 +3903,13 @@
         }
       ]
     },
+    "PackedSpokenPolicy": {
+      "enum": [
+        "reject",
+        "independent"
+      ],
+      "type": "string"
+    },
     "PaddedDimension": {
       "additionalProperties": false,
       "description": "One padded dimension of a value and the companion that bounds it.\n\nThe dimension is named by its shape symbol rather than by an axis index. The\nsame extent sits at different positions in different values — `patches` is\naxis 1 of the pixel tensor and axis 0 of a pooled one — and an index would\nname whichever the author happened to be looking at.\n\nPadding is always appended: the real entries of a padded dimension form a\nprefix. That is what lets one integer per enclosing entry say everything a\nfull boolean mask would say, and it is a rule rather than a convention\nbecause left padding would shift every position-dependent computation and an\ninterior hole cannot be expressed by a length at all.",
@@ -2264,7 +3920,7 @@
           "type": "string"
         },
         "valid_lengths": {
-          "description": "Value giving how many leading entries of `dimension` are real, one entry\nper position of the axes outer to it.\n\nIt resolves in the namespace of the contract's owner: a sibling port for\na component port, a workflow value for a workflow input, output, or\nstate cell.",
+          "description": "Value giving how many leading entries of `dimension` are real, one entry\nper position of the axes outer to it.\n\nWhen those outer axes include the owning value's request axis, this\ncompanion declares the same request-aligned/request-expanded layout and\nfollows the same positional row plan. When the padded dimension is\noutside the request axis, the companion is genuinely broadcast and\ndeclares `shared`.\n\nIt resolves in the namespace of the contract's owner: a sibling port for\na component port, a workflow value for a workflow input, output, or\nstate cell.",
           "minLength": 1,
           "type": "string"
         }
@@ -2279,6 +3935,13 @@
       "additionalProperties": false,
       "description": "Executable package described by the universal typed workflow IR.",
       "properties": {
+        "additional_workflows": {
+          "additionalProperties": {
+            "$ref": "#/$defs/WorkflowSpec"
+          },
+          "description": "Additional programs resolve every Invoke against workflow.components.",
+          "type": "object"
+        },
         "workflow": {
           "$ref": "#/$defs/WorkflowSpec",
           "description": "Required component-centric SSA workflow."
@@ -2390,6 +4053,11 @@
           "type": "string"
         },
         {
+          "const": "logits_indices",
+          "description": "Query-relative rows requested before vocabulary projection.",
+          "type": "string"
+        },
+        {
           "const": "logits",
           "description": "Unnormalized next-token scores.",
           "type": "string"
@@ -2407,6 +4075,11 @@
         {
           "const": "audio_features",
           "description": "Encoded audio features consumed by a speech decoder.",
+          "type": "string"
+        },
+        {
+          "const": "image_features",
+          "description": "Prepared image features consumed by a multimodal decoder.",
           "type": "string"
         }
       ]
@@ -2565,6 +4238,204 @@
       ],
       "type": "object"
     },
+    "RealtimeInputs": {
+      "additionalProperties": false,
+      "properties": {
+        "audio": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "output_token_budget": {
+          "type": "string"
+        },
+        "token_mask": {
+          "description": "Optional bool vocabulary mask: empty means unconstrained; otherwise one\nadmission bit per tokenizer ID, consumed before native token selection.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tokens": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "output_token_budget",
+        "operation",
+        "audio",
+        "tokens"
+      ],
+      "type": "object"
+    },
+    "RealtimeMode": {
+      "enum": [
+        "realtime",
+        "transcription",
+        "duplex"
+      ],
+      "type": "string"
+    },
+    "RealtimeSelections": {
+      "description": "Explicit conditioning admission: absence defaults to no override, not an\ninferred list or unrestricted model support.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "unsupported",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "any",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "choices",
+              "type": "string"
+            },
+            "values": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "values"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RealtimeSpec": {
+      "additionalProperties": false,
+      "description": "A bounded native invocation advances one realtime session. Codec, temporal\nand acoustic state belongs to session-scoped workflow state, not transport.",
+      "properties": {
+        "default_mode": {
+          "$ref": "#/$defs/RealtimeMode"
+        },
+        "input_frame_samples": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "input_sample_rate_hz": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "inputs": {
+          "$ref": "#/$defs/RealtimeInputs"
+        },
+        "languages": {
+          "$ref": "#/$defs/RealtimeSelections",
+          "default": {
+            "kind": "unsupported"
+          }
+        },
+        "modes": {
+          "items": {
+            "$ref": "#/$defs/RealtimeMode"
+          },
+          "type": "array"
+        },
+        "output_sample_rate_hz": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "prompt_template": {
+          "default": "",
+          "description": "Jinja context: operation, text, call_id and the complete session settings.",
+          "type": "string"
+        },
+        "text_framing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RealtimeTextFraming"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Text framing required by a declared channel protocol. No text guessing."
+        },
+        "voices": {
+          "$ref": "#/$defs/RealtimeSelections",
+          "default": {
+            "kind": "unsupported"
+          }
+        }
+      },
+      "required": [
+        "default_mode",
+        "modes",
+        "input_sample_rate_hz",
+        "input_frame_samples",
+        "inputs"
+      ],
+      "type": "object"
+    },
+    "RealtimeTextFraming": {
+      "description": "Source of the assistant-channel prefix for native realtime text output.",
+      "oneOf": [
+        {
+          "const": "complete_document",
+          "description": "Every generated response contains its actual assistant opener.",
+          "type": "string"
+        },
+        {
+          "const": "response_prompt",
+          "description": "The exact rendered response_start prompt seeds the generated suffix.",
+          "type": "string"
+        }
+      ]
+    },
+    "RerankingSpec": {
+      "additionalProperties": false,
+      "description": "Model-authored query/document image positions. Each name references an\napplication-sourced uint8 vector; the workflow owns decoding and vision math.",
+      "properties": {
+        "document_images": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "query_images": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "RuntimeConfigurable": {
       "additionalProperties": false,
       "description": "Features whose concrete settings may be selected by the runtime.",
@@ -2627,6 +4498,46 @@
         {
           "const": "eos_token_lengths",
           "description": "Number of valid entries in each row of a padded EOS-id tensor.",
+          "type": "string"
+        },
+        {
+          "const": "num_frames",
+          "description": "Number of output video frames (1 for still image synthesis).",
+          "type": "string"
+        },
+        {
+          "const": "fps",
+          "description": "Target video frame rate in frames per second for temporal position encoding and audio alignment.",
+          "type": "string"
+        },
+        {
+          "const": "enable_audio",
+          "description": "Boolean toggle controlling whether optional joint audio synthesis and decoding run.",
+          "type": "string"
+        },
+        {
+          "const": "action_input",
+          "description": "Conditioning action trajectory tensor (e.g. `[batch, steps, action_dim]` or `[steps, action_dim]`).",
+          "type": "string"
+        },
+        {
+          "const": "action_domain_id",
+          "description": "Integer embodiment or action-space domain index for domain-aware action projections.",
+          "type": "string"
+        },
+        {
+          "const": "action_chunk_size",
+          "description": "Number of action transition steps to generate or condition on.",
+          "type": "string"
+        },
+        {
+          "const": "condition_frame_indices",
+          "description": "Integer latent-frame indices held clean as conditioning frames during video/world rollout.",
+          "type": "string"
+        },
+        {
+          "const": "video_media",
+          "description": "Encoded video clip or pre-decoded video frame sequence distinct from single-image `Media`.",
           "type": "string"
         },
         {
@@ -3034,14 +4945,61 @@
         }
       ]
     },
+    "SpeculativeAcceptedPath": {
+      "description": "The authority that produces the accepted candidate path.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "The registered speculative executor publishes the accepted path under a\nprotocol binding. It remains an explicit output of the contract.",
+          "properties": {
+            "binding": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "kind": {
+              "const": "runtime",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "binding"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A workflow component produces the accepted path.",
+          "properties": {
+            "kind": {
+              "const": "component",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/SpeculativeValueRef"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "SpeculativeContract": {
       "additionalProperties": false,
-      "description": "Portable compatibility facts for speculative decoding.\n\nProposal width, tree shape, scheduling, kernels, and whether speculation is\nenabled at all are runtime decisions.",
+      "description": "Portable compatibility facts for speculative decoding.\n\nThis is the only portable authority for a speculative step.  In particular,\na runtime must not supplement it from a HuggingFace sidecar, a filename, a\nmodel family, or an inferred graph convention. Proposal width, scheduling,\nbatching, kernels, and enablement remain runtime decisions.",
       "properties": {
         "distribution_preserving": {
           "default": false,
           "description": "Whether accepting proposals preserves the target's output distribution.\n\nA runtime may auto-enable speculation only when this is true; otherwise\nthe caller must opt in explicitly.",
           "type": "boolean"
+        },
+        "identity": {
+          "description": "Exact built-in contract identity. Unknown identities are not a\nbest-effort proposal format; they are an unsupported execution contract.",
+          "minLength": 1,
+          "type": "string"
         },
         "max_proposal_width": {
           "description": "Maximum number of proposed positions this package can undo.\n\nThis is a rollback bound, not a choice of proposal width: the runtime\npicks any K up to this bound. A validator rejects a package whose state\nor speculative effects cannot be undone this far.",
@@ -3053,7 +5011,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Proposer ports bound to target-owned values, by semantic role.",
+          "description": "Proposer input ports bound to target-owned values, by semantic role.\n\nThe keys are protocol roles and the values are declared proposer ports;\nneither side is recovered from a name or tensor shape at runtime.",
           "type": "object"
         },
         "proposal_execution": {
@@ -3085,9 +5043,9 @@
           "uniqueItems": true
         },
         "shared_weights": {
-          "description": "Target initializers the proposer borrows.",
+          "description": "Immutable target initializers the proposer borrows.\n\nThe component and initializer are both required. A bare string used to\nforce a loader to guess which target artifact owned an initializer.",
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/SpeculativeInitializerRef"
           },
           "type": "array",
           "uniqueItems": true
@@ -3097,16 +5055,75 @@
           "minLength": 1,
           "type": "string"
         },
+        "target_port_bindings": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Target ports bound for verification, by protocol role.\n\nThis is intentionally separate from [`Self::port_bindings`]: a target\nport and a proposer port may have the same spelling while carrying\nunrelated values.",
+          "type": "object"
+        },
+        "verification": {
+          "$ref": "#/$defs/SpeculativeVerification",
+          "description": "Exact values the verifier produces and the declared accepted-path\npublication binding. Sampling is legal only when `probabilities` is\npresent; this is not inferred from `distribution_preserving`."
+        },
+        "version": {
+          "description": "Exact identity version understood by the runtime.",
+          "minLength": 1,
+          "type": "string"
+        },
         "vocabulary": {
           "$ref": "#/$defs/SpeculativeVocabulary",
           "description": "How the proposer's vocabulary relates to the target's."
         }
       },
       "required": [
+        "identity",
+        "version",
         "proposer",
         "target",
         "vocabulary",
-        "max_proposal_width"
+        "max_proposal_width",
+        "verification"
+      ],
+      "type": "object"
+    },
+    "SpeculativeInitializerRef": {
+      "additionalProperties": false,
+      "description": "A component-owned immutable initializer used by a speculative proposer.",
+      "properties": {
+        "component": {
+          "description": "Component whose ONNX artifact owns the initializer.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "initializer": {
+          "description": "Exact ONNX initializer name.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "component",
+        "initializer"
+      ],
+      "type": "object"
+    },
+    "SpeculativeProbabilityOutputs": {
+      "additionalProperties": false,
+      "description": "Probability outputs needed for distribution-preserving sampling.",
+      "properties": {
+        "proposal": {
+          "$ref": "#/$defs/SpeculativeValueRef",
+          "description": "Per-candidate probabilities emitted by the proposer."
+        },
+        "target": {
+          "$ref": "#/$defs/SpeculativeValueRef",
+          "description": "Target probabilities for the corresponding candidate positions."
+        }
+      },
+      "required": [
+        "proposal",
+        "target"
       ],
       "type": "object"
     },
@@ -3124,6 +5141,67 @@
           },
           "required": [
             "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "One DFlash invocation predicts every masked position of a flat block in\nparallel from explicitly bound target hidden features.\n\nVersion 1 is the base DFlash architecture. Version 2 adds the DFlash 2\nselector and block-local convolution through [`DFlashStructure`];\nneither version is inferred from optional ports or tensor names.",
+          "properties": {
+            "accepted_prefix_state": {
+              "additionalProperties": {
+                "$ref": "#/$defs/DFlashStateCommit"
+              },
+              "description": "How every rollback participant commits exactly one accepted prefix.\n\nThe keys must equal the enclosing contract's `rollback_state`.\nSequence state is truncated on its declared state-group sequence\naxis. Fixed recurrent state selects an explicitly emitted\nper-prefix snapshot; a runtime never guesses from a port name.",
+              "type": "object"
+            },
+            "block": {
+              "$ref": "#/$defs/DFlashBlockLayout",
+              "description": "Anchor/masked-position layout and the proposer inputs carrying it."
+            },
+            "conditioning": {
+              "$ref": "#/$defs/DFlashConditioning",
+              "description": "Target hidden features and how they become one proposer input."
+            },
+            "draft_private_state": {
+              "description": "Mutable state cells owned only by the drafter.\n\nEvery cell is also present in the enclosing contract's\n`rollback_state`; the separate set distinguishes private draft\nstate from target state without creating another rollback authority.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "kind": {
+              "const": "dflash_flat_block",
+              "type": "string"
+            },
+            "outputs": {
+              "$ref": "#/$defs/DFlashOutputs",
+              "description": "Proposer and verifier outputs consumed by the generic runtime."
+            },
+            "shared_weights": {
+              "$ref": "#/$defs/DFlashSharedWeights",
+              "description": "Immutable target initializers reused by the proposer."
+            },
+            "structure": {
+              "$ref": "#/$defs/DFlashStructure",
+              "description": "Base DFlash or an exact versioned structural extension."
+            },
+            "version": {
+              "description": "Exact structural ABI version implemented by the reader.",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "version",
+            "conditioning",
+            "block",
+            "outputs",
+            "shared_weights",
+            "accepted_prefix_state",
+            "structure"
           ],
           "type": "object"
         },
@@ -3189,6 +5267,117 @@
             "logits_output"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A multi-token-prediction head conditioned on an explicitly named target\nhidden-state output. Its head inputs, outputs, shared weights, and\nprivate-state lifetime are all declared here; it is not selected by a\nmodel family or a legacy sidecar.",
+          "properties": {
+            "hc_mult": {
+              "default": 1,
+              "description": "Number of lanes in a `bshc` hidden state. The value is one for\n`bsh`; declaring it prevents a runtime from guessing a lane axis.",
+              "format": "uint",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "hidden_layout": {
+              "$ref": "#/$defs/MtpHiddenStateLayout",
+              "default": "bsh",
+              "description": "Shape of the target hidden state and MTP-head hidden-state input.\n`bsh` is `[batch, sequence, hidden]`; `bshc` additionally carries\n`hc_mult` before the feature axis."
+            },
+            "hidden_output": {
+              "description": "MTP-head output projected through the declared shared LM head.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "hidden_size": {
+              "description": "Feature width of the declared hidden-state binding.",
+              "format": "uint",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "kernel_state_lifetime": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MtpKernelStateLifetime"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional independent lifetime for the head's kernel execution state.\nOmission follows `state`: proposal-local kernels reset on every\noutcome; accepted-prefix kernels require accepted-prefix alignment."
+            },
+            "kind": {
+              "const": "mtp",
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/MtpProposalState",
+              "default": {
+                "kind": "proposal_local"
+              },
+              "description": "MTP private-state behavior between proposal blocks."
+            },
+            "state_output": {
+              "description": "Optional MTP-head replacement-state output.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "target_hidden": {
+              "$ref": "#/$defs/SpeculativeValueRef",
+              "description": "Target output that seeds the first MTP step of each proposal unless\na recurrent conditioning owner is explicitly declared. Such an owner\nadopts this seed only on its typed cold/reset event, then carries its\nactual aligned state output across proposal boundaries."
+            },
+            "target_hidden_input": {
+              "description": "MTP-head input receiving `target_hidden`.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "token_embedding_input": {
+              "description": "MTP-head input receiving the selected token embedding.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "weights": {
+              "$ref": "#/$defs/MtpSharedWeights",
+              "description": "The target embedding and LM-head initializers MTP shares. Their\ncomponent ownership is explicit so no loader searches artifacts."
+            }
+          },
+          "required": [
+            "kind",
+            "target_hidden",
+            "target_hidden_input",
+            "token_embedding_input",
+            "hidden_output",
+            "hidden_size",
+            "weights"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A generic branching candidate tree.\n\nThe tree shape is proposal data: a runtime may pick a width and schedule\nit, but it must receive the candidate ids and exactly one declared\ntopology representation from this proposer.",
+          "properties": {
+            "candidate_tokens": {
+              "description": "Proposer output carrying flattened candidate token IDs.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "kind": {
+              "const": "candidate_tree",
+              "type": "string"
+            },
+            "topology": {
+              "$ref": "#/$defs/CandidateTreeTopology",
+              "description": "Parent-pointer or ancestor-mask topology over `candidate_tokens`."
+            }
+          },
+          "required": [
+            "kind",
+            "candidate_tokens",
+            "topology"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -3237,6 +5426,36 @@
       "required": [
         "component",
         "output"
+      ],
+      "type": "object"
+    },
+    "SpeculativeVerification": {
+      "additionalProperties": false,
+      "description": "Explicit verifier outputs for a speculative proposal.",
+      "properties": {
+        "accepted_path": {
+          "$ref": "#/$defs/SpeculativeAcceptedPath",
+          "description": "Explicit accepted-path output binding.\n\nA runtime-owned acceptance implementation names a stable binding such as\n`accepted_prefix`; a graph-owned implementation names the component\noutput that provides it. Either way the binding is declared, rather than\nselected from an output name or emission order."
+        },
+        "probabilities": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpeculativeProbabilityOutputs"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Proposal and target probability outputs used for exact rejection\nsampling. Omission means this contract is greedy-only."
+        },
+        "target_output": {
+          "$ref": "#/$defs/SpeculativeValueRef",
+          "description": "Target output used by the declared acceptance rule."
+        }
+      },
+      "required": [
+        "target_output",
+        "accepted_path"
       ],
       "type": "object"
     },
@@ -3425,6 +5644,17 @@
           "default": {},
           "type": "object"
         },
+        "properties": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StateGroupProperties"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Typed algorithmic properties carried by this state group.\n\nMost state kinds need no additional properties. Compressed-attention\nstate must declare its compression cadence and record representation\nbecause neither is recoverable from tensor names or shapes."
+        },
         "reuse": {
           "$ref": "#/$defs/StateReuse",
           "default": {
@@ -3467,6 +5697,40 @@
       ],
       "type": "object"
     },
+    "StateGroupProperties": {
+      "description": "Algorithmic properties of a semantic state group.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Properties shared by the record and carry groups of one compressed-\nattention layer.",
+          "properties": {
+            "kind": {
+              "const": "compressed_attention",
+              "type": "string"
+            },
+            "ratio": {
+              "$ref": "#/$defs/CompressionRatio",
+              "description": "Number of source tokens accumulated per emitted record."
+            },
+            "record_format": {
+              "$ref": "#/$defs/CompressedRecordFormat",
+              "description": "Storage representation of the compressed-KV record stream."
+            },
+            "recurrence": {
+              "$ref": "#/$defs/CompressionRecurrence",
+              "default": "standard",
+              "description": "Recurrence discipline used by the compressor."
+            }
+          },
+          "required": [
+            "kind",
+            "ratio",
+            "record_format"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "StateKind": {
       "description": "Semantic kind of a model state group.",
       "oneOf": [
@@ -3486,8 +5750,13 @@
           "type": "string"
         },
         {
+          "const": "compressed_attention",
+          "description": "Block-compressed causal attention records and their fixed compressor\ncarries.",
+          "type": "string"
+        },
+        {
           "const": "recurrent",
-          "description": "Fixed-size recurrent or state-space carry.",
+          "description": "Recurrent/state-space carry, invariant or explicitly bounded in shape.",
           "type": "string"
         },
         {
@@ -3597,6 +5866,26 @@
           "const": "combined",
           "description": "A single buffer holding keys and values together.",
           "type": "string"
+        },
+        {
+          "const": "compressed_kv",
+          "description": "Compressed KV records emitted at the declared compression cadence.",
+          "type": "string"
+        },
+        {
+          "const": "compression_carry",
+          "description": "Fixed-size compressor carry replaced after every step.",
+          "type": "string"
+        },
+        {
+          "const": "index_key",
+          "description": "Learned index-key records used by query-selective compressed attention.",
+          "type": "string"
+        },
+        {
+          "const": "index_carry",
+          "description": "Fixed-size learned-index compressor carry.",
+          "type": "string"
         }
       ]
     },
@@ -3670,7 +5959,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Each step replaces the complete fixed-size state tensor.\n\nThis is the common discipline for recurrent accumulators, state-space\ncarries, and causal-convolution history. The algorithm does not need a\ndistinct state kind: separate groups already declare each tensor's\nshape, ports, lifetime, and rollback behavior.",
+          "description": "Each step replaces the complete state tensor. Its recurrence is either\ninvariant or explicitly bounded (schema 1.26+); it is not prefix-sliceable.\n\nThis is the common discipline for recurrent accumulators, state-space\ncarries, and causal-convolution history. The algorithm does not need a\ndistinct state kind: separate groups already declare each tensor's\nshape, ports, lifetime, and rollback behavior.",
           "properties": {
             "kind": {
               "const": "replace",
@@ -3725,10 +6014,36 @@
         }
       ]
     },
+    "TargetVerification": {
+      "description": "Proof supplied by a package author for target verification. A graph with\nno portable node state is not thereby prefix-equivalent: a stateless\noperator can still mix future sequence positions into an earlier row.",
+      "oneOf": [
+        {
+          "const": "sequential",
+          "description": "Execute each next input only after selecting its preceding real token.",
+          "type": "string"
+        },
+        {
+          "const": "prefix_equivalent",
+          "description": "Batched rows and their committed prefix state are equivalent to the\nsame successive one-token calls with identical starting state/inputs.\nA runtime may retain the sequential path when a participant cannot\nproject a rejected verification window to the accepted prefix.",
+          "type": "string"
+        }
+      ]
+    },
     "TaskProfile": {
       "additionalProperties": false,
       "description": "One executable task profile that shares the package's common facts.\n\nGenerative and non-generative tasks live in one document. Each profile\ncarries its own version and a requirement class so a strict reader can skip\nan optional profile it does not understand while still rejecting unknown\ncore fields.",
       "properties": {
+        "decision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DecisionSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Explicit non-generative decision prompting and answer interpretation."
+        },
         "decoding": {
           "anyOf": [
             {
@@ -3768,10 +6083,32 @@
           ],
           "description": "Pooling applied to a sequence-valued output, when the task needs it."
         },
+        "realtime": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RealtimeSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Session-scoped audio/text quantum ABI for realtime transports."
+        },
         "requirement": {
           "$ref": "#/$defs/ProfileRequirement",
           "default": "required",
           "description": "Whether a reader that does not understand this profile may skip it."
+        },
+        "reranking": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RerankingSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Ordered encoded-image endpoints for the reranking v2 task ABI."
         },
         "version": {
           "description": "Version of this profile's own contract.",
@@ -3807,24 +6144,17 @@
           },
           "type": "array"
         },
-        "rank": {
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
         "shape": {
+          "description": "Complete tensor shape. Its length is the tensor rank.",
           "items": {
             "$ref": "#/$defs/TensorDimension"
           },
-          "type": [
-            "array",
-            "null"
-          ]
+          "type": "array"
         }
       },
       "required": [
         "dtype",
-        "rank"
+        "shape"
       ],
       "type": "object"
     },
@@ -3884,12 +6214,12 @@
           "type": "integer"
         },
         {
-          "description": "A runtime shape symbol.",
+          "description": "A non-empty runtime shape symbol. `Any` means one independently\nunconstrained occurrence.",
           "minLength": 1,
           "type": "string"
         }
       ],
-      "description": "One fixed or runtime-resolved tensor-shape dimension."
+      "description": "One fixed, symbolic, or unconstrained tensor-shape dimension."
     },
     "TensorShardFacts": {
       "additionalProperties": false,
@@ -4016,6 +6346,15 @@
           },
           "type": "array"
         },
+        "eot_token_id": {
+          "description": "Preferred end-of-turn token (schema v1.9+); must belong to eos_token_id.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "image_token_id": {
           "description": "Prompt placeholder replaced by image features.",
           "format": "uint32",
@@ -4068,8 +6407,12 @@
       "additionalProperties": false,
       "description": "One package-relative tokenizer artifact.",
       "properties": {
+        "format": {
+          "$ref": "#/$defs/TokenizerArtifactFormat",
+          "description": "Explicit representation; a filename never selects a tokenizer parser."
+        },
         "location": {
-          "description": "Package-relative path of the artifact.",
+          "description": "Package-relative path of the artifact or containing GGUF file.",
           "minLength": 1,
           "type": "string"
         }
@@ -4078,6 +6421,26 @@
         "location"
       ],
       "type": "object"
+    },
+    "TokenizerArtifactFormat": {
+      "description": "Representation of a package tokenizer asset.\n\nContainer representations require an explicit format. Raw GGML vocabularies\nuse their declared algorithm/profile metadata without model-name guessing.",
+      "oneOf": [
+        {
+          "const": "hugging_face_json",
+          "description": "A standalone Hugging Face tokenizer JSON document.",
+          "type": "string"
+        },
+        {
+          "const": "gguf_hugging_face_json",
+          "description": "The string value of `tokenizer.huggingface.json` in a GGUF container.",
+          "type": "string"
+        },
+        {
+          "const": "gguf_vocabulary",
+          "description": "GGML vocabulary, merges and declared tokenizer profile in a GGUF container.",
+          "type": "string"
+        }
+      ]
     },
     "TokenizerFacts": {
       "additionalProperties": false,
@@ -4127,6 +6490,27 @@
       },
       "type": "object"
     },
+    "ToolProtocolDeclaration": {
+      "additionalProperties": false,
+      "description": "A portable tool-call protocol identity.  Implementations select only this\nexact pair and never infer a protocol from a model name or emitted text.",
+      "properties": {
+        "identity": {
+          "description": "Stable protocol identity, independent of model family or runtime.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "version": {
+          "description": "Exact protocol version, including its envelope and streaming semantics.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "identity",
+        "version"
+      ],
+      "type": "object"
+    },
     "VisionOutputBinding": {
       "description": "One named tensor output produced by a pixel preprocessing program.\n\nThe output binds a processor-local value to a typed workflow SSA name.\nNeither the name nor the content role is inferred from a model identity.",
       "properties": {
@@ -4150,7 +6534,7 @@
           "description": "Declared output dtype. Always explicit; never inferred from the model."
         },
         "name": {
-          "description": "Workflow SSA value produced by the preprocessing adapter invocation.",
+          "description": "Output name: a workflow SSA value under preprocessing ABI v1, or a\ncomponent-local output port under image-preprocess ABI v2. The latter\nallows repeated invocations to bind independent workflow SSA values.",
           "examples": [
             "image.pixel_values"
           ],
@@ -4227,7 +6611,7 @@
       "description": "Generic pixel preprocessing program: an ordered transform pipeline plus the\nnamed workflow SSA tensor outputs it emits.\n\nThe program is expressed entirely as parameterized, architecture-neutral\ndata. Transform operations are generic (decode, resize, rescale, normalize,\ntile, patchify, pad, and for clips sample_frames and pad_frames). In workflow\nmetadata, outputs are materialized by a manifest-pinned preprocessing adapter\ninvocation and bind processor-local values to typed SSA names. A package may\nname an output `pixel_position_ids`, `image_grid_thw`, `video_grid_thw`, or\nanything else without introducing runtime model-family dispatch.\n\nOne program type covers stills and clips, the way one audio program covers\nevery audio family: a frame is an image, so a video program declares the\nsame spatial work plus the temporal operations that select and pad frames.",
       "properties": {
         "outputs": {
-          "description": "Named tensor outputs the program emits, each bound to a workflow SSA value.",
+          "description": "Named tensor outputs; the adapter ABI selects workflow values or component-local ports.",
           "items": {
             "$ref": "#/$defs/VisionOutputBinding"
           },
@@ -4235,6 +6619,7 @@
           "type": "array"
         },
         "transforms": {
+          "default": [],
           "description": "Ordered list of generic transform operations applied to decoded pixels.",
           "items": {
             "$ref": "#/$defs/VisionTransform"
@@ -4487,6 +6872,21 @@
           "minimum": 1,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "resize_pad_rgb": {
+          "description": "RGB uint8 canvas fill for an aspect-preserving padded resize.\nAbsent uses black; unrelated transforms must not declare this field.",
+          "items": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": [
+            "array",
             "null"
           ]
         },
@@ -4760,7 +7160,9 @@
       "enum": [
         "replace",
         "append",
-        "event"
+        "event",
+        "retract",
+        "finalize"
       ],
       "type": "string"
     },
@@ -4907,14 +7309,6 @@
           },
           "default": {},
           "type": "object"
-        },
-        "capabilities": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array",
-          "uniqueItems": true
         }
       },
       "type": "object"
@@ -4924,6 +7318,13 @@
       "properties": {
         "contract": {
           "$ref": "#/$defs/TensorContract"
+        },
+        "family": {
+          "$ref": "#/$defs/WorkflowOutputFamily",
+          "default": {
+            "kind": "materialized"
+          },
+          "description": "The sole publication family for this output boundary.\n\nThe default preserves documents authored before output protocols were\nintroduced. New schema-versioned documents must state this field; see\nthe parser's version gate."
         },
         "media": {
           "anyOf": [
@@ -4960,6 +7361,59 @@
       ],
       "type": "object"
     },
+    "WorkflowOutputFamily": {
+      "description": "Publication semantics selected once for a workflow output.\n\nThis classification describes workflow semantics only. Adapters render the\nresulting publications separately and cannot change an allowed operation.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "One value, replaced or grown along a declared axis.",
+          "properties": {
+            "kind": {
+              "const": "materialized",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Ordered, discrete typed occurrences.",
+          "properties": {
+            "kind": {
+              "const": "events",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A stream of typed, transaction-addressable revisions.",
+          "properties": {
+            "kind": {
+              "const": "revisions",
+              "type": "string"
+            },
+            "version": {
+              "description": "Exact revision-envelope protocol version.",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "version"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "WorkflowOutputRole": {
       "oneOf": [
         {
@@ -4976,6 +7430,26 @@
         {
           "const": "video",
           "description": "A frame sequence. Distinct from `Image` because a consumer has to know\nthe value carries a temporal axis and may be published incrementally.",
+          "type": "string"
+        },
+        {
+          "const": "action",
+          "description": "Numeric action trajectory chunk predicted by a policy or inverse-dynamics workflow.",
+          "type": "string"
+        }
+      ]
+    },
+    "WorkflowPublicationMode": {
+      "description": "Publication visibility selected for every output in a workflow turn.\n\n`provisional_revisions` is deliberately not a generic streaming switch.\nIt is valid only when every declared output uses the versioned revision\nfamily, allowing a consumer to reconcile one transaction atomically.",
+      "oneOf": [
+        {
+          "const": "commit_only",
+          "description": "Outputs become externally observable only after the turn commits.",
+          "type": "string"
+        },
+        {
+          "const": "provisional_revisions",
+          "description": "Revision envelopes may be published before commit and are reconciled by\nthe transaction's commit or abort-to-baseline outcome.",
           "type": "string"
         }
       ]
@@ -5015,6 +7489,10 @@
           "default": {},
           "type": "object"
         },
+        "publication_mode": {
+          "$ref": "#/$defs/WorkflowPublicationMode",
+          "description": "Visibility of output publications while an admitted turn is still open.\n\nThis is one workflow-wide transaction decision, rather than a property\nof an individual emit: one turn has one commit or abort outcome that\nreconciles every output stream together."
+        },
         "serving": {
           "anyOf": [
             {
@@ -5037,6 +7515,11 @@
             "$ref": "#/$defs/WorkflowStep"
           },
           "type": "array"
+        },
+        "storage_policy": {
+          "$ref": "#/$defs/WorkflowStoragePolicy",
+          "default": "reusable",
+          "description": "Explicit storage lifetime required by private tensor-only invocations."
         }
       },
       "required": [
@@ -5292,6 +7775,14 @@
             "output": {
               "type": "string"
             },
+            "stream": {
+              "description": "Logical stream within the declared output. Omission selects the\noutput's default stream; it never selects an adapter.",
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "valid_length": {
               "type": [
                 "string",
@@ -5299,6 +7790,7 @@
               ]
             },
             "value": {
+              "description": "SSA value published by a value-carrying operation. `retract` and\n`finalize` carry no value, so this is absent for those operations.",
               "type": "string"
             },
             "when": {
@@ -5310,11 +7802,26 @@
           },
           "required": [
             "kind",
-            "value",
             "output",
             "mode"
           ],
           "type": "object"
+        }
+      ]
+    },
+    "WorkflowStoragePolicy": {
+      "description": "Storage capability selected independently of the task/model identity.",
+      "oneOf": [
+        {
+          "enum": [
+            "reusable"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "private_host",
+          "description": "Synchronous Host-only tensor workspace with original-owner restoration.",
+          "type": "string"
         }
       ]
     }
@@ -5362,6 +7869,16 @@
       ],
       "description": "Authoritative generation defaults and the structural override surface."
     },
+    "graph_weights": {
+      "additionalProperties": {
+        "items": {
+          "$ref": "#/$defs/KeyedWeightFileSpec"
+        },
+        "type": "array"
+      },
+      "description": "Keyed GGUF/SafeTensors containers for each package-relative ONNX graph.\nThe graph remains the source of executable semantics and tensor geometry.",
+      "type": "object"
+    },
     "hardware_requirements": {
       "anyOf": [
         {
@@ -5382,7 +7899,7 @@
           "type": "null"
         }
       ],
-      "description": "Build-time model properties and runtime-configurable capabilities."
+      "description": "Build-time model properties and runtime-configurable facts."
     },
     "package": {
       "anyOf": [
@@ -5435,23 +7952,8 @@
       ],
       "description": "Model weight quantization intent, independent of the packed representation."
     },
-    "required_capabilities": {
-      "default": [],
-      "description": "Capability identifiers that a runtime MUST support or refuse to load the model.",
-      "examples": [
-        [
-          "kv_cache",
-          "grouped_query_attention"
-        ]
-      ],
-      "items": {
-        "minLength": 1,
-        "type": "string"
-      },
-      "type": "array"
-    },
     "schema_version": {
-      "description": "Schema version of this inference-metadata document, e.g. `\"v1.1\"`.\n\nCanonically `\"v<major>.<minor>\"`, matching the `v1` that every writer in\nthis repository already stamps. Absence means the initial `v1.0`\ncontract, as do the spellings `\"v1\"`, `\"1\"`, `\"1.0\"` and `\"v1.0\"` that\npredate a canonical form; readers normalize before comparing, so all of\nthem keep loading and `\"1.1\"` is an accepted synonym for `\"v1.1\"`. A\ndocument that uses nothing new keeps stamping what it already stamped —\nrewriting an existing spelling would change the package's semantic\nidentity to say something no reader distinguishes. Bump the major only\nfor breaking schema changes, and the minor whenever a document may carry\na field an older reader would not know.\n\nAn additive field keeps the same major version, but note what that does\nand does not buy: the v1 surface is closed — every structure here denies\nunknown fields — so a reader built before a field was added rejects a\ndocument that uses it rather than ignoring it. Compatibility with older\nreaders therefore comes from a new field being *absent by default*, not\nfrom tolerance of unknown keys. A producer that emits one is declaring\nthat the package needs a reader which understands it, and a package that\ndoes not emit it keeps loading everywhere it loaded before.\n\nThat is a statement about *additive* fields, and it is not a promise that\nthis schema never reshapes one it already had. It does, while it is\npre-release: `token_packed` moved its `offsets` and `owner` into a\n`levels` chain in v1.1, and a document written against the flat spelling\ndoes not load at any version. A version says which fields a reader must\nunderstand; it is not a compatibility guarantee spanning a reshape, and\nnothing here silently reads an old spelling as a new one. See\n`reject_flat_token_packed`.",
+      "description": "Schema version of this inference-metadata document, e.g. `\"v1.1\"`.\n\nCanonically `\"v<major>.<minor>\"`, matching the `v1` that every writer in\nthis repository already stamps. Absence means the initial `v1.0`\ncontract, as do the spellings `\"v1\"`, `\"1\"`, `\"1.0\"` and `\"v1.0\"` that\npredate a canonical form; readers normalize before comparing, so all of\nthem keep loading and `\"1.1\"` is an accepted synonym for `\"v1.1\"`. A\ndocument that uses nothing new keeps stamping what it already stamped —\nrewriting an existing spelling would change the package's semantic\nidentity to say something no reader distinguishes. Bump the major only\nfor breaking schema changes, and the minor whenever a document may carry\na field an older reader would not know.\n\nAn additive field keeps the same major version, but note what that does\nand does not buy: the v1 surface is closed — every structure here denies\nunknown fields — so a reader built before a field was added rejects a\ndocument that uses it rather than ignoring it. Compatibility with older\nreaders therefore comes from a new field being *absent by default*, not\nfrom tolerance of unknown keys. A producer that emits one is declaring\nthat the package needs a reader which understands it, and a package that\ndoes not emit it keeps loading everywhere it loaded before.\n\nThat is a statement about *additive* fields, and it is not a promise that\nthis schema never reshapes one it already had. It does, while it is\npre-release: `token_packed` moved its `offsets` and `owner` into a\n`levels` chain in v1.1, and a document written against the flat spelling\ndoes not load at any version. A version says which fields a reader must\nunderstand; it is not a compatibility guarantee spanning a reshape, and\nnothing here silently reads an old spelling as a new one. See\n`reject_flat_token_packed`.\n\nA component using `onnx-genai.token-context@1` declares at least\n`v1.4`: the component-contract fields predate that version, so only the\nversion gate prevents a v1.3 reader from accepting the document while\nsilently ignoring the token-identity semantics.\n\nA DFlash flat-block proposal declares at least `v1.6`, so a v1.5 reader\nrefuses before ignoring its target-hidden provenance, probability, and\naccepted-prefix state fields.",
       "type": [
         "string",
         "null"

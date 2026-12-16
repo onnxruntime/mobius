@@ -24,7 +24,11 @@ from safetensors import safe_open
 
 from mobius._model_package import ModelPackage
 from mobius._optimizations import fold_initializers_after_weights
-from mobius.integrations._weight_loading import _resolve_shard_paths, _shard_key_index
+from mobius.integrations._weight_loading import (
+    _reject_packed_float_expert,
+    _resolve_shard_paths,
+    _shard_key_index,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -917,6 +921,7 @@ def stream_compressed_tensors_to_package(
                 raise CompressedTensorsError(
                     f"{module_name!r} resolves to FP8 but stores weight_packed."
                 )
+        _reject_packed_float_expert(root_key)
         layouts[module_name] = (group, logical_shape, root_key)
 
     for key, (_path, _shape, dtype) in key_index.items():

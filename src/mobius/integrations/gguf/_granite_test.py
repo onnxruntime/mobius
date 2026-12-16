@@ -501,6 +501,7 @@ def test_granite_tensor_names_close_for_dense_moe_and_fused_qkv() -> None:
 
 @pytest.mark.parametrize(("moe", "fused_qkv"), [(False, False), (True, True)])
 @pytest.mark.parametrize("quantized", [False, True])
+@pytest.mark.opset29
 def test_granite_tiny_gguf_builds_complete_graph(
     tmp_path: Path,
     moe: bool,
@@ -519,10 +520,17 @@ def test_granite_tiny_gguf_builds_complete_graph(
         quantized=quantized,
     )
     if quantized and moe and fused_qkv:
-        with pytest.raises(ValueError, match="MOBIUS_EXPERIMENTAL_OPSET29"):
+        from mobius._moe_policy import SparseMoEExportError
+
+        with pytest.raises(SparseMoEExportError, match="no native packed QMoE binding"):
             build_from_gguf(path, keep_quantized=True)
         return
-    package = build_from_gguf(path, keep_quantized=quantized)
+    if moe:
+        from mobius.integrations.gguf._builder_core_test import _build_grouped_gguf
+
+        package = _build_grouped_gguf(path)
+    else:
+        package = build_from_gguf(path, keep_quantized=quantized)
     model = package["model"]
     names = set(model.graph.initializers)
 
@@ -541,6 +549,7 @@ def test_granite_tiny_gguf_builds_complete_graph(
 
 
 @pytest.mark.parametrize("moe", [False, True])
+@pytest.mark.opset29
 def test_granite_no_rope_gguf_builds_complete_graph(tmp_path: Path, moe: bool) -> None:
     from mobius.integrations.gguf import build_from_gguf
 
@@ -552,5 +561,10 @@ def test_granite_no_rope_gguf_builds_complete_graph(tmp_path: Path, moe: bool) -
         quantized=False,
         no_rope=True,
     )
-    package = build_from_gguf(path, keep_quantized=False)
+    if moe:
+        from mobius.integrations.gguf._builder_core_test import _build_grouped_gguf
+
+        package = _build_grouped_gguf(path)
+    else:
+        package = build_from_gguf(path, keep_quantized=False)
     assert "model" in package

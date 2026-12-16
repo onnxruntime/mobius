@@ -18,6 +18,7 @@ import dataclasses
 from pathlib import Path
 
 import numpy as np
+import onnx
 import onnx_ir as ir
 import pytest
 import torch
@@ -25,6 +26,7 @@ from onnx_ir import tensor_adapters
 
 from mobius._component_quantization import configure_component_quantization
 from mobius._configs import QuantizationConfig, QuantizationOverride, VisionConfig
+from mobius._flags import override_flags
 from mobius._model_package import ModelPackage
 from mobius._testing import make_config
 from mobius.components import QuantizedEmbedding, QuantizedLinear
@@ -82,10 +84,12 @@ def _text_config(
 
 
 def _affine_tied_quantization() -> QuantizationConfig:
+    # Keep the head/embedding affine layout and qualify routed experts as INT4 QMoE.
     return QuantizationConfig(
         bits=4,
         group_size=_BLK,
-        quant_method="gguf",
+        quant_method="olive",
+        quantize_moe=True,
         sym=False,
         quantize_embeddings=True,
         quantize_lm_head=True,
@@ -103,6 +107,7 @@ def _fill_zero_weights(model: ir.Model) -> None:
 
 
 class TestQwen35TiedHeadRebinding:
+    @pytest.mark.opset29
     @pytest.mark.parametrize(
         "model_class",
         [Qwen35CausalLMModel, Qwen35MoECausalLMModel],
@@ -110,12 +115,22 @@ class TestQwen35TiedHeadRebinding:
     def test_float_tied_head_rebinds_to_replacement_embedding(self, model_class):
         from mobius._builder import build_from_module
 
+        if model_class is Qwen35MoECausalLMModel and not onnx.defs.has("GroupedMatMul", 29):
+            pytest.skip("Floating MoE export requires GroupedMatMul-29 schemas.")
         config = _text_config(None, tie_word_embeddings=True)
         module = model_class(config)
 
         assert module.lm_head.weight is module.model.embed_tokens.weight
 
-        model = build_from_module(module, config, task=module.default_task)["model"]
+        with override_flags(experimental_opset29=True):
+            model = build_from_module(
+                module,
+                config,
+                task=module.default_task,
+                execution_provider=(
+                    "onnx-standard" if model_class is Qwen35MoECausalLMModel else "default"
+                ),
+            )["model"]
         assert "model.embed_tokens.weight" in model.graph.initializers
         assert not any(name.startswith("lm_head.") for name in model.graph.initializers)
 
@@ -794,9 +809,21 @@ class TestQwen35MoEVL3ModelQMoEExport:
             raise AssertionError("expected NotImplementedError for GPTQ VL-MoE export")
 
     def test_quantized_embeddings_or_lm_head_raise_clear_error(self):
-        for flag, key in (
-            ("quantize_embeddings", "model.language_model.embed_tokens.weight_qweight"),
-            ("quantize_lm_head", "lm_head.weight_qweight"),
+        # The embedding table and the LM head are guarded independently, so
+        # each error names only the parameter it rejected.
+        for flag, key, expected, owner in (
+            (
+                "quantize_embeddings",
+                "model.language_model.embed_tokens.weight_qweight",
+                "Quantized embeddings are not yet supported",
+                "decoder.model.embed_tokens",
+            ),
+            (
+                "quantize_lm_head",
+                "lm_head.weight_qweight",
+                "Quantized LM heads are not yet supported",
+                "decoder.lm_head",
+            ),
         ):
             config = _moe_vl_config(
                 QuantizationConfig(
@@ -815,8 +842,8 @@ class TestQwen35MoEVL3ModelQMoEExport:
             try:
                 model.preprocess_weights(packed_weight)
             except NotImplementedError as error:
-                assert "Quantized embeddings and LM heads are not yet supported" in str(error)
-                assert "decoder.model.embed_tokens" in str(error)
+                assert expected in str(error)
+                assert owner in str(error)
             else:
                 raise AssertionError(
                     f"expected NotImplementedError when {flag}=True for VL-MoE export"
@@ -873,7 +900,11 @@ class TestQwen35VL3ModelQuantization:
         assert tuple(result[target].shape) == expected_shape
 
     def test_quantized_embeddings_or_lm_head_raise(self):
-        for flag in ("quantize_embeddings", "quantize_lm_head"):
+        # Guarded independently, so each error names only what it rejected.
+        for flag, expected in (
+            ("quantize_embeddings", "Quantized embeddings are not yet supported"),
+            ("quantize_lm_head", "Quantized LM heads are not yet supported"),
+        ):
             config = _moe_vl_config(
                 QuantizationConfig(
                     bits=4,
@@ -888,7 +919,7 @@ class TestQwen35VL3ModelQuantization:
             try:
                 model.preprocess_weights({})
             except NotImplementedError as error:
-                assert "Quantized embeddings and LM heads" in str(error)
+                assert expected in str(error)
             else:
                 raise AssertionError(
                     f"expected NotImplementedError when {flag}=True for dense VL export"

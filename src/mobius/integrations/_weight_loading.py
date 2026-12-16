@@ -45,6 +45,7 @@ from huggingface_hub.utils import EntryNotFoundError
 from onnx_ir import tensor_adapters
 from safetensors import safe_open
 
+from mobius._moe_policy import unsupported_moe
 from mobius._optimizations import fold_initializers_after_weights
 from mobius._weight_utils import WeightTransform
 
@@ -174,6 +175,13 @@ def _assign_weight(
     * **Deferred transform** — runs on access or serialization without caching,
       preserves the source shape, and precedes the target dtype conversion.
     """
+    onnx_dtype = initializer.dtype
+    assert onnx_dtype is not None
+    target_dtype = tensor_adapters.to_torch_dtype(onnx_dtype)
+    full_precision_dtypes = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    if target_dtype in full_precision_dtypes and tensor.dtype not in full_precision_dtypes:
+        _reject_packed_float_expert(name)
+
     # Raise on shape mismatch (initializers always have concrete int dims).
     init_shape = initializer.shape
     if init_shape is not None:
@@ -184,10 +192,7 @@ def _assign_weight(
                 f"Weight shape mismatch for '{name}': model expects {expected}, got {actual}"
             )
 
-    onnx_dtype = initializer.dtype
-    assert onnx_dtype is not None
     assert initializer.shape is not None
-    target_dtype = tensor_adapters.to_torch_dtype(onnx_dtype)
 
     ir_tensor: ir.TensorProtocol
     if transform is not None or tensor.dtype != target_dtype:
@@ -438,6 +443,19 @@ def _dequantize_fp8_tensor(
     return dequantized
 
 
+def _reject_packed_float_expert(name: str) -> None:
+    if (
+        ".experts." in name
+        or ".chunk_experts." in name
+        or (".block_sparse_moe." in name and name.endswith("_linear.weight"))
+        or ".ffn_gate_exps." in name
+        or ".ffn_gate_up_exps." in name
+        or ".ffn_up_exps." in name
+        or ".ffn_down_exps." in name
+    ):
+        raise unsupported_moe(f"Checkpoint expert weight {name!r} requires packed decoding.")
+
+
 def _dequantize_fp8_weights(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     """Dequantize FP8 weights and return a new dict with float tensors.
 
@@ -469,6 +487,8 @@ def _dequantize_fp8_weights(state_dict: dict[str, torch.Tensor]) -> dict[str, to
     result = dict(state_dict)
 
     logger.info("Dequantizing %d FP8 weights", len(fp8_keys))
+    for key in fp8_keys:
+        _reject_packed_float_expert(key)
     for key in fp8_keys:
         # Derive scale key from weight key using suffix replacement to avoid
         # replacing '.weight' substrings that appear in the middle of the key
@@ -847,7 +867,7 @@ def _assign_lazy_expert_bank(
     key_index: Mapping[str, tuple[str, list[int], str]],
     target_name: str,
 ) -> None:
-    """Pack independently scaled expert matrices into one dense rank-3 bank."""
+    """Stack floating-point expert matrices into one rank-3 weight bank."""
     onnx_dtype = initializer.dtype
     assert onnx_dtype is not None
     assert initializer.shape is not None
@@ -930,6 +950,8 @@ def stream_preprocessed_safetensors_to_model(
         if source.source_name not in key_index:
             raise ValueError(f"Streaming source '{source.source_name}' does not exist")
         _source_path, source_shape, source_dtype = key_index[source.source_name]
+        if source_dtype.startswith(("F8", "F4")):
+            _reject_packed_float_expert(source.source_name)
         if source.mode in {"fp8_block_128", "fp8_scalar"}:
             if source_dtype not in {"F8_E4M3", "F8_E5M2"}:
                 raise ValueError(
@@ -1066,6 +1088,14 @@ def stream_preprocessed_safetensors_to_model(
             for expert_index, projections in enumerate(source.experts):
                 rows = 0
                 for projection in projections:
+                    storage = key_index.get(projection.source_name, ("", [], ""))[2]
+                    if storage and (
+                        projection.mode != "direct"
+                        or storage not in {"F32", "F16", "BF16", "F64"}
+                    ):
+                        raise unsupported_moe(
+                            f"Checkpoint expert weight {projection.source_name!r} requires packed decoding."
+                        )
                     source_shape, source_bytes, scale_bytes = validate_source(projection)
                     if len(source_shape) != 2 or source_shape[1] != expected_shape[2]:
                         raise ValueError(
@@ -1623,6 +1653,7 @@ def stream_qdq_safetensors_to_model(
     largest_ple_runtime_working_set_bytes = 0
 
     def record_qdq_source(source: StreamingWeightSource, target_label: str) -> None:
+        _reject_packed_float_expert(source.source_name)
         prior = code_to_target.get(source.source_name)
         if prior is not None:
             raise ValueError(
@@ -1698,6 +1729,8 @@ def stream_qdq_safetensors_to_model(
                     f"QDQ target '{target_name}' is missing source '{source.source_name}'"
                 )
             _path, source_shape, _dtype = located
+            if _dtype.startswith(("F8", "F4")):
+                _reject_packed_float_expert(source.source_name)
             if source_shape != target_shape:
                 raise ValueError(
                     f"QDQ source '{source.source_name}' has logical shape "
@@ -1748,10 +1781,17 @@ def stream_qdq_safetensors_to_model(
                     f"{expert_index} has no source projections"
                 )
             rows = 0
-            for projection_index, projection in enumerate(projections):
-                label = f"{target_name}[{expert_index}][{projection_index}]"
-                record_qdq_source(projection, label)
-                _path, projection_shape, _dtype = key_index[projection.source_name]
+            for projection in projections:
+                located = key_index.get(projection.source_name)
+                if located is None:
+                    raise ValueError(
+                        f"QDQ expert source {projection.source_name!r} does not exist"
+                    )
+                _path, projection_shape, storage = located
+                if projection.mode != "direct" or storage not in {"F32", "F16", "BF16", "F64"}:
+                    raise unsupported_moe(
+                        f"Checkpoint expert weight {projection.source_name!r} requires packed decoding."
+                    )
                 if len(projection_shape) != 2:
                     raise ValueError(
                         f"QDQ expert source '{projection.source_name}' has shape "
@@ -1766,8 +1806,6 @@ def stream_qdq_safetensors_to_model(
                     )
                 rows += projection_shape[0]
                 consumed.add(projection.source_name)
-                assert projection.scale_name is not None
-                consumed.add(projection.scale_name)
             if rows != target_shape[1]:
                 raise ValueError(
                     f"QDQ packed expert target '{target_name}' expert "
@@ -1870,65 +1908,9 @@ def stream_qdq_safetensors_to_model(
             consumed.add(source.scale_name)
             qdq_targets += 1
         else:
-            expert_values: list[ir.Value] = []
-            for expert_index, projections in enumerate(source.experts):
-                projection_values = []
-                for projection_index, projection in enumerate(projections):
-                    projection_values.append(
-                        _build_fp8_qdq_source(
-                            graph,
-                            projection,
-                            key_index,
-                            target_dtype=target.dtype,
-                            prefix=f"{prefix}.expert_{expert_index}.{projection_index}",
-                        )
-                    )
-                    consumed.add(projection.source_name)
-                    assert projection.scale_name is not None
-                    consumed.add(projection.scale_name)
-                expert = (
-                    projection_values[0]
-                    if len(projection_values) == 1
-                    else _append_standard_node(
-                        graph,
-                        "Concat",
-                        projection_values,
-                        name=f"{prefix}.expert_{expert_index}.concat",
-                        dtype=target.dtype,
-                        shape=[
-                            sum(int(value.shape[0]) for value in projection_values),
-                            int(projection_values[0].shape[1]),
-                        ],
-                        attributes={"axis": 0},
-                    )
-                )
-                expert_values.append(
-                    _append_standard_node(
-                        graph,
-                        "Unsqueeze",
-                        [
-                            expert,
-                            _graph_constant(
-                                graph,
-                                f"{prefix}.expert_{expert_index}.axis",
-                                [0],
-                            ),
-                        ],
-                        name=f"{prefix}.expert_{expert_index}.unsqueeze",
-                        dtype=target.dtype,
-                        shape=[1, *[int(dim) for dim in expert.shape]],
-                    )
-                )
-            replacement = _append_standard_node(
-                graph,
-                "Concat",
-                expert_values,
-                name=f"{prefix}.expert_bank",
-                dtype=target.dtype,
-                shape=[int(dim) for dim in target.shape],
-                attributes={"axis": 0},
-            )
-            qdq_targets += sum(len(projections) for projections in source.experts)
+            _assign_lazy_expert_bank(target, source, key_index, target_name)
+            assigned.add(target_name)
+            continue
 
         target.replace_all_uses_with(replacement, replace_graph_outputs=True)
         del graph.initializers[target_name]

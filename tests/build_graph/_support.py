@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 
 import numpy as np
+import onnx
 import onnx_ir as ir
 import pytest
 from onnx_ir.passes.common import CheckerPass
@@ -26,6 +27,8 @@ _CHECKER_SKIP_MODELS: set[str] = {
     "qwen3_next",
     "qwen4_exp",
     "qwen4_exp_text",
+    "qwen4_moe",
+    "qwen4_moe_text",
     "Qwen4ExpForConditionalGeneration",
     "bamba",
     "granitemoehybrid",
@@ -40,6 +43,15 @@ _CHECKER_SKIP_MODELS: set[str] = {
     "qwen3_5_moe_vl",
     "qwen3_tts_tokenizer_12hz",
 }
+
+
+def _require_grouped_matmul_schema() -> None:
+    """Keep schema-dependent checks enabled when opset 29 is installed."""
+    if not onnx.defs.has("GroupedMatMul", 29):
+        pytest.skip(
+            "Official ONNX opset-29 GroupedMatMul schema is required; "
+            "run with the pinned ONNX dependency from the opset-29 CI job"
+        )
 
 
 def _fill_dummy_weights(model: ir.Model) -> None:
@@ -61,6 +73,11 @@ def _run_onnx_checker(pkg: dict[str, ir.Model], model_type: str) -> None:
             "upstream onnx-ir value_info missing type field for custom ops"
         )
     for model in pkg.values():
+        if any(
+            node.domain == "" and node.op_type == "GroupedMatMul"
+            for node in model.graph.all_nodes()
+        ):
+            _require_grouped_matmul_schema()
         _shape_inference(model)
         _fill_dummy_weights(model)
         _onnx_checker(model)

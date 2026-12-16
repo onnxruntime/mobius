@@ -14,18 +14,20 @@ import pytest
 import torch
 from onnxscript import nn
 
+from mobius import SparseMoEExportError
 from mobius._builder import build_from_module
 from mobius._configs import QuantizationConfig
 from mobius._constants import OPSET_VERSION
 from mobius._flags import override_flags
+from mobius._optimizations import optimize_model
 from mobius._testing import make_config
 from mobius.components import Embedding, MoELayer
 from mobius.functions import register_function_bodies
-from mobius.functions._lowering_test_utils import (
-    expand_grouped_matmul as _expand_grouped_matmul,
+from mobius.functions.matmul_nbits import (
+    FUNCTION_BODY_METADATA_KEY,
+    FUNCTION_BODY_METADATA_VALUE,
 )
-from mobius.functions._moe_test_utils import inline_native_calls
-from mobius.functions.qmoe import QMoEFunctionConfig, qmoe
+from mobius.functions.qmoe import QMoEFunctionConfig, qmoe, validate_call
 
 ort = pytest.importorskip("onnxruntime")
 pytestmark = pytest.mark.opset29
@@ -81,10 +83,10 @@ def test_direct_factory_rejects_invalid_config_before_build(changes, message):
         qmoe(QMoEFunctionConfig(**kwargs))
 
 
-@pytest.fixture(autouse=True)
-def _enable_experimental_opset29():
-    with override_flags(experimental_opset29=True):
-        yield
+def _pack(codes):
+    if codes.shape[-1] % 2:
+        codes = np.pad(codes, [(0, 0)] * (codes.ndim - 1) + [(0, 1)])
+    return codes[..., ::2] | (codes[..., 1::2] << 4)
 
 
 def _value(name, array):
@@ -95,12 +97,6 @@ def _value(name, array):
         type=ir.TensorType(tensor.dtype),
         const_value=tensor,
     )
-
-
-def _pack(codes):
-    if codes.shape[-1] % 2:
-        codes = np.pad(codes, [(0, 0)] * (codes.ndim - 1) + [(0, 1)])
-    return codes[..., ::2] | (codes[..., 1::2] << 4)
 
 
 def _model(
@@ -278,9 +274,15 @@ def _run(model, feeds, path):
     return session.run(None, feeds)[0]
 
 
-@_requires_opset29
-def test_multilayer_build_then_bind_packed_checkpoint(tmp_path):
-    """Build uninitialized consecutive QMoEs, then bind their original names."""
+@pytest.mark.parametrize(
+    "ep",
+    [
+        pytest.param("cpu", marks=_requires_native_cpu_qmoe),
+        pytest.param("onnx-standard", marks=_requires_opset29),
+    ],
+)
+def test_multilayer_build_then_bind_packed_checkpoint(tmp_path, ep):
+    """Build consecutive routed layers before binding their original packed weights."""
     config = make_config(
         hidden_size=32,
         intermediate_size=48,
@@ -303,13 +305,19 @@ def test_multilayer_build_then_bind_packed_checkpoint(tmp_path):
 
     module = TinyQuantizedEncoder()
     assert all(parameter.const_value is None for parameter in module.parameters())
-    package = build_from_module(
-        module, config, task="feature-extraction", execution_provider="onnx-standard"
-    )
+    with override_flags(experimental_opset29=ep == "onnx-standard"):
+        package = build_from_module(
+            module, config, task="feature-extraction", execution_provider=ep
+        )
     model = package["model"]
-    assert model.graph.opset_imports[""] == 29
-    assert sum(node.op_type == "GroupedMatMul" for node in model.graph) == 4
-    assert not any(node.op_type in {"QMoE", "MoE"} for node in model.graph.all_nodes())
+    if ep == "cpu":
+        assert model.graph.opset_imports[""] == 24
+        assert sum(node.op_type == "QMoE" for node in model.graph) == 2
+        assert not any(node.op_type == "DequantizeLinear" for node in model.graph.all_nodes())
+    else:
+        assert model.graph.opset_imports[""] == 29
+        assert not any(node.op_type == "QMoE" for node in model.graph.all_nodes())
+        assert sum(node.op_type == "DequantizeLinear" for node in model.graph) == 4
     assert not any(fn.name in {"QMoE", "MoE"} for fn in model.functions.values())
 
     rng = np.random.default_rng(814)
@@ -366,88 +374,16 @@ def test_multilayer_build_then_bind_packed_checkpoint(tmp_path):
         hidden = result.reshape(hidden.shape)
     # This attention-free encoder does not consume the task's optional masks.
     feeds = {"input_ids": ids}
-    executable = _expand_grouped_matmul(model.clone())
-    actual = _run(executable, feeds, tmp_path / "multilayer_executable.onnx")
-    np.testing.assert_allclose(actual, hidden.astype(np.float32), rtol=2e-5, atol=2e-6)
-    assert model.graph.opset_imports[""] == 29
-    assert sum(node.op_type == "GroupedMatMul" for node in model.graph) == 4
-
-
-@pytest.mark.parametrize(
-    "rank,k,zero_points,router_weights,normalize,clipped",
-    list(
-        itertools.product((2, 3), (1, 2), (False, True), (False, True), (0, 1), (False, True))
-    ),
-)
-@pytest.mark.parametrize("dtype", [ir.DataType.FLOAT, ir.DataType.FLOAT16])
-def test_numerical_reference(
-    tmp_path, rank, k, zero_points, router_weights, normalize, clipped, dtype
-):
-    model = _model(
-        rank=rank,
-        k=k,
-        zero_points=zero_points,
-        router_weights=router_weights,
-        normalize=normalize,
-        clipped=clipped,
-        dtype=dtype,
-    )
-    numpy_dtype = np.float16 if dtype == ir.DataType.FLOAT16 else np.float32
-    feeds = _feeds(rank=rank, router_weights=router_weights, dtype=numpy_dtype)
-    expected = _reference(model, feeds)
-    names = tuple(model.graph.initializers)
-    assert inline_native_calls(model) is model
-    assert model.graph.opset_imports[""] == 29
-    assert tuple(model.graph.initializers) == names
-    assert sum(n.op_type == "GroupedMatMul" for n in model.graph) == 2
-    dq = [n for n in model.graph if n.op_type == "DequantizeLinear"]
-    assert len(dq) == 2
-    assert all(n.attributes.get_int("axis") == 2 for n in dq)
-    ir.save(model, tmp_path / "standard.onnx")
-    loaded = ir.load(tmp_path / "standard.onnx")
-    expanded = _expand_grouped_matmul(loaded)
-    actual = _run(expanded, feeds, tmp_path / "executable.onnx")
-    assert actual.dtype == expected.dtype
-    if dtype == ir.DataType.FLOAT16:
-        np.testing.assert_allclose(actual, expected, rtol=2e-3, atol=2e-4)
+    path = tmp_path / "multilayer_executable.onnx"
+    if ep == "cpu":
+        actual = _run(model, feeds, path)
     else:
-        np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-6)
+        from onnx.reference import ReferenceEvaluator
 
-
-@pytest.mark.parametrize("shape", [(0, 32), (2, 0, 32), (0, 3, 32), (0, 0, 32)])
-@pytest.mark.parametrize("dtype", [ir.DataType.FLOAT, ir.DataType.FLOAT16])
-def test_empty_token_dimensions_survive_roundtrip(tmp_path, shape, dtype):
-    model = inline_native_calls(_model(rank=len(shape), dtype=dtype))
-    path = tmp_path / "empty.onnx"
-    ir.save(model, path)
-    if onnx.defs.has("GroupedMatMul", 29):
+        ir.save(model, path)
         onnx.checker.check_model(str(path), full_check=True)
-    executable = _expand_grouped_matmul(ir.load(path))
-    numpy_dtype = np.float16 if dtype == ir.DataType.FLOAT16 else np.float32
-    feeds = _feeds(count=0, dtype=numpy_dtype)
-    feeds["x"] = np.empty(shape, dtype=numpy_dtype)
-
-    actual = _run(executable, feeds, tmp_path / "empty_executable.onnx")
-
-    assert actual.shape == shape
-    assert actual.dtype == numpy_dtype
-    assert actual.size == 0
-
-
-@pytest.mark.parametrize("case", ["ties", "zero", "negative", "cancellation", "masked"])
-@pytest.mark.parametrize("normalize", [0, 1])
-@_requires_native_cpu_qmoe
-def test_routing_boundaries_and_dynamic_tokens(tmp_path, case, normalize):
-    native = _model(normalize=normalize)
-    lowered = inline_native_calls(native.clone())
-    expanded = _expand_grouped_matmul(lowered)
-    for count in (1, 5):
-        feeds = _feeds(count=count, case=case)
-        actual = _run(expanded, feeds, tmp_path / f"dynamic_{count}.onnx")
-        np.testing.assert_allclose(actual, _reference(native, feeds), rtol=2e-5, atol=2e-6)
-        native24 = _model(normalize=normalize, opset=24)
-        native_result = _run(native24, feeds, tmp_path / f"native_dynamic_{count}.onnx")
-        np.testing.assert_allclose(actual, native_result, rtol=3e-5, atol=3e-6)
+        actual = ReferenceEvaluator(str(path)).run(None, feeds)[0]
+    np.testing.assert_allclose(actual, hidden.astype(np.float32), rtol=2e-5, atol=2e-6)
 
 
 @pytest.mark.parametrize(
@@ -457,9 +393,6 @@ def test_routing_boundaries_and_dynamic_tokens(tmp_path, case, normalize):
 @pytest.mark.parametrize("dtype", [ir.DataType.FLOAT, ir.DataType.FLOAT16])
 @_requires_native_cpu_qmoe
 def test_native_cpu_parity(tmp_path, router_weights, normalize, clipped, dtype):
-    native = _model(
-        router_weights=router_weights, normalize=normalize, clipped=clipped, dtype=dtype
-    )
     numpy_dtype = np.float16 if dtype == ir.DataType.FLOAT16 else np.float32
     feeds = _feeds(router_weights=router_weights, dtype=numpy_dtype)
     rtol, atol = (2e-3, 2e-4) if dtype == ir.DataType.FLOAT16 else (3e-5, 3e-6)
@@ -470,14 +403,8 @@ def test_native_cpu_parity(tmp_path, router_weights, normalize, clipped, dtype):
         dtype=dtype,
         opset=24,
     )
-    expected = _run(native24, feeds, tmp_path / "native.onnx")
-    np.testing.assert_allclose(expected, _reference(native, feeds), rtol=rtol, atol=atol)
-    actual = _run(
-        _expand_grouped_matmul(inline_native_calls(native.clone())),
-        feeds,
-        tmp_path / "lowered.onnx",
-    )
-    np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
+    actual = _run(native24, feeds, tmp_path / "native.onnx")
+    np.testing.assert_allclose(actual, _reference(native24, feeds), rtol=rtol, atol=atol)
 
 
 @pytest.mark.parametrize(
@@ -522,7 +449,7 @@ def test_reject_attributes_before_any_mutation(tmp_path, attributes, message):
     after = tmp_path / "after.onnx"
     ir.save(model, before)
     with pytest.raises(ValueError, match=message):
-        inline_native_calls(model)
+        validate_call(second)
     ir.save(model, after)
     assert before.read_bytes() == after.read_bytes()
 
@@ -544,7 +471,7 @@ def test_reject_unsupported_optional_inputs(index):
     else:
         node.replace_input_with(index, node.inputs[0])
     with pytest.raises(ValueError, match=f"unsupported QMoE input {index}"):
-        inline_native_calls(model)
+        validate_call(next(reversed(list(model.graph))))
     assert model.graph.opset_imports[""] == 29
 
 
@@ -554,7 +481,7 @@ def test_reject_unsupported_optional_inputs(index):
         (0, [2, 2, 2, 32], ir.DataType.FLOAT, "rank 2 or 3"),
         (0, [2, "hidden"], ir.DataType.FLOAT, "static hidden"),
         (0, [2, 32], ir.DataType.BFLOAT16, "only FLOAT"),
-        (3, [3, 96, 2], ir.DataType.FLOAT16, "same FLOAT/FLOAT16"),
+        (3, [3, 96, 2], ir.DataType.FLOAT16, "same dtype"),
         (1, [2, 4], ir.DataType.FLOAT, "router_probs"),
         (2, [3, 96, 17], ir.DataType.UINT8, "raw"),
         (3, [3, 96, 1], ir.DataType.FLOAT, "scales"),
@@ -570,24 +497,250 @@ def test_reject_shapes_and_types(index, shape, dtype, message):
     value.shape = ir.Shape(shape)
     value.dtype = dtype
     with pytest.raises(ValueError, match=message):
-        inline_native_calls(model)
+        validate_call(next(reversed(list(model.graph))))
     assert model.graph.opset_imports[""] == 29
 
 
-def test_lowering_requires_experimental_opset29_before_mutation(tmp_path):
+def test_packed_lowering_fails_atomically(tmp_path):
     model = _model()
-    register_function_bodies(model)
     before, after = tmp_path / "before.onnx", tmp_path / "after.onnx"
     ir.save(model, before)
-
     with (
-        override_flags(experimental_opset29=False),
-        pytest.raises(ValueError, match="experimental_opset29"),
+        override_flags(experimental_opset29=True),
+        pytest.raises(SparseMoEExportError, match="selected-expert QDQ registration"),
     ):
-        inline_native_calls(model)
-
+        register_function_bodies(model, moe_fallback=True)
     ir.save(model, after)
     assert before.read_bytes() == after.read_bytes()
+
+
+def _int3_model(fc1_bits, fc2_bits):
+    model = _model(dtype=ir.DataType.FLOAT16, clipped=True, k=2, zero_points=False)
+    node = next(iter(model.graph))
+    for name, value in (
+        ("block_size", 32),
+        ("fc1_expert_weight_bits", fc1_bits),
+        ("fc2_expert_weight_bits", fc2_bits),
+        ("fc3_expert_weight_bits", fc1_bits),
+    ):
+        node.attributes[name] = ir.AttrInt64(name, value)
+    rng = np.random.default_rng(3)
+    dense = []
+    for weight_slot, scale_slot, zero_slot, rows, width, bits in (
+        (2, 3, 11, 128, 32, fc1_bits),
+        (5, 6, 12, 32, 64, fc2_bits),
+    ):
+
+        def pack(codes, bits):
+            packed = [
+                list(
+                    sum(int(code) << (bits * i) for i, code in enumerate(row)).to_bytes(
+                        (codes.shape[-1] * bits + 7) // 8, "little"
+                    )
+                )
+                for row in codes.reshape(-1, codes.shape[-1])
+            ]
+            return np.asarray(packed, dtype=np.uint8).reshape(*codes.shape[:-1], -1)
+
+        def bind(index, values):
+            previous = node.inputs[index]
+            if previous is not None:
+                del model.graph.initializers[previous.name]
+            value = _value(f"packed_{index}", values)
+            model.graph.initializers.add(value)
+            node.replace_input_with(index, value)
+
+        codes = rng.integers(0, 1 << bits, (3, rows, width), dtype=np.uint8)
+        if bits == 3:
+            codes[2, 0, :8] = np.arange(8, dtype=np.uint8)
+        scales = (
+            rng.uniform(0.001, 0.04, (3, rows, width // 32)) * min(1, 8 / (1 << bits))
+        ).astype(np.float16)
+        zeros = np.full(scales.shape, 1 << (bits - 1), dtype=np.uint8)
+        if bits != 3:
+            zeros = rng.integers(0, 1 << bits, scales.shape, dtype=np.uint8)
+            bind(zero_slot, pack(zeros, bits))
+        bind(weight_slot, pack(codes, bits))
+        bind(scale_slot, scales)
+        dense.append(
+            (codes.astype(np.float64) - np.repeat(zeros, 32, axis=-1))
+            * np.repeat(scales.astype(np.float64), 32, axis=-1)
+        )
+    return model, dense
+
+
+@pytest.mark.skipif(not onnx.defs.has("Unpack", 29), reason="requires Unpack-29")
+@pytest.mark.parametrize("bits", [(3, 3), (4, 3), (3, 2), (8, 3)])
+def test_int3_selected_unpack_qdq_matches_independent_reference(tmp_path, bits):
+    from onnx.reference import ReferenceEvaluator
+
+    model, (fc1, fc2) = _int3_model(*bits)
+    feeds = _feeds(count=3, dtype=np.float16)
+    feeds["router"][:] = [[0, -1, 2], [2, -1, 0], [1, -1, 1]]
+    expected = []
+    for x, logits, weights in zip(
+        feeds["x"], feeds["router"], feeds["routing_weights"], strict=True
+    ):
+        ids = sorted((0, 2), key=lambda i: (logits[i], i), reverse=True)
+        routing = weights[ids].astype(np.float64)
+        routing /= routing.sum()
+        result = np.zeros(32)
+        for expert, weight in zip(ids, routing, strict=True):
+            gate, up = (fc1[expert] @ x).reshape(64, 2).T
+            gate = np.minimum(gate, 0.2)
+            up = np.clip(up, -0.2, 0.2) + 0.3
+            result += weight * (fc2[expert] @ (gate / (1 + np.exp(-1.7 * gate)) * up))
+        expected.append(result)
+    original = {
+        name: value.const_value.tobytes() for name, value in model.graph.initializers.items()
+    }
+    with override_flags(experimental_opset29=True):
+        optimize_model(model, ep="onnx-standard", dtype=ir.DataType.FLOAT16)
+    graph = model.graph
+    nodes = list(graph)
+    assert not model.functions and not any(node.domain for node in nodes)
+    gathered_ids = next(node.outputs[0] for node in nodes if node.op_type == "Unique")
+    for name, payload in original.items():
+        original_value = graph.initializers[name]
+        assert original_value.const_value.tobytes() == payload
+        (gather,) = original_value.consumers()
+        assert gather.op_type == "Gather" and gather.inputs[1] is gathered_ids
+    unpack = [
+        node
+        for node in nodes
+        if node.op_type == "Unpack" and node.attributes["bits"].value == 3
+    ]
+    assert len(unpack) == bits.count(3)
+    for node in unpack:
+        assert node.inputs[0].producer().op_type == "Gather"
+        assert node.attributes["axis"].value == -1
+        count = node.inputs[1].const_value.numpy()
+        assert count.shape == () and count.dtype == np.int64 and count.item() in {32, 64}
+        (dq,) = node.outputs[0].consumers()
+        assert dq.op_type == "DequantizeLinear" and dq.attributes["block_size"].value == 32
+        (gmm,) = dq.outputs[0].consumers()
+        assert gmm.op_type == "GroupedMatMul" and gmm.inputs[1] is dq.outputs[0]
+    path = tmp_path / "int3.onnx"
+    ir.save(model, path)
+    onnx.checker.check_model(str(path), full_check=True)
+    evaluator = ReferenceEvaluator(str(path))
+    (actual,) = evaluator.run(None, feeds)
+    np.testing.assert_allclose(actual, np.asarray(expected, np.float16), atol=4e-5, rtol=5e-4)
+    (empty,) = evaluator.run(None, _feeds(count=0, dtype=np.float16))
+    assert empty.shape == (0, 32)
+
+
+def test_int3_rejects_noncanonical_layout_and_native_export():
+    model, _ = _int3_model(3, 4)
+    with pytest.raises(SparseMoEExportError, match="no qualified packed bit-width ABI"):
+        optimize_model(model, ep="cpu", dtype=ir.DataType.FLOAT16)
+    node = next(iter(model.graph))
+    node.replace_input_with(11, node.inputs[12])
+    with pytest.raises(ValueError, match="implicit symmetric zero point 4"):
+        validate_call(node)
+    node.replace_input_with(11, None)
+    node.inputs[2].shape = ir.Shape([3, 128, 16])
+    with pytest.raises(ValueError, match="packed weights along the last axis"):
+        validate_call(node)
+
+
+@_requires_opset29
+@pytest.mark.parametrize("dtype", [ir.DataType.FLOAT, ir.DataType.FLOAT16])
+@pytest.mark.parametrize("router_weights", [False, True])
+def test_selected_qdq_matches_reference_without_fusion(tmp_path, dtype, router_weights):
+    from onnx.reference import ReferenceEvaluator
+
+    model = _model(
+        dtype=dtype,
+        rank=3,
+        k=2 if router_weights else 1,
+        clipped=True,
+        zero_points=router_weights,
+        router_weights=router_weights,
+    )
+    np_dtype = np.float16 if dtype == ir.DataType.FLOAT16 else np.float32
+    feeds = _feeds(rank=3, router_weights=router_weights, dtype=np_dtype)
+    # Repeated tokens select two out of three experts (including logit ties).
+    feeds["router"][::2] = [2, 1, 2]
+    feeds["router"][1::2] = [3, 1, 2]
+    if router_weights:
+        feeds["routing_weights"][0] = [0.5, 0, -0.5]
+    expected = _reference(model, feeds)
+    original = {
+        name: value.const_value.numpy().copy()
+        for name, value in model.graph.initializers.items()
+    }
+    with override_flags(experimental_opset29=True):
+        optimize_model(model, ep="onnx-standard", dtype=dtype)
+    graph = model.graph
+    assert not any(node.domain == "com.microsoft" for node in graph)
+    assert not model.functions
+    for name, array in original.items():
+        np.testing.assert_array_equal(graph.initializers[name].const_value.numpy(), array)
+    unique = next(node for node in graph if node.op_type == "Unique")
+    packed_gathers = [
+        node for node in graph if node.op_type == "Gather" and node.inputs[0].name in original
+    ]
+    assert len(packed_gathers) == len(original)
+    assert all(node.inputs[1] is unique.outputs[0] for node in packed_gathers)
+    dq = [node.outputs[0] for node in graph if node.op_type == "DequantizeLinear"]
+    assert len(dq) == 2
+    for output, rows, width in zip(dq, (96, 32), (32, 48), strict=True):
+        output.type = ir.TensorType(ir.DataType.FLOAT)
+        output.shape = ir.Shape(["selected_experts", rows, width])
+        graph.outputs.append(output)
+    path = tmp_path / "selected_qdq.onnx"
+    ir.save(model, path)
+    onnx.checker.check_model(str(path), full_check=True)
+    evaluator = ReferenceEvaluator(str(path))
+    actual, first, down = evaluator.run(None, feeds)
+    assert first.shape == (2, 96, 32)
+    assert down.shape == (2, 32, 48)
+    assert actual.dtype == np_dtype
+    np.testing.assert_allclose(actual, expected, rtol=5e-4, atol=4e-5)
+    empty = _feeds(rank=3, count=0, router_weights=router_weights, dtype=np_dtype)
+    actual, first, down = evaluator.run(None, empty)
+    assert actual.shape == (2, 0, 32)
+    assert first.shape[0] == down.shape[0] == 0
+
+
+@pytest.mark.parametrize(
+    "attribute,value,match",
+    [
+        ("expert_weight_bits", 8, "only uniform INT4"),
+        ("quant_type", "fp4", "FP4 is not supported"),
+        ("weights_prepacked", 1, "weights_prepacked must be 0"),
+    ],
+)
+def test_selected_qdq_rejects_unqualified_packed_abis(attribute, value, match):
+    model = _model()
+    node = next(iter(model.graph))
+    node.attributes[attribute] = ir.convenience.convert_attributes({attribute: value})[0]
+    with (
+        override_flags(experimental_opset29=True),
+        pytest.raises(SparseMoEExportError, match=match),
+    ):
+        optimize_model(model, ep="onnx-standard")
+    assert not node.overload
+    assert not model.functions
+    assert next(iter(model.graph)) is node
+
+
+def test_selected_qdq_does_not_reuse_legacy_specialization():
+    model = _model()
+    node = next(iter(model.graph))
+    config = validate_call(node)
+    legacy = qmoe(config)
+    legacy.overload = node.overload = "legacy_qmoe"
+    legacy.metadata_props[FUNCTION_BODY_METADATA_KEY] = FUNCTION_BODY_METADATA_VALUE
+    model.functions[legacy.identifier()] = legacy
+    with (
+        override_flags(experimental_opset29=True),
+        pytest.raises(ValueError, match="specialization config mismatch"),
+    ):
+        register_function_bodies(model, moe_fallback=True, qmoe_fallback=True)
+    assert model.functions[legacy.identifier()] is legacy
+    assert node.overload == "legacy_qmoe"
 
 
 def test_native_serialization_no_automatic_opset29(tmp_path):
@@ -608,176 +761,13 @@ def test_native_serialization_no_automatic_opset29(tmp_path):
     assert path.read_bytes() == before
 
 
-def test_output_annotations_survive_roundtrip(tmp_path):
-    model = _model()
-    original = model.graph.outputs[0]
-    original.shape = ir.Shape([4, 32])
-    original.doc_string = "Routed expert output."
-    original.metadata_props["test.qmoe.annotation"] = "preserved"
-    marker = object()
-    original.meta["test.qmoe.marker"] = marker
-
-    inline_native_calls(model)
-
-    output = model.graph.outputs[0]
-    assert output.type == original.type
-    assert output.shape == original.shape
-    assert output.meta["test.qmoe.marker"] is marker
-    path = tmp_path / "annotated.onnx"
-    ir.save(model, path)
-    restored = ir.load(path).graph.outputs[0]
-    assert restored.name == original.name
-    assert restored.type == original.type
-    assert restored.shape == original.shape
-    assert restored.doc_string == original.doc_string
-    assert restored.metadata_props["test.qmoe.annotation"] == "preserved"
-
-
-def test_unrelated_model_noop_and_idempotence(tmp_path):
-    model = _model()
-    inline_native_calls(model)
-    ir.save(model, tmp_path / "once.onnx")
-    inline_native_calls(model)
-    ir.save(model, tmp_path / "twice.onnx")
-    assert (tmp_path / "once.onnx").read_bytes() == (tmp_path / "twice.onnx").read_bytes()
-    graph = ir.Graph([], [], nodes=[], opset_imports={"": 29})
-    unrelated = ir.Model(graph, ir_version=10)
-    assert inline_native_calls(unrelated) is unrelated
-    assert graph.opset_imports[""] == 29
-    assert unrelated.functions
-
-
-@pytest.mark.parametrize("dtype", [ir.DataType.FLOAT, ir.DataType.FLOAT16])
-@_requires_opset29
-def test_opset29_checker_and_shape_inference(tmp_path, dtype):
-    """Use file APIs, never protobuf construction or serialization helpers."""
-    model = inline_native_calls(_model(rank=3, dtype=dtype))
-    path = tmp_path / "standard.onnx"
-    ir.save(model, path)
-    onnx.checker.check_model(str(path), full_check=True)
-    inferred = tmp_path / "inferred.onnx"
-    onnx.shape_inference.infer_shapes_path(str(path), str(inferred), strict_mode=True)
-    loaded = ir.load(inferred)
-    assert loaded.graph.outputs[0].shape == ir.Shape(["batch", "sequence", 32])
-    assert loaded.graph.outputs[0].dtype == dtype
-
-
-@pytest.mark.parametrize("zp1,zp2", list(itertools.product((False, True), repeat=2)))
-def test_independent_optional_zero_points_and_all_experts(tmp_path, zp1, zp2):
-    native = _model(k=3, router_weights=False)
-    node = next(iter(native.graph))
-    for index, present in ((11, zp1), (12, zp2)):
-        if not present:
-            node.replace_input_with(index, None)
-    feeds = _feeds(router_weights=False)
-    expected = _reference(native, feeds)
-    actual = _run(
-        _expand_grouped_matmul(inline_native_calls(native.clone())),
-        feeds,
-        tmp_path / "optional.onnx",
-    )
-    np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-6)
-
-
-@pytest.mark.parametrize("zero_point", [3, 8])
-def test_omitted_zero_points_mean_eight_not_onnx_default(tmp_path, zero_point):
-    feeds = _feeds()
-    results = []
-    for provided in (False, True):
-        model = _model(zero_points=provided)
-        if provided:
-            for index in (11, 12):
-                value = next(iter(model.graph)).inputs[index]
-                value.const_value = ir.tensor(
-                    np.full(tuple(value.shape), zero_point | (zero_point << 4), dtype=np.uint8)
-                )
-        expected = _reference(model, feeds)
-        executable = _expand_grouped_matmul(inline_native_calls(model))
-        actual = _run(executable, feeds, tmp_path / f"zeros-{provided}.onnx")
-        np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-6)
-        results.append(actual)
-    if zero_point == 8:
-        np.testing.assert_array_equal(*results)
-    else:
-        assert not np.allclose(*results)
-
-
-@pytest.mark.parametrize("router_weights,normalize", itertools.product((False, True), (0, 1)))
-def test_routing_masks_only_final_contributions(router_weights, normalize):
-    config_model = _model(router_weights=router_weights, normalize=normalize)
-    inline_native_calls(config_model)
-    masks = [node for node in config_model.graph if node.op_type == "Where"]
-    assert len(masks) == (3 if router_weights and normalize else 1)
-    final = masks[-1]
-    assert final.inputs[0].producer().op_type == "Unsqueeze"
-    assert final.inputs[0].producer().inputs[0].producer().op_type == "Greater"
-    assert final.inputs[1].producer().op_type == "Mul"
-
-
-@pytest.mark.parametrize(
-    "weights",
-    [[1.0, 0.0, 0.0], [1.0, -0.5, 1e-10], [0.0, 0.0, 0.0], [0.5, -0.5, 0.0]],
-)
-@pytest.mark.parametrize("normalize", [0, 1])
-def test_inactive_overflowing_experts_are_masked(tmp_path, weights, normalize):
-    model = _model(k=3, normalize=normalize, zero_points=False)
-    node = next(iter(model.graph))
-    packed = node.inputs[2].const_value.numpy().copy()
-    packed[1:] = 255
-    node.inputs[2].const_value = ir.tensor(packed)
-    scales = node.inputs[3].const_value.numpy().copy()
-    scales[1:] = np.finfo(np.float32).max
-    node.inputs[3].const_value = ir.tensor(scales)
-    down_scales = node.inputs[6].const_value.numpy().copy()
-    down_scales[1:] = 0
-    node.inputs[6].const_value = ir.tensor(down_scales)
-    # All inputs/scales are finite. Inactive experts overflow GEMM1, then
-    # encounter 0*inf in GEMM2. Only the final contribution Where masks NaNs.
-    feeds = _feeds(count=1)
-    feeds["x"][:] = 1
-    feeds["router"][:] = [3, 2, 1]
-    feeds["routing_weights"][:] = weights
-    expected = _reference(model, feeds)
-    actual = _run(
-        _expand_grouped_matmul(inline_native_calls(model)),
-        feeds,
-        tmp_path / "inactive_nan.onnx",
-    )
-    assert np.isfinite(actual).all()
-    np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-6)
-
-
-def test_truncated_optional_slots(tmp_path):
-    original = _model(zero_points=False, router_weights=False)
-    feeds = _feeds(router_weights=False)
-    expected = _reference(original, feeds)
-    node = next(iter(original.graph))
-    output = ir.Value(name="y", shape=node.outputs[0].shape, type=node.outputs[0].type)
-    short = ir.Node(
-        node.domain,
-        node.op_type,
-        inputs=node.inputs[:7],
-        outputs=[output],
-        attributes=node.attributes,
-    )
-    output_before = node.outputs[0]
-    original.graph.insert_before(node, short)
-    output_before.replace_all_uses_with(output, replace_graph_outputs=True)
-    original.graph.remove(node, safe=True)
-    model = original
-    actual = _run(
-        _expand_grouped_matmul(inline_native_calls(model)), feeds, tmp_path / "short.onnx"
-    )
-    np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-6)
-
-
 @pytest.mark.parametrize("index", [0, 1, 2, 3, 5, 6])
 def test_missing_required_inputs_are_rejected(index):
     model = _model()
     node = next(iter(model.graph))
     node.replace_input_with(index, None)
     with pytest.raises(ValueError, match=f"required QMoE input {index}"):
-        inline_native_calls(model)
+        validate_call(next(reversed(list(model.graph))))
     assert model.graph.opset_imports[""] == 29
 
 
@@ -785,439 +775,11 @@ def test_missing_shape_metadata_is_rejected():
     model = _model()
     next(iter(model.graph)).inputs[0].shape = None
     with pytest.raises(ValueError, match="shape metadata"):
-        inline_native_calls(model)
+        validate_call(next(reversed(list(model.graph))))
 
 
 def test_prepacked_default_is_not_assumed_raw():
     model = _model()
     del next(iter(model.graph)).attributes["weights_prepacked"]
     with pytest.raises(ValueError, match="weights_prepacked must be 0"):
-        inline_native_calls(model)
-
-
-def test_name_collisions_are_avoided(tmp_path):
-    model = _model()
-    model.graph.inputs[0].name = "qmoe29_0_0"
-    inline_native_calls(model)
-    names = (
-        [v.name for n in model.graph for v in n.outputs]
-        + [v.name for v in model.graph.inputs]
-        + list(model.graph.initializers)
-    )
-    assert len(set(names)) == len(names)
-    path = tmp_path / "collision.onnx"
-    ir.save(model, path)
-    if onnx.defs.has("GroupedMatMul", 29):
-        onnx.checker.check_model(str(path))
-
-
-def test_function_scope_registration_uses_existing29(tmp_path):
-    graph = _model().graph
-    graph.inputs.extend(graph.initializers.values())
-    graph.initializers.clear()
-    function = ir.Function("test.qmoe", "Experts", graph=graph, attributes=[])
-    outer = ir.Graph([], [], nodes=[], opset_imports={"": 29, "test.qmoe": 1}, name="outer")
-    model = ir.Model(outer, ir_version=10, functions=[function])
-    inline_native_calls(model)
-    assert model.graph.opset_imports[""] == 29
-    assert function.opset_imports[""] == 29
-    path = tmp_path / "function.onnx"
-    ir.save(model, path)
-    loaded = ir.load(path)
-    assert loaded.graph.opset_imports[""] == 29
-    assert loaded.functions[function.identifier()].opset_imports[""] == 29
-    if onnx.defs.has("GroupedMatMul", 29):
-        onnx.checker.check_model(str(path))
-
-
-def _caller_function(op_type="Identity", *, opset=24):
-    x = ir.Value(
-        name="caller_x", shape=ir.Shape([2, 3]), type=ir.TensorType(ir.DataType.FLOAT)
-    )
-    y = ir.Value(name="caller_y", shape=x.shape, type=x.type)
-    inputs = [x]
-    node = ir.Node("", op_type, inputs=inputs, outputs=[y])
-    graph = ir.Graph(
-        inputs, [y], nodes=[node], opset_imports={"": opset}, name="caller_function"
-    )
-    return ir.Function("caller", "PreserveMe", graph=graph, attributes=[])
-
-
-def test_unrelated_function_import_is_not_audited(tmp_path):
-    model = _model()
-    register_function_bodies(model)
-    function = _caller_function("Softmax", opset=11)
-    model.functions[function.identifier()] = function
-    qmoe = next(iter(model.graph))
-    assert qmoe.inputs[0] is not None
-    uses_before = tuple(qmoe.inputs[0].uses())
-    before, after = tmp_path / "before.onnx", tmp_path / "after.onnx"
-    ir.save(model, before)
-    original_imports = dict(function.opset_imports)
-    register_function_bodies(model, moe_fallback=True)
-    ir.save(model, after)
-    assert dict(function.opset_imports) == original_imports
-    assert model.functions[function.identifier()] is function
-    assert tuple(qmoe.inputs[0].uses()) == uses_before
-
-
-def test_caller_function_preserved_without_relabeling(tmp_path):
-    model = _model()
-    function = _caller_function(opset=29)
-    model.functions[function.identifier()] = function
-    caller_input = ir.Value(
-        name="caller_feed", shape=ir.Shape([2, 3]), type=ir.TensorType(ir.DataType.FLOAT)
-    )
-    caller_output = ir.Value(
-        name="caller_result", shape=caller_input.shape, type=caller_input.type
-    )
-    call = ir.Node(
-        function.domain, function.name, inputs=[caller_input], outputs=[caller_output]
-    )
-    model.graph.inputs.append(caller_input)
-    model.graph.append(call)
-    model.graph.outputs.insert(0, caller_output)
-    model.graph.opset_imports[function.domain] = 1
-    original_nodes = tuple(function)
-    inline_native_calls(model)
-    assert model.functions[function.identifier()] is function
-    assert tuple(function) == original_nodes
-    assert function.opset_imports[""] == 29
-    assert model.graph.opset_imports[""] == 29
-    path = tmp_path / "compatible.onnx"
-    ir.save(model, path)
-    if onnx.defs.has("GroupedMatMul", 29):
-        onnx.checker.check_model(str(path), full_check=True)
-    feeds = _feeds()
-    feeds["caller_feed"] = np.arange(6, dtype=np.float32).reshape(2, 3)
-    actual = _run(
-        _expand_grouped_matmul(model.clone()), feeds, tmp_path / "compatible_executable.onnx"
-    )
-    np.testing.assert_array_equal(actual, feeds["caller_feed"])
-
-
-@pytest.mark.parametrize("enabled", [False, True])
-def test_no_qmoe_does_not_align_or_reject_caller_functions(tmp_path, enabled):
-    function = _caller_function("Softmax", opset=11)
-    graph = ir.Graph(
-        [], [], nodes=[], name="no_qmoe", opset_imports={"": 29 if enabled else 24}
-    )
-    model = ir.Model(graph, ir_version=10, functions=[function])
-    before, after = tmp_path / "before.onnx", tmp_path / "after.onnx"
-    ir.save(model, before)
-    with override_flags(experimental_opset29=enabled):
-        register_function_bodies(model, moe_fallback=enabled)
-    ir.save(model, after)
-    assert model.functions[function.identifier()] is function
-    assert len(model.functions) > 1
-    assert function.opset_imports[""] == 11
-
-
-def _family_model(op_type):
-    if op_type == "MoE":
-        from mobius.functions.moe_test import _model as float_model
-
-        return float_model(), inline_native_calls
-    return _model(), inline_native_calls
-
-
-def _assert_atomic_error(model, lower, tmp_path, message):
-    before, after = tmp_path / "before.onnx", tmp_path / "after.onnx"
-    nodes = tuple(model.graph.all_nodes())
-    uses = [(value, tuple(value.uses())) for value in model.graph.inputs]
-    ir.save(model, before)
-    with pytest.raises(ValueError, match=message):
-        lower(model)
-    ir.save(model, after)
-    assert before.read_bytes() == after.read_bytes()
-    assert tuple(model.graph.all_nodes()) == nodes
-    assert all(tuple(value.uses()) == previous for value, previous in uses)
-
-
-@pytest.mark.parametrize(
-    "dtype,shape",
-    [
-        (ir.DataType.FLOAT16, [4, 32]),
-        (ir.DataType.FLOAT, [5, 32]),
-        (ir.DataType.FLOAT, [4, 33]),
-        (ir.DataType.FLOAT, [4, 1, 32]),
-    ],
-)
-def test_qmoe_contradictory_output_metadata_is_atomic(tmp_path, dtype, shape):
-    model = _model()
-    first = next(iter(model.graph))
-    first.inputs[0].shape = ir.Shape([4, 32])
-    model.graph.append(
-        ir.Node(
-            first.domain,
-            first.op_type,
-            inputs=first.inputs,
-            attributes=first.attributes,
-            outputs=[
-                ir.Value(name="bad_output", shape=ir.Shape(shape), type=ir.TensorType(dtype))
-            ],
-        )
-    )
-    _assert_atomic_error(model, inline_native_calls, tmp_path, "output metadata")
-
-
-@pytest.mark.parametrize(
-    "input_shape,output_shape,typed",
-    [
-        (["tokens", 32], None, False),
-        (["tokens", 32], ["result_tokens", 32], True),
-        (["tokens", 32], [4, 32], True),
-        ([4, 32], ["result_tokens", 32], True),
-    ],
-)
-def test_qmoe_compatible_output_annotations(tmp_path, input_shape, output_shape, typed):
-    model = _model()
-    x, output = model.graph.inputs[0], model.graph.outputs[0]
-    x.shape = ir.Shape(input_shape)
-    output.shape = None if output_shape is None else ir.Shape(output_shape)
-    output.type = x.type if typed else None
-    output.doc_string = "Compatible QMoE annotation."
-    output.metadata_props["annotation"] = "preserved"
-    marker = object()
-    output.meta["marker"] = marker
-    feeds = _feeds()
-    expected = _reference(model, feeds)
-    inline_native_calls(model)
-    result = model.graph.outputs[0]
-    assert result.shape == (x.shape if output_shape is None else ir.Shape(output_shape))
-    assert result.type == x.type and result.meta["marker"] is marker
-    path = tmp_path / "compatible_output.onnx"
-    ir.save(model, path)
-    if onnx.defs.has("GroupedMatMul", 29):
-        onnx.checker.check_model(str(path), full_check=True)
-    restored = ir.load(path)
-    assert restored.graph.outputs[0].doc_string == output.doc_string
-    assert restored.graph.outputs[0].metadata_props == output.metadata_props
-    actual = _run(_expand_grouped_matmul(restored), feeds, tmp_path / "expanded.onnx")
-    np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-6)
-
-
-@pytest.mark.parametrize(
-    "router_tokens,weight_tokens",
-    [
-        ("selection_tokens", "weight_tokens"),
-        (4, "weight_tokens"),
-        ("selection_tokens", 4),
-    ],
-)
-def test_router_weight_token_annotations_are_not_runtime_mismatches(
-    tmp_path, router_tokens, weight_tokens
-):
-    model = _model()
-    node = next(iter(model.graph))
-    node.inputs[1].shape = ir.Shape([router_tokens, 3])
-    node.inputs[14].shape = ir.Shape([weight_tokens, 3])
-    feeds = _feeds()
-    expected = _reference(model, feeds)
-    inline_native_calls(model)
-    path = tmp_path / "refined_router.onnx"
-    ir.save(model, path)
-    if onnx.defs.has("GroupedMatMul", 29):
-        onnx.checker.check_model(str(path), full_check=True)
-    actual = _run(_expand_grouped_matmul(ir.load(path)), feeds, tmp_path / "expanded.onnx")
-    np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-6)
-
-
-@pytest.mark.parametrize("static_input", [False, True])
-def test_static_router_weight_token_mismatch_is_atomic(tmp_path, static_input):
-    model = _model()
-    node = next(iter(model.graph))
-    if static_input:
-        node.inputs[0].shape = ir.Shape([4, 32])
-    else:
-        node.inputs[1].shape = ir.Shape([4, 3])
-    node.inputs[14].shape = ir.Shape([5, 3])
-    _assert_atomic_error(model, inline_native_calls, tmp_path, "router_weights")
-
-
-@pytest.mark.parametrize("op_type", ["MoE", "QMoE"])
-def test_schema_absent_flag_noop_and_abi_validation(tmp_path, op_type):
-    # Runs on released ONNX without registering schemas or changing builder state.
-    model, lower = _family_model(op_type)
-    with override_flags(experimental_opset29=False):
-        _assert_atomic_error(model, lower, tmp_path, "experimental")
-    next(iter(model.graph)).attributes["k"] = ir.AttrInt64("k", 0)
-    _assert_atomic_error(model, lower, tmp_path, "k must")
-    model, lower = _family_model(op_type)
-    register_function_bodies(model, moe_fallback=True)
-    call = next(iter(model.graph))
-    assert (
-        sum(n.op_type == "GroupedMatMul" for n in model.functions[call.op_identifier()]) == 2
-    )
-    identifiers, overload = set(model.functions), call.overload
-    register_function_bodies(model, moe_fallback=True)
-    assert set(model.functions) == identifiers and call.overload == overload
-    lower(model)
-    assert sum(n.op_type == "GroupedMatMul" for n in model.graph) == 2
-    # Preserve old unaudited bodies on no-target.
-    function = _caller_function("Softmax", opset=11)
-    unrelated = ir.Model(
-        ir.Graph([], [], nodes=[], opset_imports={"": 29}),
-        functions=[function],
-        ir_version=10,
-    )
-    for enabled in (False, True):
-        with override_flags(experimental_opset29=enabled):
-            register_function_bodies(unrelated, moe_fallback=enabled)
-        assert unrelated.functions[function.identifier()] is function
-        assert function.opset_imports[""] == 11
-
-
-def test_nested_qmoe_updates_containing_imports(tmp_path):
-    then_graph = _model().graph
-    else_graph = _model().graph
-    outer_inputs = list(then_graph.inputs)
-    for old, replacement in zip(else_graph.inputs, outer_inputs, strict=True):
-        old.replace_all_uses_with(replacement)
-    then_graph.inputs.clear()
-    else_graph.inputs.clear()
-    condition = ir.Value(
-        name="condition", shape=ir.Shape([]), type=ir.TensorType(ir.DataType.BOOL)
-    )
-    result = ir.Value(
-        name="result", shape=then_graph.outputs[0].shape, type=then_graph.outputs[0].type
-    )
-    branch = ir.Node(
-        "",
-        "If",
-        inputs=[condition],
-        outputs=[result],
-        attributes=[
-            ir.AttrGraph("then_branch", then_graph),
-            ir.AttrGraph("else_branch", else_graph),
-        ],
-    )
-    model = ir.Model(
-        ir.Graph(
-            [condition, *outer_inputs],
-            [result],
-            nodes=[branch],
-            opset_imports={"": 29, "com.microsoft": 1},
-            name="outer",
-        ),
-        ir_version=10,
-    )
-    inline_native_calls(model)
-    assert model.graph.opset_imports[""] == 29
-    assert then_graph.opset_imports[""] == 29
-    assert else_graph.opset_imports[""] == 29
-    assert not any(n.op_type == "QMoE" for n in model.graph.all_nodes())
-    path = tmp_path / "nested.onnx"
-    ir.save(model, path)
-    if onnx.defs.has("GroupedMatMul", 29):
-        onnx.checker.check_model(str(path), full_check=True)
-
-
-@pytest.mark.parametrize("rank", [2, 3])
-@pytest.mark.parametrize("dtype", [ir.DataType.FLOAT, ir.DataType.FLOAT16])
-@_requires_opset29
-def test_direct_grouped_matmul29_runtime(tmp_path, rank, dtype):
-    native = _model(rank=rank, dtype=dtype)
-    numpy_dtype = np.float16 if dtype == ir.DataType.FLOAT16 else np.float32
-    feeds = _feeds(rank=rank, dtype=numpy_dtype)
-    expected = _reference(native, feeds)
-    model = inline_native_calls(native)
-    path = tmp_path / "direct29.onnx"
-    ir.save(model, path)
-    onnx.checker.check_model(str(path), full_check=True)
-    try:
-        actual = _run(model, feeds, path)
-    except Exception as error:
-        message = str(error)
-        if (
-            "No Op registered for GroupedMatMul" in message
-            or ("No Op registered for" in message and "domain_version of 29" in message)
-            or "Could not find an implementation for GroupedMatMul" in message
-            or ("support for domain ai.onnx is till opset" in message and "29" in message)
-            or "ONNX Runtime only *guarantees* support" in message
-        ):
-            pytest.skip(f"ORT {ort.__version__} lacks opset-29 runtime support: {message}")
-        raise
-    rtol, atol = (2e-3, 2e-4) if dtype == ir.DataType.FLOAT16 else (2e-5, 2e-6)
-    np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
-
-
-@pytest.mark.parametrize("symmetric", [False, True])
-@_requires_native_cpu_qmoe
-def test_real_mobius_moe_layer_lowering(tmp_path, symmetric):
-    from onnx_shape_inference import infer_symbolic_shapes
-
-    from mobius._build_context import build_context
-    from mobius._configs import QuantizationConfig
-    from mobius._execution_providers import ep_registry
-    from mobius._optimizations import optimize_model
-    from mobius._testing import create_test_input, make_config
-    from mobius.components import MoELayer
-    from mobius.tasks._base import _make_graph
-
-    config = make_config(
-        hidden_size=64,
-        intermediate_size=32,
-        moe_intermediate_size=32,
-        num_local_experts=3,
-        num_experts_per_tok=2,
-        quantization=QuantizationConfig(
-            bits=4, group_size=32, quant_method="olive", sym=symmetric
-        ),
-    )
-
-    def build(ep):
-        with build_context(ep_registry.require(ep)):
-            graph, builder = _make_graph()
-            hidden = create_test_input(builder, "hidden", [2, "sequence", 64])
-            output = MoELayer(config)(builder.op, hidden)
-            builder._adapt_outputs([output], "")
-            graph.outputs.append(output)
-        model = ir.Model(graph, ir_version=10)
-        rng = np.random.default_rng(108)
-        for value in graph.initializers.values():
-            shape = tuple(value.shape)
-            if value.dtype == ir.DataType.UINT8:
-                array = rng.integers(0, 256, shape, dtype=np.uint8)
-            elif "scales" in value.name:
-                array = rng.uniform(0.005, 0.03, shape).astype(np.float32)
-            else:
-                array = rng.normal(0, 0.1, shape).astype(np.float32)
-            value.const_value = ir.tensor(array)
-        infer_symbolic_shapes(model)
-        return model
-
-    model = build("onnx-standard")
-    native = build("cpu")
-    graph = model.graph
-    assert graph.opset_imports[""] == 29
-    assert native.graph.opset_imports[""] == 24
-    register_function_bodies(model)
-    qmoe = next(n for n in graph if n.op_type == "QMoE")
-    assert qmoe.attributes.get_string("activation_type") == "swiglu"
-    assert qmoe.attributes.get_int("swiglu_fusion") == 1
-    original_names = tuple(graph.initializers)
-    register_function_bodies(model, moe_fallback=True)
-    assert tuple(graph.initializers) == original_names
-    if onnx.defs.has("GroupedMatMul", 29):
-        optimize_model(model, ep="onnx-standard")
-    else:
-        # Construction/inlining succeeds; only the export schema audit rejects
-        # this environment. Still execute the resulting test copy below.
-        with pytest.raises(ValueError, match=r"GroupedMatMul.*no standard ONNX schema"):
-            optimize_model(model, ep="onnx-standard")
-    assert not any(n.op_type == "QMoE" for n in graph)
-    assert graph.opset_imports[""] == 29
-    assert all(fn.name not in {"MoE", "QMoE"} for fn in model.functions.values())
-    assert all(function.opset_imports[""] == 29 for function in model.functions.values())
-    path = tmp_path / "real_registered29.onnx"
-    ir.save(model, path)
-    if onnx.defs.has("GroupedMatMul", 29):
-        onnx.checker.check_model(str(path), full_check=True)
-    executable = _expand_grouped_matmul(model)
-    rng = np.random.default_rng(109)
-    for count in (1, 4):
-        feeds = {"hidden": rng.normal(size=(2, count, 64)).astype(np.float32)}
-        expected = _run(native, feeds, tmp_path / f"real_native_{count}.onnx")
-        actual = _run(executable, feeds, tmp_path / f"real_lowered_{count}.onnx")
-        np.testing.assert_allclose(actual, expected, rtol=3e-5, atol=3e-6)
+        validate_call(next(reversed(list(model.graph))))

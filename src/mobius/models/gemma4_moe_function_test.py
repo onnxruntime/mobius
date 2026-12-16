@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import numpy as np
+import onnx
 import onnx_ir as ir
 import pytest
 import torch
@@ -14,6 +15,7 @@ from mobius._build_context import build_context
 from mobius._builder import build_from_module
 from mobius._execution_providers import ep_registry
 from mobius._flags import override_flags
+from mobius._moe_policy import SparseMoEExportError
 from mobius.models import Gemma4CausalLMModel
 from mobius.models.gemma4_test import _build_gemma4_text, _tiny_gemma4_text_moe_config
 from mobius.tasks import CausalLMTask
@@ -32,20 +34,26 @@ pytestmark = pytest.mark.opset29
         (True, ir.DataType.FLOAT, "gelu"),
     ],
 )
-def test_fallback_ep_keeps_model_specific_dense_dispatch(enabled, dtype, activation):
+def test_fallback_ep_requires_model_specific_grouped_dispatch(enabled, dtype, activation):
     config = _tiny_gemma4_text_moe_config(dtype=dtype, hidden_act=activation)
     with (
         override_flags(experimental_opset29=enabled),
         build_context(ep_registry.require("onnx-standard"), dtype),
     ):
+        if not enabled:
+            with pytest.raises(SparseMoEExportError, match="experimental_opset29"):
+                _build_gemma4_text(config)
+            return
         model = _build_gemma4_text(config)
-    assert not any(node.op_type in {"MoE", "QMoE", "GroupedMatMul"} for node in model.graph)
-    assert model.graph.opset_imports[""] == (29 if enabled else 24)
+    assert not any(node.op_type in {"MoE", "QMoE", "Einsum"} for node in model.graph)
+    assert model.graph.opset_imports[""] == 29
     assert any(node.op_type == "Softmax" for node in model.graph)
-    assert any(node.op_type == "Einsum" for node in model.graph)
+    assert any(node.op_type == "GroupedMatMul" for node in model.graph)
 
 
-def test_normal_build_keeps_gemma4_dense_at29():
+def test_normal_build_routes_only_selected_experts_at29():
+    if not onnx.defs.has("GroupedMatMul", 29):
+        pytest.skip("Public standard build validates the GroupedMatMul-29 schema.")
     config = _tiny_gemma4_text_moe_config(dtype=ir.DataType.FLOAT, hidden_act="silu")
     with override_flags(experimental_opset29=True):
         package = build_from_module(
@@ -53,15 +61,10 @@ def test_normal_build_keeps_gemma4_dense_at29():
         )
     model = package["model"]
     assert model.graph.opset_imports[""] == 29
-    assert not any(node.op_type == "GroupedMatMul" for node in model.graph)
-    equations = [
-        node.attributes.get_string("equation")
-        for node in model.graph
-        if node.op_type == "Einsum"
-    ]
-    assert equations.count("th,eih->tei") == 4  # Separate gate/up for each layer.
-    assert equations.count("tei,ehi->teh") == 2  # One down projection per layer.
-    assert not any(node.op_type in {"MoE", "QMoE"} for node in model.graph)
+    grouped = [node for node in model.graph if node.op_type == "GroupedMatMul"]
+    assert len(grouped) == 6
+    assert all(node.inputs[2].producer().op_type == "TopK" for node in grouped[::3])
+    assert not any(node.op_type in {"MoE", "QMoE", "Einsum"} for node in model.graph)
     assert all(not node.domain for node in model.graph.all_nodes())
 
 
@@ -73,10 +76,13 @@ def test_fallback_dispatch_uses_snapshotted_build_opset(enabled):
         build_context(ep_registry.require("onnx-standard"), ir.DataType.FLOAT),
         override_flags(experimental_opset29=not enabled),
     ):
+        if not enabled:
+            with pytest.raises(SparseMoEExportError, match="experimental_opset29"):
+                _build_gemma4_text(config)
+            return
         model = _build_gemma4_text(config)
-    assert model.graph.opset_imports[""] == (29 if enabled else 24)
-    assert not any(node.op_type in {"MoE", "QMoE", "GroupedMatMul"} for node in model.graph)
-    assert any(node.op_type == "Einsum" for node in model.graph)
+    assert model.graph.opset_imports[""] == 29
+    assert any(node.op_type == "GroupedMatMul" for node in model.graph)
 
 
 def _expert_boundary_model(*, enabled, dtype, fc1, fc2, scale, update, top_k=2):
@@ -124,16 +130,12 @@ def _expert_boundary_model(*, enabled, dtype, fc1, fc2, scale, update, top_k=2):
             assert package.apply_weights(weights, fold_constants=False) == set(weights)
         model = package["model"]
         nodes = list(model.graph)
-        assert not any(node.op_type in {"MoE", "QMoE", "GroupedMatMul"} for node in nodes)
+        assert not any(node.op_type in {"MoE", "QMoE", "Einsum"} for node in nodes)
         assert prefix + "router.per_expert_scale" in model.graph.initializers
-        normed = next(node for node in nodes if node.op_type == "Einsum").inputs[0]
+        grouped = [node for node in nodes if node.op_type == "GroupedMatMul"]
+        normed = grouped[0].inputs[0]
         logits = next(node for node in nodes if node.op_type == "Softmax").inputs[0]
-        down = next(
-            node
-            for node in nodes
-            if node.op_type == "Einsum"
-            and node.attributes.get_string("equation") == "tei,ehi->teh"
-        )
+        down = grouped[2]
         output = next(
             node for node in nodes[nodes.index(down) + 1 :] if node.op_type == "ReduceSum"
         ).outputs[0]
@@ -148,7 +150,9 @@ def _expert_boundary_model(*, enabled, dtype, fc1, fc2, scale, update, top_k=2):
 def _run_experts(model, hidden, logits, tmp_path):
     from onnx.reference import ReferenceEvaluator
 
-    # Execute dense 24/29 graphs at their original imports; ORT cannot load 29 yet.
+    if not onnx.defs.has("GroupedMatMul", 29):
+        pytest.skip("Reference execution requires the GroupedMatMul-29 schema.")
+    # Execute the grouped graph at its original imports; ORT cannot load 29 yet.
     path = tmp_path / "experts.onnx"
     ir.save(model, path)
     return ReferenceEvaluator(str(path)).run(
@@ -165,7 +169,7 @@ def test_actual_float_dispatch_matches_dense_and_hf_with_remaining_scale(update,
     hidden = rng.normal(0, 0.5, (3, 64)).astype(np.float32)
     logits = np.array([[0.2, -0.3], [-0.7, 0.8], [1.5, -0.8]], dtype=np.float32)
     actual = []
-    for enabled in (False, True):
+    for enabled in (True,):
         model = _expert_boundary_model(
             enabled=enabled,
             dtype=ir.DataType.FLOAT,
@@ -184,7 +188,6 @@ def test_actual_float_dispatch_matches_dense_and_hf_with_remaining_scale(update,
     weights = torch.softmax(torch.from_numpy(logits), dim=-1) * torch.from_numpy(scale)
     expected = (expert * weights.unsqueeze(-1)).sum(1).numpy()
     np.testing.assert_allclose(actual[0], expected, atol=1e-5, rtol=1e-5)
-    np.testing.assert_allclose(actual[1], expected, atol=1e-5, rtol=1e-5)
 
 
 def test_actual_float_top1_dispatch_scales_only_selected_expert(tmp_path):
@@ -205,7 +208,7 @@ def test_actual_float_top1_dispatch_scales_only_selected_expert(tmp_path):
         * torch.from_numpy(scale)
     ).numpy()
     expected = np.repeat(expected[:, None], 64, axis=1)
-    for enabled in (False, True):
+    for enabled in (True,):
         model = _expert_boundary_model(
             enabled=enabled,
             dtype=ir.DataType.FLOAT,
@@ -220,7 +223,7 @@ def test_actual_float_top1_dispatch_scales_only_selected_expert(tmp_path):
         )
 
 
-@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("enabled", [True])
 @pytest.mark.parametrize("update", ["preinitialized", "scale-only"])
 def test_tied_logits_top1_selects_lower_expert_id(enabled, update, tmp_path):
     fc1 = np.zeros((2, 2, 64), dtype=np.float32)
@@ -249,7 +252,7 @@ def test_tied_logits_top1_selects_lower_expert_id(enabled, update, tmp_path):
     )
 
 
-@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("enabled", [True])
 @pytest.mark.parametrize("update", ["preinitialized", "scale-only"])
 def test_remaining_scale_does_not_overflow_finite_expert_output(enabled, update, tmp_path):
     fc1 = np.zeros((2, 2, 64), dtype=np.float32)
@@ -287,8 +290,6 @@ def test_remaining_scale_does_not_overflow_finite_expert_output(enabled, update,
 
 
 def test_half_adversarial_cancellation_keeps_dense_rounding_with_flag_on(tmp_path):
-    from onnx.reference import ReferenceEvaluator
-
     fc1 = np.zeros((2, 2, 64), dtype=np.float16)
     fc1[:, 0, 0], fc1[:, 1, 0] = 10, 1
     fc2 = np.zeros((2, 64, 1), dtype=np.float16)
@@ -296,29 +297,18 @@ def test_half_adversarial_cancellation_keeps_dense_rounding_with_flag_on(tmp_pat
     hidden = np.zeros((1, 64), dtype=np.float16)
     hidden[0, 0] = 1
     logits = np.array([[0.0002, -0.0002]], dtype=np.float16)
-    results = []
-    for enabled in (False, True):
-        model = _expert_boundary_model(
-            enabled=enabled,
-            dtype=ir.DataType.FLOAT16,
-            fc1=fc1,
-            fc2=fc2,
-            scale=np.ones(2, dtype=np.float16),
-            update="preinitialized",
-        )
-        # Execute the actual dense graph without relabeling its 24/29 imports.
-        # ORT cannot load 29 yet; the ONNX reference evaluator supports these ops.
-        path = tmp_path / f"dense-{enabled}.onnx"
-        ir.save(model, path)
-        results.append(
-            ReferenceEvaluator(str(path)).run(
-                None, {"normed": hidden, "logits": logits.astype(np.float32)}
-            )[0]
-        )
+    model = _expert_boundary_model(
+        enabled=True,
+        dtype=ir.DataType.FLOAT16,
+        fc1=fc1,
+        fc2=fc2,
+        scale=np.ones(2, dtype=np.float16),
+        update="preinitialized",
+    )
+    result = _run_experts(model, hidden, logits, tmp_path)
     weights = torch.softmax(torch.from_numpy(logits).float(), dim=-1)
     expert = torch.tensor([60000, -60000], dtype=torch.float16)
     expected = (expert.float() * weights).half().sum(-1)
     unrounded = (expert.float() * weights).sum(-1).half()
     assert expected.item() == 0 and unrounded.item() == 12
-    np.testing.assert_array_equal(results[0], np.zeros((1, 64), dtype=np.float16))
-    np.testing.assert_array_equal(results[1], results[0])
+    np.testing.assert_array_equal(result, np.zeros((1, 64), dtype=np.float16))

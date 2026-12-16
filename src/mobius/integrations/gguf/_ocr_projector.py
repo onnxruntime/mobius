@@ -269,8 +269,13 @@ def _map_state(
     *,
     mixed: bool,
 ) -> dict[str, torch.Tensor]:
+    from mobius.integrations.gguf._builder import _reject_packed_routed_experts
     from mobius.integrations.gguf._tensor_processors import _reverse_permute
 
+    _reject_packed_routed_experts(
+        mmproj,
+        name_mapper=lambda name, _: map_ocr_projector_to_onnx(name, projector_type),
+    )
     state: dict[str, torch.Tensor] = {}
     for name in mmproj.tensor_names:
         route = projector_type

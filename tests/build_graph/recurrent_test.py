@@ -24,8 +24,10 @@ from _test_configs import (
 from build_graph._support import (
     _assert_outputs_have_shapes_and_dtypes,
     _make_params,
+    _require_grouped_matmul_schema,
     _run_onnx_checker,
 )
+from mobius._flags import override_flags
 from mobius._registry import registry
 from mobius.integrations.transformers._config_resolver import _default_task_for_model
 from mobius.tasks import get_task
@@ -737,44 +739,36 @@ class TestBuildJambaGraph:
             rope_type=None,
         )
 
-    def test_jamba_builds(self):
-        """Build Jamba model and verify basic graph structure."""
+    def _build_jamba(self, config):
         from mobius._builder import build_from_module
         from mobius.models.jamba import JambaCausalLMModel
         from mobius.tasks import HybridCausalLMTask
 
-        config = self._jamba_config()
-        module = JambaCausalLMModel(config)
-        pkg = build_from_module(module, config, task=HybridCausalLMTask())
-        model = pkg["model"]
+        _require_grouped_matmul_schema()
+        with override_flags(experimental_opset29=True):
+            return build_from_module(
+                JambaCausalLMModel(config),
+                config,
+                task=HybridCausalLMTask(),
+                execution_provider="onnx-standard",
+            )["model"]
 
+    def test_jamba_builds(self):
+        """Build Jamba model and verify basic graph structure."""
+        model = self._build_jamba(self._jamba_config())
         assert model.graph is not None
         assert len(model.graph.inputs) > 0
 
     def test_jamba_has_logits_output(self):
         """Jamba model should produce logits output."""
-        from mobius._builder import build_from_module
-        from mobius.models.jamba import JambaCausalLMModel
-        from mobius.tasks import HybridCausalLMTask
-
-        config = self._jamba_config()
-        module = JambaCausalLMModel(config)
-        pkg = build_from_module(module, config, task=HybridCausalLMTask())
-        model = pkg["model"]
+        model = self._build_jamba(self._jamba_config())
 
         output_names = [o.name for o in model.graph.outputs]
         assert "logits" in output_names
 
     def test_jamba_hybrid_cache_io(self):
         """Verify Jamba has mixed cache outputs (mamba + attention)."""
-        from mobius._builder import build_from_module
-        from mobius.models.jamba import JambaCausalLMModel
-        from mobius.tasks import HybridCausalLMTask
-
-        config = self._jamba_config()
-        module = JambaCausalLMModel(config)
-        pkg = build_from_module(module, config, task=HybridCausalLMTask())
-        model = pkg["model"]
+        model = self._build_jamba(self._jamba_config())
 
         output_names = [o.name for o in model.graph.outputs]
         # Mamba layers (0, 2): conv_state + ssm_state
@@ -838,16 +832,8 @@ class TestBuildJambaGraph:
 
         import onnx_ir as ir
 
-        from mobius._builder import build_from_module
-        from mobius.models.jamba import JambaCausalLMModel
-        from mobius.tasks import HybridCausalLMTask
-
         config = dataclasses.replace(self._jamba_config(), dtype=ir.DataType.FLOAT16)
-        model = build_from_module(
-            JambaCausalLMModel(config),
-            config,
-            task=HybridCausalLMTask(),
-        )["model"]
+        model = self._build_jamba(config)
         softmaxes = [node for node in model.graph if node.op_type == "Softmax"]
         assert softmaxes
         for softmax in softmaxes:
@@ -859,16 +845,8 @@ class TestBuildJambaGraph:
 
         import onnx_ir as ir
 
-        from mobius._builder import build_from_module
-        from mobius.models.jamba import JambaCausalLMModel
-        from mobius.tasks import HybridCausalLMTask
-
         config = dataclasses.replace(self._jamba_config(), dtype=ir.DataType.FLOAT16)
-        model = build_from_module(
-            JambaCausalLMModel(config),
-            config,
-            task=HybridCausalLMTask(),
-        )["model"]
+        model = self._build_jamba(config)
         inputs = {value.name: value for value in model.graph.inputs}
         outputs = {value.name: value for value in model.graph.outputs}
         assert inputs["past_key_values.0.ssm_state"].dtype == ir.DataType.FLOAT16

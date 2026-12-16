@@ -24,8 +24,12 @@ import onnxruntime as ort
 import pytest
 import torch
 
-from mobius._builder import build_from_module
+from mobius._build_context import build_context
+from mobius._builder import _cast_module_dtype, build_from_module
 from mobius._configs import ArchitectureConfig, QuantizationConfig
+from mobius._execution_providers import ep_registry
+from mobius._flags import override_flags
+from mobius._optimizations import optimize_model
 from mobius._registry import registry
 from mobius._testing import count_op_type, create_test_builder, create_test_input, make_config
 from mobius.components._rotary_embedding import initialize_rope
@@ -34,6 +38,7 @@ from mobius.models.glm_moe_dsa import (
     GlmMoeDsaIndexer,
     _indexer_types,
 )
+from mobius.tasks._glm_moe_dsa import GlmMoeDsaTask
 
 transformers = pytest.importorskip("transformers")
 from transformers.models.glm_moe_dsa.configuration_glm_moe_dsa import (  # noqa: E402
@@ -240,10 +245,18 @@ class TestHFConfigExtraction:
 
 
 class TestGlmMoeDsaGraphBuild:
+    @override_flags(experimental_opset29=True)
     def _build(self, **overrides):
         config = _glm_config(**overrides)
         model = GlmMoeDsaCausalLMModel(config)
-        package = build_from_module(model, config, task="glm-moe-dsa")
+        if config.quantization is not None:
+            package = build_from_module(model, config, task="glm-moe-dsa")
+        else:
+            # IndexShare is custom attention; the expert dispatch remains grouped.
+            _cast_module_dtype(model, config.dtype)
+            with build_context(ep_registry.require("onnx-standard"), config.dtype):
+                package = GlmMoeDsaTask().build(model, config)
+            optimize_model(package["model"], dtype=config.dtype)
         return config, package["model"]
 
     def test_dsa_path_emits_one_index_share_per_hidden_layer_and_no_attention(self):
@@ -293,6 +306,7 @@ class TestGlmMoeDsaGraphBuild:
         """
         config, onnx_model = self._build(dtype=ir.DataType.FLOAT16)
         graph = onnx_model.graph
+        assert graph.initializers["model.embed_tokens.weight"].dtype == ir.DataType.FLOAT16
         index_share_nodes = [n for n in graph if n.op_type == "IndexShare"]
         assert len(index_share_nodes) == config.num_hidden_layers
         for node in index_share_nodes:
@@ -328,14 +342,10 @@ class TestGlmMoeDsaGraphBuild:
         assert not any(".self_attn.indexer." in name for name in initializer_names)
         del config
 
-    def test_moe_layers_use_dense_expert_loop_without_quantization(self):
-        """Verify dense per-expert MoE path is used without quantization.
-
-        No quantization configured -> the (already-tested, unchanged)
-        DeepSeek dense per-expert MoE path, not QMoE.
-        """
-        _config, onnx_model = self._build()
+    def test_moe_layers_use_selected_expert_grouped_dispatch_without_quantization(self):
+        config, onnx_model = self._build()
         assert count_op_type(onnx_model.graph, "QMoE") == 0
+        assert count_op_type(onnx_model.graph, "GroupedMatMul") == 3 * config.num_hidden_layers
 
     def test_moe_layers_fuse_to_qmoe_when_quantized(self):
         """Verify quantized MoE layers fuse to a single QMoE node.
@@ -414,6 +424,7 @@ class TestPreprocessWeights:
         assert any(".self_attn.indexer." in k for k in out)
 
     @pytest.mark.parametrize("use_dsa", [True, False], ids=["dsa", "dense"])
+    @override_flags(experimental_opset29=True)
     def test_preprocessed_weights_cover_every_graph_parameter(self, use_dsa: bool):
         config = _glm_config(
             num_hidden_layers=1,
@@ -421,7 +432,11 @@ class TestPreprocessWeights:
             use_dsa=use_dsa,
         )
         model = GlmMoeDsaCausalLMModel(config)
-        graph = build_from_module(model, config, task="glm-moe-dsa")["model"].graph
+        _cast_module_dtype(model, config.dtype)
+        with build_context(ep_registry.require("onnx-standard"), config.dtype):
+            onnx_model = GlmMoeDsaTask().build(model, config)["model"]
+        optimize_model(onnx_model, dtype=config.dtype)
+        graph = onnx_model.graph
         state = {
             name: torch.zeros(tuple(int(d) for d in initializer.shape))
             for name, initializer in graph.initializers.items()

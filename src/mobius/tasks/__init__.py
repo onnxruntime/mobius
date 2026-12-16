@@ -33,6 +33,10 @@ __all__ = [
     "ComponentRole",
     "ComponentSpec",
     "ControlNetTask",
+    "Cosmos3AudioDecoderTask",
+    "Cosmos3MoTContextPrefillTask",
+    "Cosmos3MoTDenoiserTask",
+    "Cosmos3OmniTransformerTask",
     "DeepSeekV4Task",
     "DFlashDraftTask",
     "DraftTargetCausalLMTask",
@@ -118,6 +122,7 @@ __all__ = [
     "VAETask",
     "VideoDenoisingTask",
     "VideoVAETask",
+    "WanVAETask",
     "VisionLanguageTask",
     "VisionEncoderDecoderTask",
     "WorldModelTask",
@@ -186,6 +191,7 @@ from mobius.tasks._hy_v3_mtp import HyV3MtpTask
 from mobius.tasks._image_classification import ImageClassificationTask
 from mobius.tasks._kimi_k3 import KimiK3CausalLMTask
 from mobius.tasks._kimi_linear import KimiLinearCausalLMTask
+from mobius.tasks._lfm3_audio import Lfm3AudioTask
 from mobius.tasks._masked_diffusion import MaskedDiffusionTask
 from mobius.tasks._minimax_music3 import (
     MiniMaxMusic3ConditionTask,
@@ -241,6 +247,13 @@ from mobius.tasks._vision_language_3model import (
     QwenVLTask,
     VisionLanguageTask,
 )
+from mobius.tasks._cosmos3_omni import (
+    Cosmos3AudioDecoderTask,
+    Cosmos3MoTContextPrefillTask,
+    Cosmos3MoTDenoiserTask,
+    Cosmos3OmniTransformerTask,
+    WanVAETask,
+)
 from mobius.tasks._world_model import WorldModelTask
 
 # ---------------------------------------------------------------------------
@@ -256,6 +269,11 @@ TASK_REGISTRY: dict[str, type[ModelTask]] = {
     "codec": CodecTask,
     "clm-scoring": CLMTask,
     "controlnet": ControlNetTask,
+    "cosmos3-audio-decoder": Cosmos3AudioDecoderTask,
+    "cosmos3-mot-context-prefill": Cosmos3MoTContextPrefillTask,
+    "cosmos3-mot-denoiser": Cosmos3MoTDenoiserTask,
+    "cosmos3-omni-transformer": Cosmos3OmniTransformerTask,
+    "wan-vae": WanVAETask,
     "denoising": DenoisingTask,
     "diarization": DiarizationTask,
     "diarization-streaming": DiarizationStreamingTask,
@@ -326,6 +344,7 @@ TASK_REGISTRY: dict[str, type[ModelTask]] = {
     "fastconformer-rnnt": RNNTTask,
     "speech-enhancement": SpeechEnhancementTask,
     "speech-language": SpeechLanguageTask,
+    "lfm3-audio": Lfm3AudioTask,
     "speech-to-text": SpeechToTextTask,
     "ssm-text-generation": SSMCausalLMTask,
     "ssm2-text-generation": SSM2CausalLMTask,

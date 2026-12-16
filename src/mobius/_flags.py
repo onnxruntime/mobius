@@ -87,7 +87,7 @@ class _Flags:
        * - ``experimental_opset29``
          - ``MOBIUS_EXPERIMENTAL_OPSET29``
          - ``False``
-         - Build opset-29 standard MoE/QMoE function fallbacks on non-native EPs.
+         - Build standard opset-29 selected-expert MoE on non-native EPs.
            Native-capable EPs retain opset 24. No runtime support is implied.
        * - ``tencent_q1_0_use_native_2bit``
          - ``MOBIUS_TENCENT_Q1_0_USE_NATIVE_2BIT``
@@ -142,14 +142,14 @@ class _Flags:
     experimental_opset29: bool = dataclasses.field(
         default_factory=lambda: _env_bool("MOBIUS_EXPERIMENTAL_OPSET29", False)
     )
-    """Build experimental opset-29 MoE/QMoE function fallbacks, default off.
+    """Build experimental opset-29 selected-expert floating MoE, default off.
 
     Set ``MOBIUS_EXPERIMENTAL_OPSET29=1`` before importing mobius, or use
     ``override_flags(experimental_opset29=True)`` around the normal build API.
     EPs without fused MoE support construct new graphs and ordinary functions
-    at opset 29, then register and inline standard MoE/QMoE reference functions.
-    Native-capable EPs keep opset 24 and their native calls without fallback ABI
-    restrictions. Flag-off builds and unrelated generic MoE dispatch are unchanged.
+    at opset 29 and can inline the standard float MoE function.
+    Native-capable EPs keep opset 24. The ``onnx-standard`` EP can also lower
+    compatible affine INT4 and INT3 MoE to selected-expert QDQ.
 
     Existing opset-24 models must be rebuilt, not upgraded or relabeled.
     This flag does not imply ORT/EP kernel support. Opset 29 may require
@@ -214,26 +214,6 @@ class _Flags:
     ORT wheel. Default float exports use the portable exact-activation fallback;
     quantized experts fail closed without this opt-in. The flag does not enable
     native dispatch for non-CUDA providers.
-    """
-
-    allow_dense_moe_experts: bool = dataclasses.field(
-        default_factory=lambda: _env_bool("MOBIUS_ALLOW_DENSE_MOE_EXPERTS", False)
-    )
-    """Opt in to exporting routed MoE experts that have no sparse top-k fusion.
-
-    Some quantized MoE checkpoints (notably GLM-5.2 UD-IQ1_{S,M}) lower their
-    routed experts as per-expert native ``pkg.nxrt::BlockQuantizedMatMul`` nodes
-    (IQ1/IQ2/… blocks), for which no sparse ``BlockQuantizedMoE`` fusion exists
-    yet — only the int4 ``MatMulNBits`` dense-fallback → ``com.microsoft::QMoE``
-    rewrite does. Exporting anyway produces a graph that recomputes **every**
-    expert for every token (full expert weight traffic), i.e. dense-all-expert
-    compute with no performance guarantee.
-
-    Default ``False``: :func:`~mobius.integrations.gguf.build_from_gguf` fails
-    closed before export with a typed capability error rather than shipping a
-    silently-dense graph. Set ``MOBIUS_ALLOW_DENSE_MOE_EXPERTS=1`` (or override
-    the flag) only for research / correctness study of the dense fallback. This
-    is **not** a performance path and makes no throughput claim.
     """
 
 

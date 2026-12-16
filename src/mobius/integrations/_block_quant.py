@@ -34,7 +34,7 @@ Crucially, the routed-expert *emission gate*
 runtime can represent these banks and, when it cannot, **fails closed with a
 typed :class:`BlockQuantExportError` naming the exact ABI gap** rather than
 emitting an unrunnable node. As of this writing the ``nxrt`` block-quant ABI
-(``crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_{matmul,moe}.rs``)
+(``crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs``)
 accepts only the interleaved llama.cpp ``block_mxfp4`` layout and the ``iq*``
 GGUF formats — it has **no block-FP8 format** and **no planar-FP4 bank
 layout** — so both quantized families here are typed-rejected.
@@ -735,7 +735,7 @@ def runtime_representation_gap(
         return (
             "nxrt has no block-FP8 BlockFormat: its BlockFormat::parse accepts only "
             f"{sorted(NXRT_BLOCK_FORMATS)} and there is no E4M3-weight x 2D-UE8M0-block-scale "
-            "dequant path in block_quantized_{matmul,moe}.rs. Emitting a block-fp8 "
+            "dequant path in block_quantized_matmul.rs. Emitting a block-fp8 "
             f"projection ({desc.name}, block {desc.block_shape}) would be unrunnable."
         )
 
@@ -800,8 +800,8 @@ def plan_routed_expert_bank(
     if gap is not None:
         raise BlockQuantExportError(
             f"Routed-expert bank ({len(expert_descriptors)} x {first.kind.value}) is not "
-            f"representable by the {runtime!r} runtime, so no BlockQuantizedMoE node is "
-            f"emitted (fail closed, no dense fallback, no dequantization). ABI gap: {gap} "
+            f"representable by the {runtime!r} runtime (no dense fallback or "
+            f"dequantization). ABI gap: {gap} "
             "Resolving this needs a runtime ABI extension (a planar-fp4 / block-fp8 "
             "BlockFormat) or a proven byte-exact planar->interleaved transcode primitive."
         )

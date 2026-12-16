@@ -324,6 +324,10 @@ def test_diffusion_moe_graph_executes_without_cache(model_class, norm_topk_prob)
     import onnx_ir as ir
     import onnxruntime as ort
 
+    from mobius._build_context import build_context
+    from mobius._execution_providers import ep_registry
+    from mobius._flags import override_flags
+    from mobius.functions._lowering_test_utils import expand_grouped_matmul
     from mobius.rewrite_rules._testing_utils import fill_random_weights
 
     config = dataclasses.replace(
@@ -336,8 +340,13 @@ def test_diffusion_moe_graph_executes_without_cache(model_class, norm_topk_prob)
         norm_topk_prob=norm_topk_prob,
     )
     module = model_class(config)
-    model = MaskedDiffusionTask().build(module, config)["model"]
+    with (
+        override_flags(experimental_opset29=True),
+        build_context(ep_registry.require("onnx-standard")),
+    ):
+        model = MaskedDiffusionTask().build(module, config)["model"]
     fill_random_weights(model)
+    assert sum(node.op_type == "GroupedMatMul" for node in model.graph) == 3
 
     assert module.model.layers[0].mlp.gate.norm_topk_prob is norm_topk_prob
     assert [value.name for value in model.graph.inputs] == ["input_ids"]
@@ -348,7 +357,7 @@ def test_diffusion_moe_graph_executes_without_cache(model_class, norm_topk_prob)
     )
 
     session = ort.InferenceSession(
-        ir.serde.serialize_model(model).SerializeToString(),
+        ir.serde.serialize_model(expand_grouped_matmul(model)).SerializeToString(),
         providers=["CPUExecutionProvider"],
     )
     logits, proposed = session.run(

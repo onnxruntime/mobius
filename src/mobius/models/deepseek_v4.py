@@ -363,10 +363,13 @@ class _DeepSeekV4Expert(nn.Module):
     def forward(self, op: OpBuilder, hidden_states: ir.Value):
         gate = self.gate_proj(op, hidden_states)
         up = self.up_proj(op, hidden_states)
+        return self.down_proj(op, self.grouped_activation(op, gate, up))
+
+    def grouped_activation(self, op: OpBuilder, gate: ir.Value, up: ir.Value) -> ir.Value:
         if self.limit > 0:
             gate = op.Clip(gate, None, self.limit)
             up = op.Clip(up, -self.limit, self.limit)
-        return self.down_proj(op, op.Mul(op.Swish(gate), up))
+        return op.Mul(op.Swish(gate), up)
 
 
 class DeepSeekV4MoE(nn.Module):

@@ -166,13 +166,21 @@ class TestBuildStaticCacheGraph:
 
     def test_static_cache_moe_graph_builds(self):
         """Build a MoE model (qwen2_moe) with static cache."""
-        model, _config = self._build_static_cache_model(
-            model_type="qwen2_moe",
-            num_local_experts=4,
-            num_experts_per_tok=2,
-            attn_qkv_bias=True,
-            shared_expert_intermediate_size=64,
-        )
+        from mobius._build_context import build_context
+        from mobius._execution_providers import ep_registry
+        from mobius._flags import override_flags
+
+        with (
+            override_flags(experimental_opset29=True),
+            build_context(ep_registry.require("onnx-standard")),
+        ):
+            model, _config = self._build_static_cache_model(
+                model_type="qwen2_moe",
+                num_local_experts=4,
+                num_experts_per_tok=2,
+                attn_qkv_bias=True,
+                shared_expert_intermediate_size=64,
+            )
 
         assert model.graph is not None
         assert len(model.graph.inputs) > 0

@@ -37,6 +37,7 @@ from mobius._build_context import ep_capabilities, is_prefill_prefix_pruning_ena
 from mobius._configs import ArchitectureConfig, Gemma4Config, QuantizationConfig
 from mobius._constants import GEMMA4_CUSTOM_GEGLU_METADATA_KEY
 from mobius._flags import flags
+from mobius._moe_policy import require_grouped_moe, supports_native_moe, unsupported_moe
 from mobius._weight_utils import (
     QMoEQuantizationLayout,
     is_packed_quant_key,
@@ -63,6 +64,7 @@ from mobius.components import (
 from mobius.components._activations import get_activation
 from mobius.components._gemma4_audio import Gemma4AudioEncoder
 from mobius.components._mlp import GatedMLP
+from mobius.integrations.quark import dequantize_quark_projections
 from mobius.models.base import CausalLMModel, _retain_last_sequence_token
 from mobius.models.gemma3_text import Gemma3TextScaledWordEmbedding
 
@@ -124,13 +126,13 @@ def _expert_quantization(
     if quantization is None or not quantization.quantize_moe:
         return None
     if not flags.gemma4_custom_geglu:
-        raise NotImplementedError(
+        raise unsupported_moe(
             "Quantized Gemma4 GEGLU experts require explicit custom-runtime opt-in: "
             "MOBIUS_GEMMA4_CUSTOM_GEGLU=1 (or override_flags(gemma4_custom_geglu=True)). "
             "Unmodified released ORT support is unverified."
         )
     if config.dtype not in {ir.DataType.FLOAT16, ir.DataType.BFLOAT16}:
-        raise NotImplementedError("Quantized Gemma4 MoE requires FLOAT16 or BFLOAT16.")
+        raise unsupported_moe("Quantized Gemma4 MoE requires FLOAT16 or BFLOAT16.")
     layout = resolve_qmoe_quantization(quantization, _expert_source_paths(layer_idx))
     if (
         config.disable_qmoe
@@ -141,7 +143,7 @@ def _expert_quantization(
             for projection in (layout.fc1, layout.fc2)
         )
     ):
-        raise NotImplementedError(
+        raise unsupported_moe(
             "Quantized Gemma4 MoE experts require Olive integer-affine INT4, "
             "tanh-GELU, and native QMoE enabled."
         )
@@ -237,29 +239,161 @@ def _extract_native_expert_weights(
     return result
 
 
+# Per-layer-embedding (PLE) projections. ``per_layer_input_gate``/
+# ``per_layer_projection`` are built per layer via
+# ``_per_layer_projection_linear_class``; ``per_layer_model_projection`` is built
+# via ``_per_layer_model_projection_linear_class`` in ``Gemma4EmbeddingModel``
+# (the split embedding component). Each may choose ``QuantizedLinear`` when the
+# checkpoint supplies real quantized weights for that specific module.
+#
+# ``Gemma4TextModel`` -- the fused single-graph text model -- still hardcodes
+# ``per_layer_model_projection`` to plain float ``Linear`` unconditionally: it
+# additionally splits that tensor by row below (``_split_per_layer_projection_weight``),
+# which is only meaningful on an unpacked dense tensor, and only the fused model
+# needs a producer/consumer split at all (the split embedding component computes
+# every layer's per-layer input uniformly, no split required).
+
+
+_GEMMA4_PER_LAYER_PROJECTIONS: tuple[str, ...] = (
+    "per_layer_input_gate",
+    "per_layer_projection",
+)
+
+
+def _dequantize_float_only_projections(
+    state_dict: dict[str, torch.Tensor],
+    config: Gemma4Config,
+) -> None:
+    """Reconstruct dense weights for PLE projections the graph keeps float.
+
+    All three PLE projections (``per_layer_input_gate``, ``per_layer_projection``,
+    ``per_layer_model_projection``) are only dequantized here when that specific
+    module's resolution says "not quantized" (``_per_layer_projection_linear_class``
+    / ``_per_layer_model_projection_linear_class`` returns ``None`` -- construction
+    built a plain ``Linear`` there). When it resolves to "quantized", construction
+    already built a ``QuantizedLinear``, and the packed sidecars must pass through
+    to ``preprocess_quantized_weights``/``preprocess_quark_weights`` untouched
+    instead of being dequantized here -- doing both would leave construction and
+    weight loading disagreeing about the module's type.
+    """
+    quantization = _active_quantization(config.quantization)
+    if quantization is None or quantization.quant_method != "quark":
+        return
+    stems: set[str] = set()
+    for key in state_dict:
+        if not key.endswith(".weight_scale"):
+            continue
+        stem = key[: -len(".weight_scale")]
+        if stem.endswith("per_layer_model_projection"):
+            if _per_layer_model_projection_linear_class(config) is None:
+                stems.add(stem)
+            continue
+        projection = next((p for p in _GEMMA4_PER_LAYER_PROJECTIONS if stem.endswith(p)), None)
+        if projection is None:
+            continue
+        parts = stem.split(".")
+        try:
+            layer_idx = int(parts[parts.index("layers") + 1])
+        except (ValueError, IndexError):
+            continue
+        if _per_layer_projection_linear_class(config, layer_idx, projection) is None:
+            stems.add(stem)
+    if not stems:
+        return
+    # float32 avoids double-rounding here; the weight loader casts each tensor
+    # to its initializer's declared dtype at save time.
+    dequantize_quark_projections(
+        state_dict,
+        stems,
+        bits=quantization.bits,
+        group_size=quantization.group_size,
+        dtype=torch.float32,
+    )
+
+
 def _split_per_layer_projection_weight(
     state_dict: dict[str, torch.Tensor],
     prefix: str,
     config: Gemma4Config,
 ) -> None:
-    """Split the packed PLE projection at the first KV-sharing layer."""
+    """Split the packed PLE projection at the first KV-sharing layer.
+
+    Three input layouts reach here, discriminated by which sidecars are present
+    rather than by shape alone (a packed tensor can share dim 0 with a dense one):
+
+    * ``MatMulNBits`` ``[N, n_blocks, blob]`` with ``.scales``/``.zero_points`` --
+      the split-embedding path runs after ``preprocess_quantized_weights``.
+    * raw Quark ``[K, N/8]`` with ``.weight_scale``/``.weight_zero_point``.
+    * dense ``[N, K]``.
+
+    Quantized modules reach here still packed by design (see
+    ``_dequantize_float_only_projections``).
+    """
     shared_layers = config.num_kv_shared_layers
     per_layer_dim = config.hidden_size_per_layer_input
     if not shared_layers or not per_layer_dim:
         return
-
-    weight_key = f"{prefix}per_layer_model_projection.weight"
-    weight = state_dict.get(weight_key)
+    base = f"{prefix}per_layer_model_projection"
+    cons = f"{base}_consumer"
+    weight = state_dict.get(f"{base}.weight")
     if weight is None:
         return
+    expected = config.num_hidden_layers * per_layer_dim
+    producer = (config.num_hidden_layers - shared_layers) * per_layer_dim
+    consumer = expected - producer
 
-    expected_rows = config.num_hidden_layers * per_layer_dim
-    if weight.shape[0] != expected_rows:
-        raise ValueError(f"{weight_key} dim 0 expected {expected_rows}, got {weight.shape[0]}")
-    producer_rows = (config.num_hidden_layers - shared_layers) * per_layer_dim
-    producer, consumer = weight.split([producer_rows, expected_rows - producer_rows], dim=0)
-    state_dict[weight_key] = producer.contiguous()
-    state_dict[f"{prefix}per_layer_model_projection_consumer.weight"] = consumer.contiguous()
+    # Already normalized to the MatMulNBits layout: the payload splits along
+    # dim 0 like a dense weight, but .scales/.zero_points are indexed by the
+    # same N and must be split with it or the consumer cannot bind.
+    normalized_scales = state_dict.get(f"{base}.scales")
+    if normalized_scales is not None:
+        if weight.shape[0] != expected:
+            raise ValueError(f"{base}.weight dim 0 expected {expected}, got {weight.shape[0]}")
+        if normalized_scales.shape[0] != expected:
+            raise ValueError(
+                f"{base}.scales dim 0 expected {expected}, got {normalized_scales.shape[0]}"
+            )
+        pw, cw = weight.split([producer, consumer], dim=0)
+        state_dict[f"{base}.weight"] = pw.contiguous()
+        state_dict[f"{cons}.weight"] = cw.contiguous()
+        ps, cs = normalized_scales.split([producer, consumer], dim=0)
+        state_dict[f"{base}.scales"] = ps.contiguous()
+        state_dict[f"{cons}.scales"] = cs.contiguous()
+        zero_points = state_dict.get(f"{base}.zero_points")
+        if zero_points is not None:
+            pz, cz = zero_points.split([producer, consumer], dim=0)
+            state_dict[f"{base}.zero_points"] = pz.contiguous()
+            state_dict[f"{cons}.zero_points"] = cz.contiguous()
+        return
+
+    scale = state_dict.get(f"{base}.weight_scale")
+    if scale is None:
+        if weight.shape[0] == expected:
+            pw, cw = weight.split([producer, consumer], dim=0)
+            state_dict[f"{base}.weight"] = pw.contiguous()
+            state_dict[f"{cons}.weight"] = cw.contiguous()
+            return
+        raise ValueError(f"{base}.weight dim 0 expected {expected}, got {weight.shape[0]}")
+    pack = 8
+    if scale.shape[-1] != expected:
+        raise ValueError(
+            f"{base}.weight_scale dim -1 expected {expected}, got {scale.shape[-1]}"
+        )
+    if weight.shape[1] * pack != expected:
+        raise ValueError(f"{base}.weight dim 1 {weight.shape[1]} * {pack} != {expected}")
+    if producer % pack or consumer % pack:
+        raise ValueError(f"PLE split {producer}/{consumer} not divisible by {pack}")
+    pw, cw = weight.split([producer // pack, consumer // pack], dim=1)
+    state_dict[f"{base}.weight"] = pw.contiguous()
+    state_dict[f"{cons}.weight"] = cw.contiguous()
+    ps, cs = scale.split([producer, consumer], dim=-1)
+    state_dict[f"{base}.weight_scale"] = ps.contiguous()
+    state_dict[f"{cons}.weight_scale"] = cs.contiguous()
+    zp = state_dict.get(f"{base}.weight_zero_point")
+    if zp is not None:
+        pz, cz = zp.split([producer // pack, consumer // pack], dim=-1)
+        state_dict[f"{base}.weight_zero_point"] = pz.contiguous()
+        state_dict[f"{cons}.weight_zero_point"] = cz.contiguous()
 
 
 def _typed_scalar_constant(op: OpBuilder, value: float, dtype: ir.DataType) -> ir.Value:
@@ -377,6 +511,55 @@ def _text_linear_class(config: Gemma4Config) -> type | None:
         config,
         _component_quantization_config(config, "decoder"),
     )
+
+
+def _per_layer_projection_linear_class(
+    config: Gemma4Config, layer_idx: int, projection: str
+) -> type | None:
+    """QuantizedLinear factory for one per-layer-embedding (PLE) projection.
+
+    ``_text_linear_class`` is a per-component decision applied uniformly to every
+    decoder projection, so it cannot see a ``modules_to_not_convert``/``overrides``
+    pattern that targets one specific submodule (e.g. a checkpoint that quantizes
+    every attention/MLP projection but explicitly excludes ``per_layer_input_gate``).
+    Resolve per-module here via ``QuantizationConfig.for_module`` against the
+    literal HF dotted path, so a checkpoint that supplies real quantized weights for
+    this exact projection gets ``QuantizedLinear``, and one that excludes it keeps
+    plain float — matching whatever the checkpoint actually declares, for any
+    quant_method (awq/gptq/olive/quark).
+    """
+    quantization = _component_quantization_config(config, "decoder")
+    if quantization is None:
+        return None
+    source_path = f"model.language_model.layers.{layer_idx}.{projection}"
+    quantization = quantization.for_module((source_path,))
+    return _quantized_linear_class(config, quantization) if quantization else None
+
+
+def _per_layer_model_projection_linear_class(config: Gemma4Config) -> type | None:
+    """QuantizedLinear factory for ``per_layer_model_projection``, or ``None``.
+
+    ``_embedding_linear_class``/``_component_quantization_config`` categorically
+    return ``None`` for the ``embedding`` component on the root-quantization path
+    ("a top-level module plan does not opt package components into quantization
+    ... only legacy flags or an explicit component mapping do that") -- a
+    deliberate opt-in gate meant for embedding *tables* (``GatherBlockQuantized``),
+    not this module. ``per_layer_model_projection`` is an ordinary linear
+    projection that some checkpoints (e.g. AMD Quark AWQ) supply real quantized
+    weights for independently of that gate, so on that root path resolve it
+    directly against the root ``QuantizationConfig`` instead of going through the
+    categorical veto. When an explicit ``component_quantization`` mapping *is*
+    given, honour the embedding component's own layout as usual -- the veto
+    bypass is only for the implicit root-quantization case.
+    """
+    quantization = _component_quantization_config(config, "embedding")
+    if quantization is None and config.component_quantization is None:
+        quantization = _active_quantization(config.quantization)
+    if quantization is None:
+        return None
+    source_path = "model.language_model.per_layer_model_projection"
+    quantization = quantization.for_module((source_path,))
+    return _quantized_linear_class(config, quantization) if quantization else None
 
 
 def _embedding_linear_class(config: Gemma4Config) -> type | None:
@@ -524,6 +707,7 @@ def _preprocess_component_quantized_weights(
         "olive",
         "gptq",
         "awq",
+        "quark",
     }:
         return state_dict
     apply_tie = config.tie_word_embeddings and any(
@@ -537,7 +721,10 @@ def _preprocess_component_quantized_weights(
         embed_key="embedding.embed_tokens.weight",
         head_key="decoder.lm_head.weight",
         qmoe_target_path=None,
-        reject_quantized_embeddings_lm_head=True,
+        reject_quantized_embeddings=True,
+        # A quantized LM head is supported: the decoder builds a MatMulNBits
+        # head exactly as the text-only monolith does.
+        reject_quantized_lm_head=False,
     )
 
 
@@ -1744,11 +1931,18 @@ class Gemma4DecoderLayer(nn.Module):
 
         self._per_layer_dim = config.hidden_size_per_layer_input
         if self._per_layer_dim > 0:
-            linear_class = _text_linear_class(config) or Linear
-            self.per_layer_input_gate = linear_class(
+            gate_class = (
+                _per_layer_projection_linear_class(config, layer_idx, "per_layer_input_gate")
+                or Linear
+            )
+            proj_class = (
+                _per_layer_projection_linear_class(config, layer_idx, "per_layer_projection")
+                or Linear
+            )
+            self.per_layer_input_gate = gate_class(
                 config.hidden_size, self._per_layer_dim, bias=False
             )
-            self.per_layer_projection = linear_class(
+            self.per_layer_projection = proj_class(
                 self._per_layer_dim, config.hidden_size, bias=False
             )
             self.post_per_layer_input_norm = RMSNorm(
@@ -1892,8 +2086,8 @@ class Gemma4DecoderLayer(nn.Module):
             caps = ep_capabilities()
             custom_geglu = caps.name == "cuda" and flags.gemma4_custom_geglu
             if self.moe is not None:
-                if not (caps.supports_fused_moe and custom_geglu):
-                    raise NotImplementedError(
+                if not (supports_native_moe(packed=True) and custom_geglu):
+                    raise unsupported_moe(
                         "Quantized Gemma4 MoE requires a GEGLU-capable custom CUDA runtime "
                         "and MOBIUS_GEMMA4_CUSTOM_GEGLU=1."
                     )
@@ -1902,7 +2096,7 @@ class Gemma4DecoderLayer(nn.Module):
                     normed_flat,
                 )
             elif (
-                caps.supports_fused_moe
+                supports_native_moe()
                 and self._fused_moe_activation is not None
                 and (self._fused_moe_activation != "geglu" or custom_geglu)
             ):
@@ -1969,10 +2163,9 @@ class Gemma4DecoderLayer(nn.Module):
                     moe_result = _mark_custom_geglu_runtime(moe_result)
                 moe_out_flat = op.CastLike(moe_result, normed_flat)  # [B*S, H]
             else:
-                # EPs without fused MoE support fall back to a static
-                # per-expert unroll.
+                require_grouped_moe()
                 router_logits = self.router(op, residual_flat)
-                moe_out_flat = self._dispatch_moe_fallback(
+                moe_out_flat = self._dispatch_grouped_moe(
                     op,
                     normed_flat,
                     op.Softmax(op.Cast(router_logits, to=ir.DataType.FLOAT), axis=-1),
@@ -2002,30 +2195,13 @@ class Gemma4DecoderLayer(nn.Module):
 
         return hidden_states, present_key_value
 
-    def _dispatch_moe_fallback(
+    def _dispatch_grouped_moe(
         self,
         op: OpBuilder,
         normed_flat: ir.Value,
         router_probs: ir.Value,
     ) -> ir.Value:
-        """Fallback expert dispatch when the fused MoE op is unavailable.
-
-        Vectorized dense evaluation: every expert is evaluated for every token
-        with batched ``Einsum`` GEMMs, then masked by a scattered top-K routing
-        weight. This emits O(1) ONNX nodes per layer (independent of expert
-        count), unlike a per-expert static unroll which produces O(E x K) nodes
-        (~6k per layer at E=128/K=8 — impractical for large MoE checkpoints).
-
-        This preserves the reference activation and routing boundaries, but
-        kernel-dependent accumulation still requires numerical qualification.
-
-        Args:
-            normed_flat: [T, H] — pre-normed input for the experts (T = B*S).
-            router_probs: [T, E] — full softmax router probabilities.
-
-        Returns:
-            [T, H] — weighted sum of expert outputs.
-        """
+        """Apply exact expert activation and scaling to the selected routes."""
         moe_inter = self._moe_intermediate_size
 
         # Top-K selection: top_weights_raw/top_indices both [T, K]
@@ -2042,54 +2218,31 @@ class Gemma4DecoderLayer(nn.Module):
         pes_topk = op.Gather(self.router.per_expert_scale, top_indices, axis=0)  # [T, K]
         top_weights = op.Mul(top_weights, op.CastLike(pes_topk, top_weights))  # [T, K]
 
-        # Scatter the renormalized top-K weights back to a dense [T, E] vector.
-        num_tokens = op.Shape(normed_flat, start=0, end=1)  # [1]
-        dense_shape = op.Concat(
-            num_tokens, op.Constant(value_ints=[self._num_experts]), axis=0
-        )  # [T, E]
-        dense_w = op.CastLike(
-            op.ConstantOfShape(dense_shape, value=ir.tensor(np.zeros(1, dtype=np.float32))),
-            top_weights,
-        )
-        selected = op.ScatterElements(
-            op.Cast(dense_w, to=ir.DataType.BOOL),
-            top_indices,
-            op.ConstantOfShape(
-                op.Shape(top_indices), value=ir.tensor(np.ones(1, dtype=np.bool_))
-            ),
-            axis=1,
-        )  # [T, E], independent of routing weights or learned expert scales
-        dense_w = op.ScatterElements(dense_w, top_indices, top_weights, axis=1)  # [T, E]
-
         # fc1_experts_weights [E, 2*moe_inter, H] stores gate rows then up rows.
         gate_w = op.Slice(self.fc1_experts_weights, [0], [moe_inter], [1])  # [E, moe_inter, H]
         up_w = op.Slice(
             self.fc1_experts_weights, [moe_inter], [2 * moe_inter], [1]
         )  # [E, moe_inter, H]
 
-        # Dense per-expert gate/up projections: [T, H] x [E, moe_inter, H] -> [T, E, moe_inter]
-        gate = op.Einsum(normed_flat, gate_w, equation="th,eih->tei")
-        up = op.Einsum(normed_flat, up_w, equation="th,eih->tei")
+        gate = op.GroupedMatMul(normed_flat, gate_w, top_indices, transB=1)
+        up = op.GroupedMatMul(normed_flat, up_w, top_indices, transB=1)
         # Exact expert activation via ACT2FN: ``gelu_pytorch_tanh`` -> tanh-approx
         # GELU, bare ``gelu`` -> erf GELU, ``silu``/``swish`` -> Swish, etc. This
         # preserves the distinction between erf GELU and tanh-GEGLU.
         activated = self._moe_act_fn(op, gate)
-        inter = op.Mul(activated, up)  # [T, E, moe_inter]
-
-        # Down projection: [T, E, moe_inter] x [E, H, moe_inter] -> [T, E, H]
-        expert_out = op.Einsum(inter, self.fc2_experts_weights, equation="tei,ehi->teh")
-
-        # Sparse HF dispatch never evaluates unselected experts. Multiplying
-        # their nonfinite outputs by zero would contaminate selected results.
-        expert_out = op.Where(
-            op.Unsqueeze(selected, [2]), expert_out, op.CastLike(0.0, expert_out)
+        inter = op.Mul(activated, up)  # [T, k, moe_inter]
+        expert_out = op.GroupedMatMul(
+            op.Reshape(inter, [-1, moe_inter]),
+            self.fc2_experts_weights,
+            op.Reshape(top_indices, [-1, 1]),
+            transB=1,
         )
-        # Weight by the dense routing vector and sum over experts.
+        expert_out = op.Reshape(expert_out, [-1, self._top_k, self._hidden_size])
         # HF rounds each FP32-weighted contribution back to the expert dtype.
         weighted = op.CastLike(
-            op.Mul(op.Cast(expert_out, to=ir.DataType.FLOAT), op.Unsqueeze(dense_w, [2])),
+            op.Mul(op.Cast(expert_out, to=ir.DataType.FLOAT), op.Unsqueeze(top_weights, [2])),
             expert_out,
-        )  # [T, E, H] * [T, E, 1]
+        )
         return op.ReduceSum(weighted, [1], keepdims=0)  # [T, H]
 
 
@@ -2279,13 +2432,14 @@ class Gemma4TextModel(nn.Module):
                     for _ in range(self._num_layers)
                 ]
             )
-            self.per_layer_model_projection = Linear(
+            _ple_linear = _per_layer_model_projection_linear_class(config) or Linear
+            self.per_layer_model_projection = _ple_linear(
                 config.hidden_size,
                 self._first_kv_shared_layer * self._per_layer_dim,
                 bias=False,
             )
             if self._first_kv_shared_layer < self._num_layers:
-                self.per_layer_model_projection_consumer = Linear(
+                self.per_layer_model_projection_consumer = _ple_linear(
                     config.hidden_size,
                     (self._num_layers - self._first_kv_shared_layer) * self._per_layer_dim,
                     bias=False,
@@ -2882,6 +3036,7 @@ class Gemma4CausalLMModel(CausalLMModel):
         native = _extract_native_expert_weights(state_dict, config, prefix="model.")
         # Map HF expert weight names and fold expert output scales.
         _remap_moe_expert_weights(state_dict, self.config)
+        _dequantize_float_only_projections(state_dict, self.config)
         _split_per_layer_projection_weight(state_dict, "model.", self.config)
         return super().preprocess_weights(state_dict) | native
 
@@ -2951,6 +3106,7 @@ class _Gemma4DecoderModel(nn.Module):
         self, state_dict: dict[str, torch.Tensor]
     ) -> dict[str, torch.Tensor]:
         state_dict = vlm_decoder_weights(state_dict, tie=self.config.tie_word_embeddings)
+        _dequantize_float_only_projections(state_dict, self.config)
         _split_per_layer_projection_weight(state_dict, "model.", self.config)
         # For WebGPU: split the fused [V, L*D] per-layer embedding into L separate [V, D] tables.
         per_layer_dim = self.config.hidden_size_per_layer_input
@@ -3118,7 +3274,7 @@ class Gemma4EmbeddingModel(nn.Module):
                 float(self._per_layer_dim**0.5),
                 component="embedding",
             )
-            linear_class = _embedding_linear_class(config) or Linear
+            linear_class = _per_layer_model_projection_linear_class(config) or Linear
             self.per_layer_model_projection = linear_class(
                 config.hidden_size,
                 config.num_hidden_layers * self._per_layer_dim,
@@ -3704,6 +3860,16 @@ class Gemma4Model(nn.Module):
             for key, value in state_dict.items()
         }
 
+        # The split decoder builds per_layer_input_gate / per_layer_projection as
+        # float Linear, and the embedding builds per_layer_model_projection as
+        # float too (_embedding_linear_class returns None unless an explicit
+        # component_quantization opts in). A checkpoint that quantized them --
+        # AMD Quark does -- must be reconstructed here, before the component
+        # router runs: the router keys off the ``.weight_scale`` sidecars, so a
+        # packed [N, blocks, bytes] tensor would otherwise reach a float
+        # initializer and fail its shape check.
+        _dequantize_float_only_projections(state_dict, self.config)
+
         # Synthesize lm_head from embed_tokens when weights are tied. For a
         # float checkpoint this copies ``embed_tokens.weight``; for a quantized
         # checkpoint the tied MatMulNBits head tensors (weight/scales/
@@ -3711,7 +3877,20 @@ class Gemma4Model(nn.Module):
         if self.config.tie_word_embeddings:
             embed_key = "language_model.embed_tokens.weight"
             head_key = "language_model.lm_head.weight"
-            if head_key not in state_dict and embed_key in state_dict:
+            # A Quark checkpoint stores the head PACKED under the bare
+            # ``lm_head.*`` stem (no ``language_model.`` prefix) with
+            # ``.weight_scale``/``.weight_zero_point`` sidecars. Testing only
+            # for the float ``head_key`` reports "missing" for such a head and
+            # synthesizes the embed table over it -- the renamer maps both onto
+            # ``decoder.lm_head.weight`` and the float (appended later) wins,
+            # leaving a [vocab, hidden] float beside live packed sidecars.
+            head_present = any(
+                key == head_key
+                or key == "lm_head.weight"
+                or key.startswith(("lm_head.weight_", head_key + "_"))
+                for key in state_dict
+            )
+            if not head_present and embed_key in state_dict:
                 state_dict[head_key] = state_dict[embed_key]
 
         renamed: dict[str, torch.Tensor] = {}
@@ -3954,7 +4133,20 @@ class Gemma4UnifiedModel(nn.Module):
         if self.config.tie_word_embeddings:
             embed_key = "language_model.embed_tokens.weight"
             head_key = "language_model.lm_head.weight"
-            if head_key not in state_dict and embed_key in state_dict:
+            # A Quark checkpoint stores the head PACKED under the bare
+            # ``lm_head.*`` stem (no ``language_model.`` prefix) with
+            # ``.weight_scale``/``.weight_zero_point`` sidecars. Testing only
+            # for the float ``head_key`` reports "missing" for such a head and
+            # synthesizes the embed table over it -- the renamer maps both onto
+            # ``decoder.lm_head.weight`` and the float (appended later) wins,
+            # leaving a [vocab, hidden] float beside live packed sidecars.
+            head_present = any(
+                key == head_key
+                or key == "lm_head.weight"
+                or key.startswith(("lm_head.weight_", head_key + "_"))
+                for key in state_dict
+            )
+            if not head_present and embed_key in state_dict:
                 state_dict[head_key] = state_dict[embed_key]
 
         renamed: dict[str, torch.Tensor] = {}

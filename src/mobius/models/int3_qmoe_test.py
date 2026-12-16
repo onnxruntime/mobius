@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Offline QMoE bit-width matrix tests; no INT3 runtime execution is claimed."""
+"""Offline packed MoE checkpoint and standard INT3 export tests."""
 
 from __future__ import annotations
 
@@ -12,13 +12,16 @@ import itertools
 import threading
 import weakref
 
+import onnx
 import onnx_ir as ir
 import pytest
 import torch
 from onnx_ir import tensor_adapters
 
+from mobius import SparseMoEExportError
 from mobius._builder import build_from_module
 from mobius._configs import QuantizationConfig, QuantizationOverride
+from mobius._flags import override_flags
 from mobius._model_package import ModelPackage
 from mobius._testing import create_test_builder, create_test_input, make_config
 from mobius.components._moe import _interleave_gate_up_rows
@@ -28,6 +31,14 @@ _ROOT = "model.layers.0.mlp"
 _E, _H, _I, _BLOCK = 2, 64, 32, 32
 _PAIRS = tuple(itertools.product((2, 3, 4, 8), repeat=2))
 _INT3_PAIRS = tuple(pair for pair in _PAIRS if 3 in pair)
+_requires_unpack = pytest.mark.skipif(
+    not onnx.defs.has("Unpack", 29), reason="requires Unpack-29"
+)
+
+
+def _build_standard(module, config):
+    with override_flags(experimental_opset29=True):
+        return build_from_module(module, config, execution_provider="onnx-standard")
 
 
 def _pack_oracle(codes: torch.Tensor, bits: int) -> torch.Tensor:
@@ -105,7 +116,8 @@ def _state(fc1: int, fc2: int, dtype: torch.dtype = torch.float16):
 
 @pytest.mark.parametrize("fc1,fc2", _INT3_PAIRS)
 @pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16, ir.DataType.BFLOAT16])
-def test_int3_fused_export_preserves_bytes_order_scales_and_external_data(
+@_requires_unpack
+def test_int3_grouped_export_preserves_bytes_order_scales_and_external_data(
     tmp_path, fc1, fc2, dtype
 ):
     torch_dtype = tensor_adapters.to_torch_dtype(dtype)
@@ -113,7 +125,7 @@ def test_int3_fused_export_preserves_bytes_order_scales_and_external_data(
     raw = _state(fc1, fc2, torch_dtype)
     module = MoECausalLMModel(config)
     processed = module.preprocess_weights(dict(raw))
-    package = build_from_module(module, config)
+    package = _build_standard(module, config)
     for name, parameter in module.named_parameters():
         if name not in processed:
             processed[name] = torch.zeros(
@@ -124,28 +136,18 @@ def test_int3_fused_export_preserves_bytes_order_scales_and_external_data(
     package.save(str(tmp_path), progress_bar=False)
 
     graph = ModelPackage.load(str(tmp_path))["model"].graph
-    qmoe = next(node for node in graph if node.op_type == "QMoE")
-    for name, value in (
-        ("quant_type", "int"),
-        ("weights_prepacked", 0),
-        ("block_size", _BLOCK),
-        ("fc1_expert_weight_bits", fc1),
-        ("fc2_expert_weight_bits", fc2),
-        ("fc3_expert_weight_bits", fc1),
-        ("swiglu_fusion", 1),
-    ):
-        assert qmoe.attributes[name].value == value
-    assert "draft" in qmoe.metadata_props["mobius.int3_qmoe.format"]
-    assert "unqualified" in qmoe.metadata_props["mobius.int3_qmoe.runtime_support"]
-    assert qmoe.inputs[11] is None
-    assert qmoe.inputs[12] is None
-    for projection, bits, slot, scale_slot, rows, k in (
-        ("gate_up_proj", fc1, 2, 3, 2 * _I, _H),
-        ("down_proj", fc2, 5, 6, _H, _I),
+    assert not any(node.op_type == "QMoE" for node in graph)
+    assert sum(node.op_type == "GroupedMatMul" for node in graph) == 2
+    assert sum(
+        node.op_type == "Unpack" and node.attributes["bits"].value == 3 for node in graph
+    ) == (fc1, fc2).count(3)
+    for projection, bits, label, rows, k in (
+        ("gate_up_proj", fc1, "fc1", 2 * _I, _H),
+        ("down_proj", fc2, "fc2", _H, _I),
     ):
         stem = f"{_ROOT}.experts.{projection}"
-        weight = qmoe.inputs[slot]
-        scale = qmoe.inputs[scale_slot]
+        weight = graph.initializers[f"{_ROOT}.{label}_experts_weights"]
+        scale = graph.initializers[f"{_ROOT}.{label}_scales"]
         assert weight is not None and weight.const_value is not None
         assert scale is not None and scale.const_value is not None
         actual = torch.from_numpy(weight.const_value.numpy().copy())
@@ -273,6 +275,7 @@ def test_olive_int3_checkpoint_bytes_match_independent_oracle(k):
 
 @pytest.mark.parametrize("fc1,fc2", _INT3_PAIRS)
 @pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16, ir.DataType.BFLOAT16])
+@_requires_unpack
 def test_public_build_loads_local_olive_int3_checkpoint(tmp_path, fc1, fc2, dtype):
     from safetensors.torch import save_file
     from transformers import Qwen3MoeConfig
@@ -321,7 +324,12 @@ def test_public_build_loads_local_olive_int3_checkpoint(tmp_path, fc1, fc2, dtyp
         else:
             raw[name] = tensor
     save_file(raw, str(tmp_path / "model.safetensors"), metadata={"format": "pt"})
-    package = build(str(tmp_path), dtype="f16" if dtype == ir.DataType.FLOAT16 else "bf16")
+    with override_flags(experimental_opset29=True):
+        package = build(
+            str(tmp_path),
+            dtype="f16" if dtype == ir.DataType.FLOAT16 else "bf16",
+            execution_provider="onnx-standard",
+        )
     for suffix in ("fc1_experts_weights", "fc1_scales"):
         value = package["model"].graph.initializers[f"{_ROOT}.{suffix}"].const_value
         assert isinstance(value, ir.LazyTensor)
@@ -329,18 +337,13 @@ def test_public_build_loads_local_olive_int3_checkpoint(tmp_path, fc1, fc2, dtyp
     output = tmp_path / "export"
     package.save(str(output), progress_bar=False)
     graph = ModelPackage.load(str(output))["model"].graph
-    qmoe = next(node for node in graph if node.op_type == "QMoE")
-    assert qmoe.attributes["fc1_expert_weight_bits"].value == fc1
-    assert qmoe.attributes["fc2_expert_weight_bits"].value == fc2
-    assert qmoe.inputs[2].const_value is not None
-    assert qmoe.inputs[5].const_value is not None
+    assert sum(node.op_type == "GroupedMatMul" for node in graph) == 2
+    fc1_weight = graph.initializers[f"{_ROOT}.fc1_experts_weights"].const_value
+    fc2_weight = graph.initializers[f"{_ROOT}.fc2_experts_weights"].const_value
     expected = raw[f"{_ROOT}.experts.gate_up_proj_qweight"]
     expected = expected.reshape(_E, 2, _I, -1).transpose(1, 2).reshape(_E, 2 * _I, -1)
-    assert qmoe.inputs[2].const_value.numpy().tobytes() == expected.numpy().tobytes()
-    assert (
-        qmoe.inputs[5].const_value.numpy().tobytes()
-        == raw[f"{_ROOT}.experts.down_proj_qweight"].numpy().tobytes()
-    )
+    assert fc1_weight.tobytes() == expected.numpy().tobytes()
+    assert fc2_weight.tobytes() == raw[f"{_ROOT}.experts.down_proj_qweight"].numpy().tobytes()
 
 
 @pytest.mark.parametrize("block", [32, 64, 128])
@@ -357,6 +360,7 @@ def test_int3_export_accepts_profile_block_sizes(block):
 
 @pytest.mark.parametrize("fc1,fc2", [(3, 4), (4, 3)])
 @pytest.mark.parametrize("deferred", [False, True])
+@_requires_unpack
 def test_int3_mixed_export_preserves_asymmetric_int4_zero_points(tmp_path, fc1, fc2, deferred):
     config = _config(fc1, fc2)
     projection, label, rows, k = (
@@ -385,7 +389,7 @@ def test_int3_mixed_export_preserves_asymmetric_int4_zero_points(tmp_path, fc1, 
     else:
         assert torch.equal(processed[key], expected)
     assert getattr(module.model.layers[0].mlp, label + "_experts_zero_points") is not None
-    package = build_from_module(module, config)
+    package = _build_standard(module, config)
     for name, parameter in module.named_parameters():
         if name not in processed:
             processed[name] = torch.zeros(
@@ -402,14 +406,18 @@ def test_int3_mixed_export_preserves_asymmetric_int4_zero_points(tmp_path, fc1, 
     assert saved.tobytes() == expected.numpy().tobytes()
 
 
-@pytest.mark.parametrize("fc1,fc2", _PAIRS)
+@pytest.mark.parametrize("fc1,fc2", [pair for pair in _PAIRS if 3 not in pair])
 @pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16, ir.DataType.BFLOAT16])
 def test_qmoe_full_width_matrix_binds_and_round_trips(tmp_path, fc1, fc2, dtype):
     config = _config(fc1, fc2, dtype)
     raw = _state(fc1, fc2, tensor_adapters.to_torch_dtype(dtype))
     module = MoECausalLMModel(config)
     processed = module.preprocess_weights(dict(raw))
-    package = build_from_module(module, config)
+    if 2 in (fc1, fc2):
+        with pytest.raises(SparseMoEExportError, match="no qualified packed bit-width ABI"):
+            build_from_module(module, config, execution_provider="cuda")
+        return
+    package = build_from_module(module, config, execution_provider="cuda")
     for name, parameter in module.named_parameters():
         if name not in processed:
             processed[name] = torch.zeros(
@@ -432,13 +440,6 @@ def test_qmoe_full_width_matrix_binds_and_round_trips(tmp_path, fc1, fc2, dtype)
             ("_scales", "_scales"),
         ):
             expected = raw[f"{_ROOT}.experts.{projection}{source_suffix}"]
-            if 3 in (fc1, fc2) and label == "fc1":
-                expected = (
-                    expected.reshape(_E, 2, _I, -1)
-                    .transpose(1, 2)
-                    .reshape(*expected.shape)
-                    .contiguous()
-                )
             value = graph.initializers[f"{_ROOT}.{label}{target_suffix}"]
             assert value.const_value is not None
             assert (
@@ -505,6 +506,7 @@ def test_non_int3_export_rejects_invalid_scales(fc1, fc2, projection, invalid):
 @pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16, ir.DataType.BFLOAT16])
 @pytest.mark.parametrize("layers", [1, 3])
 @pytest.mark.parametrize("max_workers", [1, 2, 8])
+@_requires_unpack
 def test_int3_deferred_interleave_preserves_storage_and_releases_outputs(
     tmp_path, fc1, fc2, dtype, layers, max_workers
 ):
@@ -562,7 +564,7 @@ def test_int3_deferred_interleave_preserves_storage_and_releases_outputs(
                 processed[f"{root}.fc1_{suffix}"].data_ptr()
                 == raw[f"{root}.experts.gate_up_proj{sidecar}"].data_ptr()
             )
-    package = build_from_module(module, config)
+    package = _build_standard(module, config)
     for name, parameter in module.named_parameters():
         if name not in processed:
             processed[name] = torch.zeros(
@@ -592,11 +594,11 @@ def test_int3_deferred_interleave_preserves_storage_and_releases_outputs(
 
 
 def test_non_int3_export_preserves_weight_loader_scale_conversion(tmp_path):
-    config = _config(2, 8)
+    config = _config(8, 8)
     module = MoECausalLMModel(config)
-    raw = _state(2, 8, torch.float32)
+    raw = _state(8, 8, torch.float32)
     processed = module.preprocess_weights(dict(raw))
-    package = build_from_module(module, config)
+    package = build_from_module(module, config, execution_provider="cuda")
     for name, parameter in module.named_parameters():
         if name not in processed:
             processed[name] = torch.zeros(

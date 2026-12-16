@@ -13,6 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 
+import onnx
 import onnx_ir as ir
 import pytest
 
@@ -229,31 +230,37 @@ def test_nemotron_h_runtime_blocker_is_pinned_without_support_claim() -> None:
     assert all("cannot describe" not in blocker for blocker in record.blockers)
 
 
-def test_nemotron_h_runtime_blocker_graph_census_matches_pinned_config() -> None:
+@pytest.mark.opset29
+@pytest.mark.skipif(
+    not onnx.defs.has("GroupedMatMul", 29),
+    reason="Requires the opset-29 GroupedMatMul schema",
+)
+def test_nemotron_h_runtime_blocker_census_is_not_sparse_route_evidence() -> None:
+    from mobius._build_context import build_context
+    from mobius._execution_providers import ep_registry
+    from mobius._flags import override_flags
+
     evidence = iter_runtime_blocker_evidence()[0]
     config = _pinned_nemotron_h_config()
 
-    raw_graph = (
-        HybridCausalLMTask()
-        .build(
+    with (
+        override_flags(experimental_opset29=True),
+        build_context(ep_registry.require("onnx-standard")),
+    ):
+        raw_graph = (
+            HybridCausalLMTask().build(NemotronHCausalLMModel(config), config)["model"].graph
+        )
+        production_graph = build_from_module(
             NemotronHCausalLMModel(config),
             config,
-        )["model"]
-        .graph
-    )
-    assert len(raw_graph) == evidence.pre_optimization_graph_node_count
-
-    production_graph = build_from_module(
-        NemotronHCausalLMModel(config),
-        config,
-        task="hybrid-text-generation",
-        execution_provider="cpu",
-    )["model"].graph
+            task="hybrid-text-generation",
+            execution_provider="onnx-standard",
+        )["model"].graph
     op_counts = Counter(node.op_type for node in production_graph)
 
-    assert len(production_graph) == evidence.graph_node_count
-    assert len(production_graph.initializers) == evidence.graph_initializer_count
-    assert op_counts["MatMul"] == evidence.graph_matmul_count
+    assert any(node.op_type == "GroupedMatMul" for node in raw_graph)
+    assert op_counts["GroupedMatMul"] > 0
+    assert op_counts["MatMul"] < evidence.graph_matmul_count
     assert len(production_graph.inputs) == 60
     assert len(production_graph.outputs) == 59
 

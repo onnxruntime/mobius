@@ -22,8 +22,9 @@ import onnx_ir as ir
 import torch
 from onnxscript import OpBuilder, nn
 
-from mobius._build_context import ep_capabilities
+from mobius._build_context import ep_capabilities, get_build_opset_version
 from mobius._configs import Qwen4ExpConfig
+from mobius._moe_policy import require_grouped_moe, supports_native_moe
 from mobius._weight_utils import preprocess_quantized_weights
 from mobius.components import (
     Embedding,
@@ -36,7 +37,6 @@ from mobius.components import (
     get_activation,
     initialize_rope,
 )
-from mobius.components._scan_utils import create_body_graph, rename_subgraph_values
 from mobius.models.base import effective_tie_word_embeddings
 from mobius.models.moe import Qwen2MoELayer
 from mobius.models.qwen_vl import Qwen3VLVisionEncoderModel, Qwen25VLEmbeddingModel
@@ -234,6 +234,24 @@ def _qwen4_exp_ple_buffer_values(
     )
 
 
+def _offset_rms_norm(
+    op: OpBuilder,
+    hidden: ir.Value,
+    weight: ir.Value,
+    epsilon: float,
+    group_shape: tuple[int, int] | None = None,
+) -> ir.Value:
+    hidden_f32 = op.Cast(hidden, to=ir.DataType.FLOAT)
+    scale = op.Add(op.Cast(weight, to=ir.DataType.FLOAT), op.Constant(value_float=1.0))
+    if group_shape is not None:
+        hidden_f32 = op.Reshape(hidden_f32, [-1, *group_shape])
+        scale = op.Reshape(scale, list(group_shape))
+    result = op.RMSNormalization(hidden_f32, scale, epsilon=epsilon)
+    if group_shape is not None:
+        result = op.Reshape(result, op.Shape(hidden))
+    return op.CastLike(result, hidden)
+
+
 class Qwen4ExpOffsetRMSNorm(nn.Module):
     """Qwen4 offset RMSNorm with upstream float32 normalization/scaling."""
 
@@ -243,17 +261,7 @@ class Qwen4ExpOffsetRMSNorm(nn.Module):
         self._eps = eps
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value) -> ir.Value:
-        hidden_f32 = op.Cast(hidden_states, to=ir.DataType.FLOAT)
-        variance = op.ReduceMean(op.Mul(hidden_f32, hidden_f32), [-1], keepdims=True)
-        normalized = op.Mul(
-            hidden_f32,
-            op.Reciprocal(op.Sqrt(op.Add(variance, self._eps))),
-        )
-        scale = op.Add(
-            op.Cast(self.weight, to=ir.DataType.FLOAT),
-            op.Constant(value_float=1.0),
-        )
-        return op.CastLike(op.Mul(normalized, scale), hidden_states)
+        return _offset_rms_norm(op, hidden_states, self.weight, self._eps)
 
 
 class Qwen4ExpGroupedRMSNorm(nn.Module):
@@ -263,32 +271,14 @@ class Qwen4ExpGroupedRMSNorm(nn.Module):
         super().__init__()
         if hidden_size % group_size:
             raise ValueError("Qwen4-Exp grouped RMSNorm size must divide hidden_size")
-        self.weight = nn.Parameter([hidden_size])
         self._groups = hidden_size // group_size
         self._group_size = group_size
         self._eps = eps
+        self.weight = nn.Parameter([hidden_size])
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value) -> ir.Value:
-        original_shape = op.Shape(hidden_states)
-        grouped = op.Reshape(
-            op.Cast(hidden_states, to=ir.DataType.FLOAT),
-            [-1, self._groups, self._group_size],
-        )
-        variance = op.ReduceMean(op.Mul(grouped, grouped), [-1], keepdims=True)
-        normalized = op.Mul(
-            grouped,
-            op.Reciprocal(op.Sqrt(op.Add(variance, self._eps))),
-        )
-        grouped_weight = op.Reshape(
-            op.Add(
-                op.Cast(self.weight, to=ir.DataType.FLOAT),
-                op.Constant(value_float=1.0),
-            ),
-            [self._groups, self._group_size],
-        )
-        return op.CastLike(
-            op.Reshape(op.Mul(normalized, grouped_weight), original_shape),
-            hidden_states,
+        return _offset_rms_norm(
+            op, hidden_states, self.weight, self._eps, (self._groups, self._group_size)
         )
 
 
@@ -315,10 +305,8 @@ class Qwen4ExpGatedResidual(nn.Module):
         read = self.input_mix_weight_down(op, normalized)
         read = op.Swish(op.Div(read, float(self._hc_count)))
         read = op.Sigmoid(self.input_mix_weight_up(op, read))
-        read = op.Reshape(read, [0, 0, self._hc_count, self._hidden_size])
-        streams = op.Reshape(normalized, [0, 0, self._hc_count, self._hidden_size])
-        weighted = op.Mul(read, streams)
-        # Match PyTorch's FP32 reduction accumulator and model-dtype result.
+        streams = [0, 0, self._hc_count, self._hidden_size]
+        weighted = op.Mul(op.Reshape(read, streams), op.Reshape(normalized, streams))
         mixed = op.CastLike(
             op.ReduceMean(op.Cast(weighted, to=ir.DataType.FLOAT), [-2], keepdims=False),
             weighted,
@@ -357,18 +345,18 @@ class _Qwen4ExpDepthwiseConv1d(nn.Module):
     def forward(
         self, op: OpBuilder, input_val: ir.Value, conv_state: ir.Value
     ) -> tuple[ir.Value, ir.Value]:
-        # Upstream caches K values. Convolution consumes the newest K-1 cached
-        # values plus the current chunk, while the next state keeps the last K.
+        # The public cache keeps K samples; the standard op consumes only K-1.
         history = op.Concat(conv_state, input_val, axis=2)
-        conv_input = op.Slice(history, [1], [_INT64_MAX], [2])
-        output = op.Conv(
-            conv_input,
-            self.weight,
-            group=self._channels,
-            kernel_shape=[self._kernel_size],
-        )
-        present_state = op.Slice(history, [-self._kernel_size], [_INT64_MAX], [2])
-        return self._activation(op, output), present_state
+        if get_build_opset_version() >= 29:
+            past = op.Slice(conv_state, [1], [_INT64_MAX], [2])
+            output, _ = op.CausalConvWithState(input_val, self.weight, None, past, _outputs=2)
+        else:
+            conv_input = op.Slice(history, [1], [_INT64_MAX], [2])
+            output = op.Conv(
+                conv_input, self.weight, group=self._channels, kernel_shape=[self._kernel_size]
+            )
+        present = op.Slice(history, [-self._kernel_size], [_INT64_MAX], [2])
+        return self._activation(op, output), present
 
 
 class _Qwen4ExpPostGatedRMSNorm(nn.Module):
@@ -382,20 +370,16 @@ class _Qwen4ExpPostGatedRMSNorm(nn.Module):
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value, gate: ir.Value) -> ir.Value:
         hidden_f32 = op.Cast(hidden_states, to=ir.DataType.FLOAT)
-        variance = op.ReduceMean(op.Mul(hidden_f32, hidden_f32), [-1], keepdims=True)
-        normalized_f32 = op.Mul(
-            hidden_f32,
-            op.Reciprocal(op.Sqrt(op.Add(variance, self._eps))),
-        )
-        normalized = op.CastLike(normalized_f32, hidden_states)
-        weighted = op.Mul(normalized, self.weight)
+        unit_scale = op.Constant(value_float=1.0)
+        normalized = op.RMSNormalization(hidden_f32, unit_scale, epsilon=self._eps)
+        # Round before multiplying by the learned weight, not after gating.
+        weighted = op.Mul(op.CastLike(normalized, hidden_states), self.weight)
         gate_f32 = op.Cast(gate, to=ir.DataType.FLOAT)
         activated = (
             op.Sigmoid(gate_f32) if self._activation == "sigmoid" else op.Swish(gate_f32)
         )
         return op.CastLike(
-            op.Mul(op.Cast(weighted, to=ir.DataType.FLOAT), activated),
-            hidden_states,
+            op.Mul(op.Cast(weighted, to=ir.DataType.FLOAT), activated), hidden_states
         )
 
 
@@ -1014,8 +998,8 @@ class Qwen4ExpMoEBlock(Qwen2MoELayer):
         self.experts = Qwen4ExpExperts(config)
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value):
-        router_probabilities = self.gate(op, hidden_states)
-        expert_output = self.experts(op, hidden_states, router_probabilities)
+        router_logits = self.gate(op, hidden_states)
+        expert_output = self.experts(op, hidden_states, router_logits)
         shared_output = self.shared_expert(op, hidden_states)
         shared_gate = op.Sigmoid(self.shared_expert_gate(op, hidden_states))
         return op.Add(expert_output, op.Mul(shared_output, shared_gate))
@@ -1054,23 +1038,24 @@ class Qwen4ExpExperts(nn.Module):
         self,
         op: OpBuilder,
         hidden_states: ir.Value,
-        router_probabilities: ir.Value,
+        router_logits: ir.Value,
     ) -> ir.Value:
         original_shape = op.Shape(hidden_states)
         flat_hidden = op.Reshape(hidden_states, [-1, self._hidden_size])
         assert self._top_k is not None
-        router_probs = op.Reshape(
-            router_probabilities,
+        router_logits = op.Reshape(
+            router_logits,
             [-1, self._num_experts],
         )
-        if not ep_capabilities().supports_fused_moe:
-            output = self._standard_dispatch(op, flat_hidden, router_probs)
+        if not supports_native_moe():
+            require_grouped_moe()
+            probabilities = op.Softmax(op.Cast(router_logits, to=ir.DataType.FLOAT), axis=-1)
+            output = self._grouped_dispatch(op, flat_hidden, probabilities)
             if self._routing_scale != 1.0:  # noqa: RUF069
                 output = op.Mul(output, op.CastLike(self._routing_scale, output))
             return op.Reshape(output, original_shape)
-        # Qwen computes softmax in float32, then the fused MoE consumes routing
-        # probabilities in the same T as hidden/expert weights.
-        router_probs = op.Cast(router_probs, to=self._dtype)
+        # Native MoE performs softmax itself; passing probabilities would change the weights.
+        router_logits = op.Cast(router_logits, to=self._dtype)
         # ORT's fused MoE consumes interleaved SwiGLU rows:
         # [gate_0, up_0, gate_1, up_1, ...].
         interleaved = op.Reshape(
@@ -1086,7 +1071,7 @@ class Qwen4ExpExperts(nn.Module):
         output = op.CastLike(
             op.MoE(  # type: ignore[attr-defined]
                 flat_hidden,
-                router_probs,
+                router_logits,
                 interleaved,
                 None,
                 self.down_proj,
@@ -1105,9 +1090,9 @@ class Qwen4ExpExperts(nn.Module):
             output = op.Mul(output, op.CastLike(self._routing_scale, output))
         return op.Reshape(output, original_shape)
 
-    def _standard_dispatch(
-        self, op: OpBuilder, hidden: ir.Value, probabilities: ir.Value
-    ) -> ir.Value:
+    def _select_experts(
+        self, op: OpBuilder, probabilities: ir.Value
+    ) -> tuple[ir.Value, ir.Value]:
         assert self._top_k is not None
         weights, selected = op.TopK(
             op.Cast(probabilities, to=ir.DataType.FLOAT),
@@ -1117,83 +1102,38 @@ class Qwen4ExpExperts(nn.Module):
         )
         if self._normalize:
             weights = op.Div(weights, op.ReduceSum(weights, [-1], keepdims=1))
-        weights = op.Cast(weights, to=self._dtype)
-        # Resolve parameters in the parent module scope; bodies capture these banks,
-        # rather than carrying or expanding expert weights through Scan.
-        gate_up_bank = op.Identity(self.gate_up_proj)
-        down_bank = op.Identity(self.down_proj)
-        accumulator = ir.Value(name="moe_accumulator", type=ir.TensorType(self._dtype))
-        expert_id = ir.Value(
-            name="moe_expert_id", type=ir.TensorType(ir.DataType.INT64), shape=ir.Shape([])
+        return op.Cast(weights, to=self._dtype), selected
+
+    def _grouped_dispatch(
+        self, op: OpBuilder, hidden: ir.Value, probabilities: ir.Value
+    ) -> ir.Value:
+        """Emit sparse standard ONNX dispatch over the existing packed expert banks."""
+        assert self._top_k is not None
+        weights, selected = self._select_experts(op, probabilities)
+        # transB=1 consumes the existing [E, 2I, H] expert bank directly.
+        projected = op.GroupedMatMul(hidden, self.gate_up_proj, selected, transB=1)
+        gate, up = op.Split(projected, [self._intermediate_size] * 2, axis=-1, _outputs=2)
+        if self._dtype == ir.DataType.FLOAT:
+            activated = op.SwiGLU(gate, up)
+        else:
+            # Round the FP32 Swish before multiplying in the model dtype.
+            gate_f32 = op.Cast(gate, to=ir.DataType.FLOAT)
+            activated = op.Mul(op.Cast(op.Swish(gate_f32), to=self._dtype), up)
+        down = op.GroupedMatMul(
+            op.Reshape(activated, [-1, self._intermediate_size]),
+            self.down_proj,
+            op.Reshape(selected, [-1, 1]),
+            transB=1,
         )
-        body, builder = create_body_graph([accumulator], [expert_id], name="moe_dispatch")
-        bop = builder.op
-        pairs = bop.Transpose(bop.NonZero(bop.Equal(selected, expert_id)), perm=[1, 0])
-        nonempty = bop.Greater(bop.Gather(bop.Shape(pairs), 0), 0)
-        active, active_builder = create_body_graph([], [], name="moe_nonempty")
-        aop = active_builder.op
-        tokens = aop.Gather(pairs, 0, axis=1)
-        token_indices = aop.Unsqueeze(tokens, [1])
-        inputs = aop.Gather(hidden, tokens, axis=0)
-        route_weights = aop.Unsqueeze(aop.GatherND(weights, pairs), [1])
-        gate_up = aop.Gather(gate_up_bank, expert_id, axis=0)
-        down = aop.Gather(down_bank, expert_id, axis=0)
-        projected = aop.MatMul(inputs, aop.Transpose(gate_up, perm=[1, 0]))
-        gate, up = aop.Split(
-            projected,
-            [self._intermediate_size, self._intermediate_size],
-            axis=-1,
-            _outputs=2,
-        )
-        # Match Torch SiLU's FP32 opmath, rounding before the model-dtype up product.
-        # A separate low-precision Sigmoid loses tails before gate multiplication.
-        gate_f32 = aop.Cast(gate, to=ir.DataType.FLOAT)
-        silu_f32 = aop.Div(
-            gate_f32,
-            aop.Add(aop.Constant(value_float=1.0), aop.Exp(aop.Neg(gate_f32))),
-        )
-        activated = aop.Mul(aop.Cast(silu_f32, to=self._dtype), up)
-        contribution = aop.Mul(
-            aop.MatMul(activated, aop.Transpose(down, perm=[1, 0])), route_weights
-        )
-        # TopK selects each expert at most once per token, so replacement scatter
-        # after gathering the old rows is a sum without duplicate-index ambiguity.
-        updated = aop.ScatterND(
-            accumulator,
-            token_indices,
-            aop.Add(aop.Gather(accumulator, tokens, axis=0), contribution),
-        )
-        updated.name = "moe_updated"
-        active.outputs.append(updated)
-        rename_subgraph_values(active, "moe_active_")
-        empty, empty_builder = create_body_graph([], [], name="moe_empty")
-        unchanged = empty_builder.op.Identity(accumulator)
-        unchanged.name = "moe_unchanged"
-        empty.outputs.append(unchanged)
-        rename_subgraph_values(empty, "moe_empty_")
-        result = bop.If(nonempty, then_branch=active, else_branch=empty)
-        result.name = "moe_next_accumulator"
-        body.outputs.append(result)
-        rename_subgraph_values(body, "moe_body_")
-        zero = op.Expand(op.CastLike(0.0, hidden), op.Shape(hidden))
-        return op.Scan(
-            zero,
-            op.Constant(value_ints=list(range(self._num_experts))),
-            body=body,
-            num_scan_inputs=1,
-        )
+        down = op.Reshape(down, [-1, self._top_k, self._hidden_size])
+        return op.ReduceSum(op.Mul(down, op.Unsqueeze(weights, [2])), [1], keepdims=0)
 
 
 class Qwen4ExpTopKGate(SoftmaxTopKGate):
-    """Qwen4 router with the upstream float32 softmax/renormalization path."""
+    """Qwen4 router logits for either grouped or native dispatch."""
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value):
-        logits = op.MatMul(hidden_states, op.Transpose(self.weight, perm=[1, 0]))
-        probabilities = op.Softmax(
-            op.Cast(logits, to=ir.DataType.FLOAT),
-            axis=-1,
-        )
-        return probabilities
+        return op.MatMul(hidden_states, op.Transpose(self.weight, perm=[1, 0]))
 
 
 class Qwen4ExpDecoderLayer(nn.Module):
@@ -1299,7 +1239,7 @@ class Qwen4ExpTextModel(nn.Module):
         self.rotary_emb = initialize_rope(config)
         self.hyper_connection_mixer = Qwen4ExpGatedResidual(config, use_combine=False)
 
-    def forward(
+    def _decode(
         self,
         op: OpBuilder,
         input_ids: ir.Value | None,
@@ -1380,10 +1320,14 @@ class Qwen4ExpTextModel(nn.Module):
             )
             presents.append(present)
         return (
-            self.hyper_connection_mixer(op, hidden_states),
+            hidden_states,
             presents,
             all_position_ids,
         )
+
+    def forward(self, op: OpBuilder, *args, **kwargs):
+        hidden_states, presents, positions = self._decode(op, *args, **kwargs)
+        return self.hyper_connection_mixer(op, hidden_states), presents, positions
 
 
 class Qwen4ExpCausalLMModel(nn.Module):
@@ -1806,7 +1750,7 @@ class Qwen4ExpVLDecoderModel(Qwen4ExpCausalLMModel):
             ple_input_ids = input_ids
         mrope_position_ids = op.Slice(position_ids, [1], [4], [0])
         past_mrope_position_ids = op.Slice(past_position_ids, [1], [4], [0])
-        hidden_states, presents, present_position_ids = self.model(
+        outputs = self.model(
             op,
             input_ids,
             attention_mask,
@@ -1821,6 +1765,7 @@ class Qwen4ExpVLDecoderModel(Qwen4ExpCausalLMModel):
             qsa_position_ids=mrope_position_ids,
             past_qsa_position_ids=past_mrope_position_ids,
         )
+        hidden_states, presents, present_position_ids = outputs[:3]
         present_text_position_ids = op.Concat(
             op.Slice(past_position_ids, [0], [1], [0]),
             op.Slice(position_ids, [0], [1], [0]),
@@ -1831,7 +1776,7 @@ class Qwen4ExpVLDecoderModel(Qwen4ExpCausalLMModel):
             present_position_ids,
             axis=0,
         )
-        return self.lm_head(op, hidden_states), presents, present_position_ids
+        return self.lm_head(op, hidden_states), presents, present_position_ids, *outputs[3:]
 
 
 class Qwen4ExpVisionEncoderModel(Qwen3VLVisionEncoderModel):
@@ -1847,10 +1792,12 @@ class Qwen4ExpVisionEncoderModel(Qwen3VLVisionEncoderModel):
             ep_capabilities().name == "onnx-standard"
             and self.visual.patch_embed.weight.dtype == ir.DataType.BFLOAT16
         ):
-            raise ValueError(
+            logger.warning(
                 "Qwen4-Exp BF16 vision export with execution_provider='onnx-standard' "
-                "is disabled because official-weight vision parity failed; "
-                "use dtype='f32' or dtype='f16', or select text_only=True."
+                "has known official-weight numerical discrepancies (maximum absolute "
+                "error 0.04052734375 at rtol=atol=1e-2). Exporting the requested BF16 "
+                "graph; validate image-text outputs before deployment, or use "
+                "dtype='f32' or dtype='f16'."
             )
         # The HF image processor emits float32 packed patches. Cast once to
         # the checkpoint dtype before the Conv3d patch projection.

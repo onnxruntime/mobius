@@ -455,6 +455,7 @@ def test_route_builder_emits_declared_standalone_roles(projector_type: str, monk
 
 class _MapFixture:
     def __init__(self, tensors: dict[str, np.ndarray], metadata: dict | None = None):
+        self.architecture = "clip"
         self._tensors = tensors
         self.tensor_names = list(tensors)
         self.metadata = metadata or {}

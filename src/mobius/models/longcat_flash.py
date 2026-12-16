@@ -18,12 +18,14 @@ import torch
 from onnxscript import OpBuilder, nn
 
 from mobius._configs import ArchitectureConfig, LongcatFlashConfig
+from mobius._moe_policy import require_grouped_moe
 from mobius.components import (
     MLP,
     Embedding,
     Linear,
     RMSNorm,
     create_attention_bias,
+    grouped_expert_slots,
     initialize_rope,
 )
 from mobius.components._rotary_embedding import apply_rotary_pos_emb
@@ -244,31 +246,38 @@ class _LongcatFlashMoE(nn.Module):
         )
 
     def forward(self, op: OpBuilder, hidden_states: ir.Value):
-        routing_weights, selected_experts = self.router(op, hidden_states)
-        # routing_weights: (B*S, top_k), selected_experts: (B*S, top_k)
-
-        result = None
-        total_experts = self.n_routed_experts + self.zero_expert_num
-        for expert_idx in range(total_experts):
-            if expert_idx < self.n_routed_experts:
-                # Real expert: apply gate/up/down MLP projection
-                expert_output = self.experts[expert_idx](op, hidden_states)
-            else:
-                # Identity/zero expert: output is the input unchanged
-                expert_output = hidden_states
-
-            expert_id = op.Constant(value_int=expert_idx)
-            match = op.Equal(selected_experts, expert_id)
-            match_float = op.Cast(match, to=1)  # (B*S, top_k) FLOAT
-            weighted = op.Mul(routing_weights, match_float)
-            weight = op.ReduceSum(weighted, [-1], keepdims=True)  # (B*S, 1)
-            contribution = op.Mul(expert_output, weight)
-            if result is None:
-                result = contribution
-            else:
-                result = op.Add(result, contribution)
-
-        return result
+        require_grouped_moe()
+        weights, selected = self.router(op, hidden_states)
+        top_k = self.router.top_k
+        ids = op.Reshape(selected, [-1])
+        width = op.Shape(hidden_states, start=-1)
+        rows = op.Reshape(hidden_states, op.Concat([-1], width, axis=0))
+        real = op.Less(ids, op.Constant(value_int=self.n_routed_experts))
+        # Compact real slots before projecting; identity slots never enter the bank.
+        positions = op.Squeeze(op.NonZero(real), [0])
+        token_ids = op.Div(positions, op.Constant(value_int=top_k))
+        real_rows = op.Gather(rows, token_ids)
+        real_ids = op.Gather(ids, positions)
+        real_output = op.Squeeze(
+            grouped_expert_slots(op, self.experts, real_rows, real_ids, 1), [1]
+        )
+        slot_shape = op.Concat(op.Shape(ids), width, axis=0)
+        slot_rows = op.Reshape(
+            op.Expand(
+                op.Unsqueeze(rows, [1]),
+                op.Concat(op.Shape(rows, end=1), [top_k], width, axis=0),
+            ),
+            slot_shape,
+            allowzero=1,
+        )
+        slots = op.ScatterND(slot_rows, op.Unsqueeze(positions, [1]), real_output)
+        weighted = op.Mul(slots, op.CastLike(op.Reshape(weights, [-1, 1]), slots))
+        weighted_slots = op.Reshape(weighted, op.Concat([-1, top_k], width, axis=0))
+        return op.Reshape(
+            op.ReduceSum(weighted_slots, [1], keepdims=False),
+            op.Shape(hidden_states),
+            allowzero=1,
+        )
 
 
 class LongcatFlashDecoderLayer(nn.Module):

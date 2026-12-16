@@ -880,8 +880,8 @@ def test_mixed_moe_qmoe_calls_register_and_inline_together(tmp_path):
     native.graph.remove(original, safe=True)
     model.graph.append(node)
     model.graph.outputs.append(node.outputs[0])
-    inline_native_calls(model)
-    inline_native_calls(model)  # Repeated registration/inlining is harmless.
+    inline_native_calls(model, qmoe_fallback=True)
+    inline_native_calls(model, qmoe_fallback=True)  # Repeated inlining is harmless.
     assert sum(n.op_type == "GroupedMatMul" for n in model.graph) == 4
     assert not any(n.op_type in {"MoE", "QMoE"} for n in model.graph)
     path = tmp_path / "composed.onnx"

@@ -50,7 +50,11 @@ from typing import Any
 
 UPSTREAM_COMMIT = "8d9af256337d1a501250f9bbf4c0859a654bddd6"
 EXTERNAL_ARCHITECTURE_PINS = {
-    "qwen4exp": ("unsloth/Qwen3.8-Flash-Next-GGUF@d3bc75ee6ccef3efc1e228ec00a6cc2cdb1e2249")
+    "qwen4exp": (
+        "unsloth/Qwen3.8-Flash-Next-GGUF@d3bc75ee6ccef3efc1e228ec00a6cc2cdb1e2249;"
+        "unsloth/Qwen4-35B-A3B-GGUF@3ef64303abd0e81681d257437fc35d1ab0d49519;"
+        "llama.cpp@59b716523f1ba73be12a9f0f51eb4c072b7fa523"
+    )
 }
 
 _DATA_PACKAGE = "mobius.integrations.gguf._upstream_data"
@@ -260,9 +264,19 @@ def upstream_architectures() -> dict[str, UpstreamArchitecture]:
             *deltanet,
             *qsa,
             *ple,
+            "blk.{bid}.attn_qkv_gate.weight",
+            "blk.{bid}.ssm_beta_alpha.weight",
+            "blk.{bid}.hc_attn_down_inject.weight",
+            "blk.{bid}.hc_ffn_down_inject.weight",
+            "blk.{bid}.nextn.eh_proj.weight",
+            "blk.{bid}.nextn.enorm.weight",
+            "blk.{bid}.nextn.hnorm.weight",
+            "blk.{bid}.nextn.hc_head_norm.weight",
+            "blk.{bid}.nextn.hc_head_down.weight",
+            "blk.{bid}.nextn.hc_head_up.weight",
         ),
         expert_tensor_suffixes=("weight",),
-        tensor_closure_status="exact pinned 3-shard artifact header closure",
+        tensor_closure_status="pinned legacy/Qwen4 fused layouts and physical MTP closure",
         loader_source=EXTERNAL_ARCHITECTURE_PINS["qwen4exp"],
         required_metadata=(
             "attention.compress_ratios",
