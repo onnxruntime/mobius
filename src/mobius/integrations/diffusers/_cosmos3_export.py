@@ -171,40 +171,59 @@ def _build_prepare_generation_graph(
         num_action = zero_v
 
     # 3. Deterministic Box-Muller Gaussian noise from `seed` (100% pure ONNX ops).
-    # Mix integer seed, salt, and element index in int64 modulo a 31-bit prime
-    # before casting to FP32 uniforms so large int64 seeds (e.g. 2**60) and
-    # adjacent seeds never collapse under FP32 precision limits.
+    # Fold 64-bit seed + salt + linear element index through two independent
+    # Murmur3-32 finalizer (`fmix32`) rounds in UINT32. Nonlinear bit-avalanche
+    # eliminates the 2D lattice resonance stripes produced by linear congruential
+    # generators whenever tensor width/stride shares factors with the modulus.
     def _seeded_randn(count_1d: ir.Value, dim: int, salt_int: int) -> ir.Value:
         total = op.Mul(count_1d, op.Constant(value_ints=[dim]))
         idx_i = op.Range(zero_i, op.Squeeze(total, [0]), one_i)  # [N] int64
-        prime = op.Constant(value_int=2147483647)  # 2^31 - 1
-        seed_mod = op.Mod(op.Abs(op.Squeeze(seed, [0])), prime)
-        s1 = op.Mod(
-            op.Add(
-                op.Mul(idx_i, op.Constant(value_int=1103515245)),
-                op.Add(
-                    op.Mul(seed_mod, op.Constant(value_int=16807)),
-                    op.Constant(value_int=salt_int),
-                ),
+        idx_u = op.Cast(idx_i, to=int(ir.DataType.UINT32))
+        seed_u64 = op.Cast(op.Squeeze(seed, [0]), to=int(ir.DataType.UINT64))
+        seed_lo = op.Cast(seed_u64, to=int(ir.DataType.UINT32))
+        seed_hi = op.Cast(
+            op.BitShift(
+                seed_u64,
+                op.Constant(value=ir.tensor(np.array(32, dtype=np.uint64))),
+                direction="RIGHT",
             ),
-            prime,
+            to=int(ir.DataType.UINT32),
         )
-        # Second round of integer mixing for decorrelation across adjacent seeds/indices.
-        h1 = op.Mod(
-            op.Add(op.Mul(s1, op.Constant(value_int=48271)), op.Constant(value_int=12345)),
-            prime,
+        seed_u32 = op.BitwiseXor(seed_lo, seed_hi)
+
+        def _u32(val: int) -> ir.Value:
+            return op.Constant(value=ir.tensor(np.array(val, dtype=np.uint32)))
+
+        def _fmix32(x: ir.Value) -> ir.Value:
+            x = op.BitwiseXor(x, op.BitShift(x, _u32(16), direction="RIGHT"))
+            x = op.Mul(x, _u32(0x85EBCA6B))
+            x = op.BitwiseXor(x, op.BitShift(x, _u32(13), direction="RIGHT"))
+            x = op.Mul(x, _u32(0xC2B2AE35))
+            x = op.BitwiseXor(x, op.BitShift(x, _u32(16), direction="RIGHT"))
+            return x
+
+        base = op.Add(
+            op.Mul(idx_u, _u32(0x9E3779B9)),
+            op.Add(op.Mul(seed_u32, _u32(0x7FEB352D)), _u32(salt_int & 0xFFFFFFFF)),
         )
-        h2 = op.Mod(
-            op.Add(op.Mul(h1, op.Constant(value_int=69621)), op.Constant(value_int=54321)),
-            prime,
-        )
-        inv_p = op.Constant(value_float=1.0 / 2147483647.0)
+        h1 = _fmix32(base)
+        h2 = _fmix32(op.Add(base, _u32(0xA5A5A5A5)))
+        # Convert upper 24 bits to exact float32 uniforms in (0, 1).
+        inv_24 = op.Constant(value_float=1.0 / 16777216.0)
         u1 = op.Clip(
-            op.Mul(op.Cast(op.Abs(h1), to=int(ir.DataType.FLOAT)), inv_p),
+            op.Mul(
+                op.Cast(
+                    op.BitShift(h1, _u32(8), direction="RIGHT"), to=int(ir.DataType.FLOAT)
+                ),
+                inv_24,
+            ),
             op.Constant(value_float=1e-6),
             op.Constant(value_float=1.0 - 1e-6),
         )
-        u2 = op.Mul(op.Cast(op.Abs(h2), to=int(ir.DataType.FLOAT)), inv_p)
+        u2 = op.Mul(
+            op.Cast(op.BitShift(h2, _u32(8), direction="RIGHT"), to=int(ir.DataType.FLOAT)),
+            inv_24,
+        )
         mag = op.Sqrt(op.Mul(op.Constant(value_float=-2.0), op.Log(u1)))
         z = op.Mul(mag, op.Cos(op.Mul(op.Constant(value_float=2.0 * math.pi), u2)))
         return op.Reshape(z, op.Concat(count_1d, op.Constant(value_ints=[dim]), axis=0))
