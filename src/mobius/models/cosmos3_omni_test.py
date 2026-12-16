@@ -686,7 +686,7 @@ def test_bind_safetensors_bf16_zero_copy_preserves_original_file_and_runs_in_ort
 
 
 def test_cosmos3_reasoner_fixed_capacity_inplace_kv_matches_full_prefill(tmp_path):
-    """Fixed-capacity FP16 ScatterElements in-place KV matches full prefill logits."""
+    """Fixed-capacity FP16 TensorScatter in-place KV matches full prefill logits."""
     import numpy as np
     import onnx
     import onnx_ir as ir
@@ -754,6 +754,9 @@ def test_cosmos3_reasoner_fixed_capacity_inplace_kv_matches_full_prefill(tmp_pat
     ]
     onnx.checker.check_model(str(embed_path))
     onnx.checker.check_model(str(reasoner_path))
+    ops = [n.op_type for n in reasoner_model.graph]
+    assert ops.count("TensorScatter") == 2 * cfg.num_hidden_layers
+    assert ops.count("ScatterElements") == 0
 
     embed_sess = ort.InferenceSession(str(embed_path), providers=["CPUExecutionProvider"])
     reasoner_sess = ort.InferenceSession(

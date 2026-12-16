@@ -931,7 +931,7 @@ class _MoTReasonerSelfAttn(nn.Module):
         sin_und: ir.Value,
         past_k: ir.Value,
         past_v: ir.Value,
-        scatter_indices: ir.Value,
+        write_indices: ir.Value,
         attn_mask: ir.Value,
     ) -> tuple[ir.Value, ir.Value, ir.Value]:
         q = op.Reshape(
@@ -957,8 +957,8 @@ class _MoTReasonerSelfAttn(nn.Module):
         v_4d = op.Unsqueeze(op.Transpose(v, perm=[1, 0, 2]), [0])
         k_f16 = op.Cast(k_4d, to=int(ir.DataType.FLOAT16))
         v_f16 = op.Cast(v_4d, to=int(ir.DataType.FLOAT16))
-        present_k = op.ScatterElements(past_k, scatter_indices, k_f16, axis=2)
-        present_v = op.ScatterElements(past_v, scatter_indices, v_f16, axis=2)
+        present_k = op.TensorScatter(past_k, k_f16, write_indices, axis=2)
+        present_v = op.TensorScatter(past_v, v_f16, write_indices, axis=2)
         attn = op.Attention(
             q_4d,
             op.Cast(present_k, to=int(self._dtype)),
@@ -995,12 +995,12 @@ class _MoTReasonerLayer(nn.Module):
         sin_und: ir.Value,
         past_k: ir.Value,
         past_v: ir.Value,
-        scatter_indices: ir.Value,
+        write_indices: ir.Value,
         attn_mask: ir.Value,
     ) -> tuple[ir.Value, ir.Value, ir.Value]:
         h = self.input_layernorm(op, und_seq)
         attn_out, present_k, present_v = self.self_attn(
-            op, h, cos_und, sin_und, past_k, past_v, scatter_indices, attn_mask
+            op, h, cos_und, sin_und, past_k, past_v, write_indices, attn_mask
         )
         und_seq = op.Add(und_seq, attn_out)
         und_seq = op.Add(und_seq, self.mlp(op, self.post_attention_layernorm(op, und_seq)))
@@ -1012,7 +1012,7 @@ class Cosmos3MoTReasonerModel(nn.Module):
 
     Shares ``transformer/*.safetensors`` weights (``layers.*`` understanding pathway,
     ``norm``, and ``lm_head``) with zero duplicated external data and 100% whole-graph
-    Drift Metal compilation (``ScatterElements`` + ``LessOrEqual`` position mask).
+    Drift Metal compilation (``TensorScatter`` + ``LessOrEqual`` position mask).
     """
 
     config_class = Cosmos3OmniConfig
@@ -1038,8 +1038,8 @@ class Cosmos3MoTReasonerModel(nn.Module):
         """Run fixed-capacity in-place KV forward on embeddings and positions.
 
         Takes ``inputs_embeds [seq, hidden_size]`` and ``position_ids [1, seq]``.
-        Uses ``ScatterElements`` along axis 2 into FP16 ``past_kv`` with a
-        ``LessOrEqual`` causal slot mask so Drift Metal compiles the entire
+        Uses ONNX opset-24+ ``TensorScatter`` along axis 2 into FP16 ``past_kv``
+        with a ``LessOrEqual`` causal slot mask so Drift Metal compiles the entire
         36-layer graph once and updates KV in place with zero copies.
         Returns ``(logits [1, vocab_size], present_kv.0.k, present_kv.0.v, ...)``.
         """
@@ -1066,17 +1066,20 @@ class Cosmos3MoTReasonerModel(nn.Module):
             cos_und = op.Cast(cos_und, to=int(self.config.dtype))
             sin_und = op.Cast(sin_und, to=int(self.config.dtype))
 
-        # Fixed-capacity slot mask + ScatterElements indices matching Drift Metal's
-        # single-copy in-place host-alias pattern (axis=2, Unsqueeze axes=[1, 3]).
+        # Fixed-capacity slot mask + TensorScatter write_indices [1] matching
+        # ONNX opset 24+ static KV cache and Drift Metal in-place host aliasing.
         slots = op.Constant(value_ints=list(range(self.kv_cache_capacity)))
         pos_4d = op.Unsqueeze(position_ids, [1, 3])  # [1, 1, seq, 1]
         attn_mask = op.LessOrEqual(slots, pos_4d)  # [1, 1, seq, capacity]
-        scatter_indices = op.Expand(
-            pos_4d,
-            op.Constant(
-                value_ints=[1, self.config.num_key_value_heads, 1, self.config.head_dim]
+        write_indices = op.Reshape(
+            op.Slice(
+                position_ids,
+                op.Constant(value_ints=[0]),
+                op.Constant(value_ints=[1]),
+                op.Constant(value_ints=[1]),
             ),
-        )
+            op.Constant(value_ints=[1]),
+        )  # [1] starting cache slot
 
         present_kv: list[ir.Value] = []
         for idx, layer in enumerate(self.layers):
@@ -1087,7 +1090,7 @@ class Cosmos3MoTReasonerModel(nn.Module):
                 sin_und,
                 past_kv[2 * idx],
                 past_kv[2 * idx + 1],
-                scatter_indices,
+                write_indices,
                 attn_mask,
             )
             present_kv.extend([pk, pv])
