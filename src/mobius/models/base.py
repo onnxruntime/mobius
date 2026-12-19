@@ -276,11 +276,31 @@ class TextModel(nn.Module):
                 to=ir.DataType.INT32,
             )  # scalar INT32
 
+            cos_cache = self.rotary_emb.cos_cache  # [max_seq, rotary_dim]
+            sin_cache = self.rotary_emb.sin_cache
+            if getattr(self.rotary_emb, "has_long_cache", False):
+                # LongRoPE stores [short | long] tables and GroupQueryAttention indexes rows by
+                # absolute position, so slice the half HF would use for this forward: long once
+                # the sequence exceeds the original context.
+                original = self.rotary_emb.original_max_position_embeddings
+                total_i64 = op.Gather(op.Shape(attention_mask), op.Constant(value_ints=[1]))
+                start = op.Mul(
+                    op.Cast(
+                        op.Greater(total_i64, op.Constant(value_ints=[original])),
+                        to=ir.DataType.INT64,
+                    ),
+                    op.Constant(value_ints=[original]),
+                )
+                end = op.Add(start, total_i64)
+                axes = op.Constant(value_ints=[0])
+                cos_cache = op.Slice(cos_cache, start, end, axes)
+                sin_cache = op.Slice(sin_cache, start, end, axes)
+
             attention_bias = GQAContext(
                 seqlens_k=seqlens_k,
                 total_seq_len=total_seq_len,
-                cos_cache=self.rotary_emb.cos_cache,  # [max_seq, rotary_dim]
-                sin_cache=self.rotary_emb.sin_cache,  # [max_seq, rotary_dim]
+                cos_cache=cos_cache,
+                sin_cache=sin_cache,
                 local_window_size=self._gqa_local_window_size(),
             )
             # position_embeddings not needed: GroupQueryAttention handles RoPE
