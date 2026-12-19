@@ -50,6 +50,7 @@
         "diarization-streaming",
         "dflash-draft",
         "feature-extraction",
+        "fill-mask",
         "feature-ctc-asr",
         "fun-asr-speech-language",
         "gemma4-assistant",

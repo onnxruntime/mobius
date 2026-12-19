@@ -76,6 +76,7 @@ from mobius._configs import (
     Zamba2Config,
 )
 from mobius.models import EsmConfig, ReUseConfig
+from mobius.models.nandi import NandiConfig
 
 # ---------------------------------------------------------------------------
 # Tiny model dimensions shared by all configs
@@ -2042,6 +2043,11 @@ CAUSAL_LM_CONFIGS: list[tuple[str, dict, bool]] = [
 # Encoder-only configs  (task: feature-extraction)
 # ---------------------------------------------------------------------------
 ENCODER_CONFIGS: list[tuple[str, dict, bool]] = [
+    (
+        "nandi_encoder",
+        {"_config_cls": NandiConfig, "embedding_rank": 16},
+        True,
+    ),
     (
         "gemma_embedding_gguf",
         {

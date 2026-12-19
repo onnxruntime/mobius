@@ -31,7 +31,7 @@ multi-component export for pipelines.
 | **Hybrid Convolution+Attention** | LiquidAI LFM2/2.5 and LFM3 (gated convolution, full/sliding attention, and sandwich norms) |
 | **Mixture of Experts** | PhiMoE, GPTOSS, Mixtral, OLMoE, DeepSeek-V2/V3, Qwen2-MoE, Qwen3-MoE, Qwen3-Next, GLM-4-MoE, Arctic, DBRX, Jamba |
 | **Multimodal** | Gemma 3/4, Phi-4MM (vision + audio + LoRA), Nemotron Parse, LLaVA, InternVL2, Mage-VL (image + streaming video), MiniCPM-V 4.6, Qwen2.5-VL, Qwen3-VL, Qwen3.5/3.6-VL, Pixtral |
-| **Encoder-only** | BERT, RoBERTa, ALBERT, DeBERTa, DistilBERT, ELECTRA, XLNet |
+| **Encoder-only** | BERT, RoBERTa, ALBERT, DeBERTa, DistilBERT, ELECTRA, XLNet, NandiBERT (masked LM) |
 | **Encoder-Decoder** | BART, T5/mT5, Marian, M2M-100, Pegasus, BigBird-Pegasus |
 | **Speech-to-Text** | Whisper, Moonshine, Moonshine Streaming, FastConformer-RNNT, FunASR, GLM-ASR, Qwen3-ASR, SenseVoice |
 | **Audio** | Wav2Vec2, HuBERT, WavLM, SpeechT5 |
@@ -42,6 +42,11 @@ multi-component export for pipelines.
 Mage-VL supports direct three-model ONNX export. ORT GenAI export is currently
 rejected because the runtime cannot supply its required `patch_positions` input
 or Mage-VL's 1D decoder positions.
+
+NandiBERT exports full per-token vocabulary `logits` with the `fill-mask` task,
+including factorized embeddings, bidirectional GQA, per-head QK normalization,
+and the pretrained MLM head. Native BF16 exports retain BF16 matmuls and require
+an execution provider with BF16 kernels; ORT 1.32's CPU EP lacks BF16 MatMul.
 
 LFM3 currently supports **float32 compute only**. Float16 and bfloat16 exports
 fail explicitly because full-checkpoint numerical parity is not verified.

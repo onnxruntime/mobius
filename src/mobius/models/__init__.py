@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 __all__ = [
+    "NandiForMaskedLM",
     "ApertusCausalLMModel",
     "ArcticGGUFCausalLMModel",
     "ArceeCausalLMModel",
@@ -443,6 +444,7 @@ from mobius.models.muse_glimmer import (
     MuseGlimmerForConditionalGeneration,
     MuseGlimmerTextCausalLMModel,
 )
+from mobius.models.nandi import NandiForMaskedLM
 from mobius.models.nanochat import NanoChatCausalLMModel
 from mobius.models.nemo_rnnt import EncDecRNNTModel
 from mobius.models.nemotron import NemotronCausalLMModel

@@ -224,6 +224,7 @@ from mobius.models.muse_glimmer import (
     MuseGlimmerForConditionalGeneration,
     MuseGlimmerTextCausalLMModel,
 )
+from mobius.models.nandi import NandiForMaskedLM
 from mobius.models.nemotron_h import NemotronHCausalLMModel
 from mobius.models.opt import OPTCausalLMModel
 from mobius.models.persimmon import PersimmonCausalLMModel
@@ -1033,6 +1034,12 @@ _REGISTRATIONS: dict[str, ModelRegistration] = {
     "megatron-bert": ModelRegistration(BertModel, task="feature-extraction"),
     "mobilebert": ModelRegistration(BertModel, task="feature-extraction"),
     "modernbert": ModelRegistration(ModernBertModel, task="feature-extraction"),
+    "nandi_encoder": ModelRegistration(
+        NandiForMaskedLM,
+        task="fill-mask",
+        test_model_id="FrontiersMind/NandiBERT-150M",
+        test_revision="d5b5f366e3fd12279613bb5333b0ba37699743a3",
+    ),
     "eurobert_gguf": ModelRegistration(
         EuroBertGGUFModel, task="gguf-encoder-feature-extraction"
     ),

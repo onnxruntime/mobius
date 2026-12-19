@@ -316,7 +316,8 @@ class TestBuildEncoderGraph:
             assert "token_type_ids" in input_names
 
         output_names = {out.name for out in model.graph.outputs}
-        assert "last_hidden_state" in output_names
+        expected_output = "logits" if task_name == "fill-mask" else "last_hidden_state"
+        assert expected_output in output_names
         # No KV cache outputs for encoder-only models
         assert not any(n.startswith("present.") for n in output_names)
 

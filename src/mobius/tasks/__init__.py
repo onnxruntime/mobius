@@ -19,6 +19,7 @@ Example::
 from __future__ import annotations
 
 __all__ = [
+    "MaskedLMTask",
     "AdapterTask",
     "AudioCTCTask",
     "AudioFeatureExtractionTask",
@@ -151,6 +152,13 @@ from mobius.tasks._causal_lm import (
 )
 from mobius.tasks._codec import CodecTask
 from mobius.tasks._controlnet import ControlNetTask
+from mobius.tasks._cosmos3_omni import (
+    Cosmos3AudioDecoderTask,
+    Cosmos3MoTContextPrefillTask,
+    Cosmos3MoTDenoiserTask,
+    Cosmos3OmniTransformerTask,
+    WanVAETask,
+)
 from mobius.tasks._ctc_asr import CTCAsrTask, FeatureCTCAsrTask
 from mobius.tasks._decision import CLMTask, KevTask
 from mobius.tasks._deepseek_v4 import DeepSeekV4Task
@@ -193,6 +201,7 @@ from mobius.tasks._kimi_k3 import KimiK3CausalLMTask
 from mobius.tasks._kimi_linear import KimiLinearCausalLMTask
 from mobius.tasks._lfm3_audio import Lfm3AudioTask
 from mobius.tasks._masked_diffusion import MaskedDiffusionTask
+from mobius.tasks._masked_lm import MaskedLMTask
 from mobius.tasks._minimax_music3 import (
     MiniMaxMusic3ConditionTask,
     MiniMaxMusic3DenoisingTask,
@@ -247,13 +256,6 @@ from mobius.tasks._vision_language_3model import (
     QwenVLTask,
     VisionLanguageTask,
 )
-from mobius.tasks._cosmos3_omni import (
-    Cosmos3AudioDecoderTask,
-    Cosmos3MoTContextPrefillTask,
-    Cosmos3MoTDenoiserTask,
-    Cosmos3OmniTransformerTask,
-    WanVAETask,
-)
 from mobius.tasks._world_model import WorldModelTask
 
 # ---------------------------------------------------------------------------
@@ -261,6 +263,7 @@ from mobius.tasks._world_model import WorldModelTask
 # ---------------------------------------------------------------------------
 
 TASK_REGISTRY: dict[str, type[ModelTask]] = {
+    "fill-mask": MaskedLMTask,
     "adapter": AdapterTask,
     "audio-ctc": AudioCTCTask,
     "audio-feature-extraction": AudioFeatureExtractionTask,

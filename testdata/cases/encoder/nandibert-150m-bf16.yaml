@@ -1,0 +1,12 @@
+model_id: FrontiersMind/NandiBERT-150M
+model_type: nandi_encoder
+revision: d5b5f366e3fd12279613bb5333b0ba37699743a3
+task_type: fill-mask
+dtype: bfloat16
+level: L4+L5
+trust_remote_code: true
+inputs:
+  prompts:
+    - "Paris is the [MASK] of France."
+    - "The capital of India is [MASK]."
+    - "The cat sat on the [MASK] near the window."

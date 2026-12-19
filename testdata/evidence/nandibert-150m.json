@@ -1,0 +1,110 @@
+{
+  "date": "2026-12-14",
+  "base_revision": "1db7812a9482f954c603ac0a44831ce623ee82f7",
+  "checkpoint": {
+    "model_id": "FrontiersMind/NandiBERT-150M",
+    "revision": "d5b5f366e3fd12279613bb5333b0ba37699743a3",
+    "license": "Apache-2.0",
+    "parameter_count": 223742464,
+    "storage_dtype": "bfloat16",
+    "reference_class": "NandiForMaskedLM",
+    "reference_attention": "eager",
+    "reference_transformers_commit": "640a08a597034221ca1c4fc0c129cf0118179225"
+  },
+  "software": {
+    "python": "3.12.10",
+    "torch": "2.15.0+cpu",
+    "transformers": "5.16.0.dev0",
+    "onnxruntime": "1.32.0",
+    "onnxscript": "0.7.2",
+    "ruff": "0.16.2"
+  },
+  "device": {
+    "os": "Windows",
+    "display": "Microsoft Hyper-V Video",
+    "ort_providers": ["AzureExecutionProvider", "CPUExecutionProvider"],
+    "registered_github_runners": 0,
+    "cpu_threads": 2
+  },
+  "checks": [
+    {
+      "command": "python -m pytest src\\mobius\\models\\nandi_test.py tests\\build_graph tests\\weight_alignment_test.py tests\\arch_validation_test.py -k nandi -q",
+      "result": "17 passed; includes actual ONNX BF16 scalar-rounding regression, not GPU evidence"
+    },
+    {
+      "command": "python -m pytest tests\\integration\\nandi_test.py -k 'not bf16' -q",
+      "result": "5 passed: four pinned upstream synthetic cases and full-checkpoint f32 all-logit parity, masked-token top-1, padding invariance, public build/save/ModelPackage.load execution"
+    },
+    {
+      "command": "python scripts\\generate_golden.py --level L4 --filter 'nandibert*' --device cpu --force",
+      "result": "2 independently generated upstream CPU reference sets, f32 and native BF16; numeric L4 and semantic MLM L5 files; not GPU qualification"
+    },
+    {
+      "command": "python -m pytest tests\\e2e_golden_test.py -m 'golden or generation' -k 'nandibert-150m and not bf16' -q",
+      "result": "2 passed, 1 unrelated diarization-only test skipped; numeric L4 and semantic masked-token L5 replay on CPU"
+    },
+    {
+      "command": "python -m pytest tests\\yaml_schema_test.py -q",
+      "result": "285 passed"
+    },
+    {
+      "command": "python -m pytest tests\\model_coverage_test.py -k nandi -q",
+      "result": "3 passed"
+    },
+    {
+      "command": "python -m pytest tests\\build_graph -k 'bert or modernbert' -q",
+      "result": "113 passed, 1 existing skip"
+    },
+    {
+      "command": "python -m mobius build --model FrontiersMind/NandiBERT-150M --revision d5b5f366e3fd12279613bb5333b0ba37699743a3 --trust-remote-code --dtype f32 --output .scratch\\nandi-cli-f32",
+      "result": "passed; ModelPackage.load replay shape [3,11,100352], masked predictions [18157,17800,12401] match independent reference"
+    },
+    {
+      "command": "python -m mobius build --model FrontiersMind/NandiBERT-150M --revision d5b5f366e3fd12279613bb5333b0ba37699743a3 --trust-remote-code --dtype bf16 --output .scratch\\nandi-cli-bf16",
+      "result": "passed; reloaded graph has 255 native BF16 MatMul nodes and 316 BF16 initializers, not full-f32 emulation"
+    },
+    {
+      "command": "python -m pytest tests\\integration\\nandi_test.py -k 'full_checkpoint and bf16' -q",
+      "result": "CPU execution blocked: ORT NOT_IMPLEMENTED BF16 MatMul(13) at model/embedding_proj/MatMul_node_2; no GPU pass claimed"
+    },
+    {
+      "command": "lintrunner init; lintrunner f --output oneline --all-files; lintrunner -a",
+      "result": "pinned tools initialized; Windows all-files formatter hit WinError 206; literal -a reports existing Cosmos3/Wan lint issues relative to stale local main; unrelated formatter changes removed"
+    },
+    {
+      "command": "lintrunner -a -m origin/main",
+      "result": "passed with initialized Ruff 0.16.2 on the intended base and all staged Nandi changes"
+    }
+  ],
+  "gpu_qualification": {
+    "status": "blocked",
+    "reason": "No CUDA device, no CUDAExecutionProvider and no registered GitHub runners. No hosts reconnected, no resources provisioned, no GPU jobs queued.",
+    "required": [
+      "Actual f32 and native BF16 full-checkpoint all-logit parity on CUDA",
+      "Actual targeted L4 and semantic MLM L5 CUDA replay for nandibert-150m and nandibert-150m-bf16",
+      "CUDA profile assertions verify critical compute-node placement instead of provider availability alone"
+    ],
+    "future_integration_command": "Set MOBIUS_TEST_DEVICE=cuda, then python -m pytest tests\\integration\\nandi_test.py -q",
+    "future_golden_command": "Set MOBIUS_TEST_DEVICE=cuda, then python -m pytest tests\\e2e_golden_test.py -m 'golden or generation' -k nandibert -q",
+    "affected_model_detection": "Full diff touches shared task/schema infrastructure, so detect_affected_models.py returns run_all=true. Use explicit affected_cases=[nandibert-150m,nandibert-150m-bf16] for a bounded future GPU workflow.",
+    "publication": "draft; not approved for merge"
+  },
+  "runtime_agent_inventory": [
+    {
+      "name": "nandi-review",
+      "id": "6accb773-55b9-4fe9-81a6-ae6e5adc2e0f",
+      "model": "gpt-6.2-sol",
+      "role": "read-only architecture and reduced-precision review",
+      "interview_responses": [
+        "Missing full-checkpoint BF16 error and ranking data; tiny FP32 passes were architecture evidence, not BF16 evidence. Require CUDA node-placement evidence or a no-fallback run.",
+        "For reduced-precision parity, test Python-scalar operations against the exported graph; matching tensor dtypes does not guarantee matching scalar precision or rounding boundaries."
+      ],
+      "resolved_findings": [
+        "Preserve native BF16 RoPE products/addition, post-QK-matmul scaling, FP32 softmax and BF16 probabilities",
+        "Require critical compute CUDA placement via ORT profiles",
+        "Use FP32 Python-scalar opmath for BF16 QK scaling, followed by BF16 rounding; real CPU ONNX scalar regression passes"
+      ],
+      "final_response": "No significant issues in focused re-review; reviewer independently reran three scalar/dtype tests, all passed. GPU placement and full-checkpoint BF16 remain unverified."
+    }
+  ]
+}
