@@ -908,6 +908,28 @@ def test_cosmos3_export_review_regressions(tmp_path):
         )[6]
 
     z_big = _vis_for_seed(1 << 60)
+    # 4. Murmur3-32 white-noise check: adjacent patches and power-of-two row strides
+    #    must have near-zero autocorrelation (regression guard for LCG stripe resonance).
+    z_grid = _run_ort(
+        prep,
+        {
+            "prompt_ids": np.array([[1, 2, 3]], dtype=np.int64),
+            "negative_prompt_ids": np.array([[1]], dtype=np.int64),
+            "seed": np.array([42], dtype=np.int64),
+            "steps": np.array([2], dtype=np.int64),
+            "width": np.array([256], dtype=np.int64),
+            "height": np.array([256], dtype=np.int64),
+        },
+    )[6].reshape(8, 8, cfg.patch_latent_dim)
+    for lag_name, a, b in [
+        ("horiz", z_grid[:, :-1, :].ravel(), z_grid[:, 1:, :].ravel()),
+        ("vert", z_grid[:-1, :, :].ravel(), z_grid[1:, :, :].ravel()),
+        ("elem", z_grid.ravel()[:-1], z_grid.ravel()[1:]),
+    ]:
+        corr = float(np.corrcoef(a, b)[0, 1])
+        assert abs(corr) < 0.15, (
+            f"Murmur3-32 noise {lag_name} autocorrelation too high: {corr}"
+        )
     assert np.unique(z_big).size > 16
     assert not np.allclose(_vis_for_seed(123456789), _vis_for_seed(123456790))
 
