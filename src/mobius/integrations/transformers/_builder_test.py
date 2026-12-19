@@ -806,6 +806,37 @@ def test_transformers_build_uses_canonical_weight_loader(monkeypatch) -> None:
     download.assert_called_once_with("fake/model", revision=None)
 
 
+def test_graph_name_uses_model_type_for_local_checkpoint(monkeypatch, tmp_path) -> None:
+    hf_config = type("HFConfig", (), {"model_type": "qwen2"})()
+    config = make_config(model_type="qwen2")
+    model = ir.Model(ir.Graph([], [], nodes=[], name="model"), ir_version=11)
+    package = ModelPackage({"model": model}, config=config)
+
+    monkeypatch.setattr(
+        transformers_builder,
+        "_load_transformers_config",
+        lambda *args, **kwargs: (hf_config, False),
+    )
+    monkeypatch.setattr(
+        transformers_builder,
+        "_select_primary_config",
+        lambda value: (value, value, "qwen2"),
+    )
+    monkeypatch.setattr(
+        transformers_builder,
+        "_resolve_module_class",
+        lambda *args, **kwargs: (_DummyModule, "text-generation", "qwen2"),
+    )
+    monkeypatch.setattr(_config_resolver, "_config_from_hf", lambda *args, **kwargs: config)
+    monkeypatch.setattr(
+        transformers_builder, "build_from_module", lambda *args, **kwargs: package
+    )
+
+    transformers_builder.build_transformers_model(str(tmp_path), load_weights=False)
+
+    assert model.graph.name == "qwen2/model"
+
+
 def test_dense_paged_qwen_routes_task_and_rejects_explicit_dynamic_task(monkeypatch) -> None:
     hf_config = type("HFConfig", (), {"model_type": "qwen3"})()
     config = make_config(
