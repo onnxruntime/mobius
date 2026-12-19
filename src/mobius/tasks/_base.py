@@ -5,8 +5,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import dataclasses
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from enum import Enum
 from typing import TYPE_CHECKING, ClassVar
 
@@ -14,7 +17,12 @@ import onnx_ir as ir
 from onnxscript import GraphBuilder, nn
 
 import mobius
-from mobius._build_context import get_build_opset_version
+from mobius._build_context import (
+    PrefillPrefixPruning,
+    get_build_opset_version,
+    normalize_prefill_prefix_pruning,
+    prefill_prefix_pruning,
+)
 from mobius._configs import BaseModelConfig
 from mobius._model_package import ModelPackage
 
@@ -237,6 +245,38 @@ class ModelTask(ABC):
     #: exist on the module before building begins.
     components: ClassVar[ComponentSpec | None] = None
 
+    #: ``prune_prefill_prefix`` values this task's graph plumbing can build
+    #: (``True`` and/or ``"runtime"``). Empty means the task does not support
+    #: pruning. Whether the module honours the mode is validated on the built
+    #: graph by :func:`_validate_pruned_logits`.
+    prefill_prefix_pruning_modes: ClassVar[frozenset[PrefillPrefixPruning]] = frozenset()
+    _prune_prefill_prefix: PrefillPrefixPruning = False
+
+    def _validate_prefill_prefix_pruning(
+        self, mode: PrefillPrefixPruning
+    ) -> PrefillPrefixPruning:
+        mode = normalize_prefill_prefix_pruning(mode)
+        if mode and mode not in self.prefill_prefix_pruning_modes:
+            raise ValueError(
+                f"{type(self).__name__} does not support prune_prefill_prefix={mode!r}"
+            )
+        return mode
+
+    def _with_prefill_prefix_pruning(self, mode: PrefillPrefixPruning) -> ModelTask:
+        """Apply a builder policy without mutating the supplied task or losing its options."""
+        mode = self._validate_prefill_prefix_pruning(mode)
+        current = self._prune_prefill_prefix
+        if not mode or mode == current:
+            return self
+        if current:
+            raise ValueError(
+                f"prune_prefill_prefix={mode!r} conflicts with the supplied "
+                f"{type(self).__name__}(prune_prefill_prefix={current!r})."
+            )
+        task = copy.copy(self)
+        task._prune_prefill_prefix = mode
+        return task
+
     def component_manifest(
         self,
         *,
@@ -370,6 +410,69 @@ class MultiComponentModelTask(ModelTask):
 # ---------------------------------------------------------------------------
 
 
+@contextlib.contextmanager
+def _prefill_prefix_pruning_scope(
+    builder: GraphBuilder,
+    mode: PrefillPrefixPruning,
+    batch: ir.SymbolicDim,
+) -> Iterator[ir.Value | None]:
+    """Enable *mode* while a task invokes its module.
+
+    ``"runtime"`` adds the INT32 ``last_token_indices`` ``[batch, 1, 1]`` input
+    that ORT GenAI fills with each sequence's chunk-local position; models read
+    it through the build context, so no model signature carries it.
+    """
+    mode = normalize_prefill_prefix_pruning(mode)
+    indices = None
+    if mode == "runtime":
+        indices = builder.input(
+            "last_token_indices", dtype=ir.DataType.INT32, shape=[batch, 1, 1]
+        )
+    with prefill_prefix_pruning(bool(mode), indices):
+        yield indices
+
+
+def _validate_pruned_logits(
+    model: ir.Model,
+    logits: ir.Value,
+    sequence_len: ir.SymbolicDim,
+    mode: PrefillPrefixPruning,
+    module: nn.Module,
+    last_token_indices: ir.Value | None = None,
+) -> None:
+    """Fail when a module ignores the task's pruning request."""
+    if not mode:
+        return
+    if not _is_last_token_shape(logits.shape, sequence_len):
+        # The builder infers shapes only for ops with an ONNX schema, so custom-domain ops
+        # (e.g. MatMulNBits, QMoE) leave the logits shapeless until the optimizer runs.
+        from mobius._optimizations import SymbolicShapeInferencePass
+
+        SymbolicShapeInferencePass()(model)
+    if not _is_last_token_shape(logits.shape, sequence_len):
+        raise ValueError(
+            f"{type(module).__name__} does not support prune_prefill_prefix. "
+            "The model must select the final hidden state before its LM-head projection "
+            f"(logits shape: {logits.shape})."
+        )
+    if last_token_indices is not None and not last_token_indices.uses():
+        raise ValueError(
+            f"{type(module).__name__} does not support prune_prefill_prefix='runtime'. "
+            "The model must select hidden states through _retain_last_sequence_token."
+        )
+
+
+def _is_last_token_shape(shape: ir.Shape | None, sequence_len: ir.SymbolicDim) -> bool:
+    """Whether *shape* is ``[batch, 1, vocab]``.
+
+    A ``sequence_len`` axis anywhere, e.g. ``[sequence_len, 1, vocab]`` after a Gather on the
+    batch axis, means logits are still produced for every token.
+    """
+    return (
+        shape is not None and len(shape) == 3 and shape[1] == 1 and sequence_len not in shape
+    )
+
+
 def build_decoder_from_embeds(
     decoder,
     config: BaseModelConfig,
@@ -377,6 +480,7 @@ def build_decoder_from_embeds(
     mrope: bool = False,
     hybrid: bool = False,
     deepstack: bool = False,
+    prune_prefill_prefix: PrefillPrefixPruning = False,
 ) -> ir.Model:
     """Build an ``inputs_embeds → logits + KV cache`` decoder ONNX graph.
 
@@ -397,6 +501,11 @@ def build_decoder_from_embeds(
             ``deepstack_visual_indexes``), adds a ``per_layer_inputs`` input
             ``[batch, seq_len, D * hidden_size]`` that the decoder reshapes and
             injects into its first ``D`` layers.
+        prune_prefill_prefix: ``True`` projects only the last physical
+            sequence position to logits. ``"runtime"`` adds an INT32
+            ``last_token_indices`` ``[batch, 1, 1]`` input selecting each
+            sequence's position. Attention and KV caches still cover the
+            full prompt.
 
     Returns:
         A built :class:`ir.Model` for the decoder.
@@ -470,14 +579,17 @@ def build_decoder_from_embeds(
     if per_layer_inputs is not None:
         decoder_kwargs["per_layer_inputs"] = per_layer_inputs
 
-    logits, present_key_values = decoder(
-        builder.op,
-        inputs_embeds=inputs_embeds,
-        attention_mask=attention_mask,
-        position_ids=position_ids,
-        past_key_values=past_key_values,
-        **decoder_kwargs,
-    )
+    with _prefill_prefix_pruning_scope(
+        builder, prune_prefill_prefix, batch
+    ) as last_token_indices:
+        logits, present_key_values = decoder(
+            builder.op,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            **decoder_kwargs,
+        )
 
     builder.add_output(logits, "logits")
 
@@ -489,10 +601,13 @@ def build_decoder_from_embeds(
         )
         model = _make_model(graph)
         _register_linear_attention_functions(model, config)
-        return model
     else:
         _register_kv_cache_outputs(builder, present_key_values)
-        return _make_model(graph)
+        model = _make_model(graph)
+    _validate_pruned_logits(
+        model, logits, seq_len, prune_prefill_prefix, decoder, last_token_indices
+    )
+    return model
 
 
 def build_embedding_from_features(

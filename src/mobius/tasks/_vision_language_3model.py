@@ -16,6 +16,7 @@ from typing import ClassVar
 import onnx_ir as ir
 from onnxscript import nn
 
+from mobius._build_context import PrefillPrefixPruning
 from mobius._configs import ArchitectureConfig, MllamaConfig
 from mobius._model_package import ModelPackage
 from mobius.tasks._base import (
@@ -197,6 +198,15 @@ class QwenVLTask(VisionLanguageTask):
     MRoPE 3D position_ids for the decoder.
     """
 
+    prefill_prefix_pruning_modes: ClassVar[frozenset[PrefillPrefixPruning]] = frozenset(
+        {True, "runtime"}
+    )
+
+    def __init__(self, *, prune_prefill_prefix: PrefillPrefixPruning = False):
+        self._prune_prefill_prefix = self._validate_prefill_prefix_pruning(
+            prune_prefill_prefix
+        )
+
     def build(
         self,
         module: nn.Module,
@@ -206,7 +216,11 @@ class QwenVLTask(VisionLanguageTask):
         deepstack = bool(getattr(config, "deepstack_visual_indexes", None))
         models: dict[str, ir.Model] = {}
         models["decoder"] = build_decoder_from_embeds(
-            module.decoder, config, mrope=True, deepstack=deepstack
+            module.decoder,
+            config,
+            mrope=True,
+            deepstack=deepstack,
+            prune_prefill_prefix=self._prune_prefill_prefix,
         )
         models["vision_encoder"] = self._build_vision(module.vision_encoder, config)
         models["embedding"] = build_embedding_from_features(
@@ -272,6 +286,8 @@ class QwenVLTask(VisionLanguageTask):
 
 class Qwen2VLMultimediaTask(QwenVLTask):
     """Qwen2/Qwen2.5 task preserving independent image and video streams."""
+
+    prefill_prefix_pruning_modes = frozenset()
 
     def build(
         self,
@@ -366,6 +382,8 @@ class GlmOcrVLTask(QwenVLTask):
 class MuseGlimmerVLTask(QwenVLTask):
     """Muse Glimmer packed vision pipeline with standard 1D text RoPE."""
 
+    prefill_prefix_pruning_modes = frozenset()
+
     def build(
         self,
         module: nn.Module,
@@ -432,6 +450,8 @@ class HybridQwenVLTask(QwenVLTask):
     models are identical to :class:`QwenVLTask`; only the decoder
     uses hybrid cache inputs/outputs.
     """
+
+    prefill_prefix_pruning_modes = frozenset()
 
     def build(
         self,

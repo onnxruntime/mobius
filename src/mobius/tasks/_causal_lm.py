@@ -10,19 +10,20 @@ import math
 import onnx_ir as ir
 from onnxscript import GraphBuilder, nn
 
-from mobius._build_context import ep_capabilities, prefill_prefix_pruning
+from mobius._build_context import PrefillPrefixPruning, ep_capabilities
 from mobius._configs import ArchitectureConfig
 from mobius._constants import (
     STATIC_CACHE_KV_SEQUENCE_LENGTH,
     STATIC_CACHE_WRITE_INDICES,
 )
 from mobius._model_package import ModelPackage
-from mobius._optimizations import SymbolicShapeInferencePass
 from mobius.components._attention import StaticCacheState
 from mobius.tasks._base import (
     ModelTask,
     _make_graph,
     _make_model,
+    _prefill_prefix_pruning_scope,
+    _validate_pruned_logits,
 )
 from mobius.tasks._cache_utils import (
     _make_hybrid_cache_inputs,
@@ -149,8 +150,12 @@ class CausalLMTask(ModelTask):
             per-token logits (logprob scoring, speculative decoding,
             multi-token generation).  The kept position is the static index
             ``-1``, so right-padded batches with more than one row are also
-            unsupported.
+            unsupported.  ``"runtime"`` instead adds an INT32
+            ``last_token_indices`` ``[B, 1, 1]`` input so the runtime selects
+            each sequence's position, which supports padded batches.
     """
+
+    prefill_prefix_pruning_modes = frozenset({True, "runtime"})
 
     def __init__(
         self,
@@ -158,14 +163,16 @@ class CausalLMTask(ModelTask):
         static_cache: bool = False,
         paged_cache: bool = False,
         max_seq_len: int | None = None,
-        prune_prefill_prefix: bool = False,
+        prune_prefill_prefix: PrefillPrefixPruning = False,
     ):
         if static_cache and paged_cache:
             raise ValueError("static_cache and paged_cache are mutually exclusive.")
         self._static_cache = static_cache
         self._paged_cache = paged_cache
         self._max_seq_len = max_seq_len
-        self._prune_prefill_prefix = prune_prefill_prefix
+        self._prune_prefill_prefix = self._validate_prefill_prefix_pruning(
+            prune_prefill_prefix
+        )
 
     def build(
         self,
@@ -173,6 +180,9 @@ class CausalLMTask(ModelTask):
         config: ArchitectureConfig,
     ) -> ModelPackage:
         static = self._static_cache
+        prune = self._prune_prefill_prefix
+        if self._paged_cache and prune:
+            raise ValueError("prune_prefill_prefix is not supported with paged_cache.")
         if (
             config.export_paged_attention
             and config.model_type in DENSE_PAGED_MODEL_TYPES
@@ -290,7 +300,7 @@ class CausalLMTask(ModelTask):
                 cache_specs=cache_specs,
             )
 
-        with prefill_prefix_pruning(self._prune_prefill_prefix):
+        with _prefill_prefix_pruning_scope(builder, prune, batch) as last_token_indices:
             result = module(
                 op,
                 input_ids=input_ids,
@@ -340,7 +350,7 @@ class CausalLMTask(ModelTask):
             builder.add_output(final_hidden_state, "mtp_seed")
 
         model = _make_model(graph)
-        _validate_pruned_logits(model, logits, seq_len, self._prune_prefill_prefix, module)
+        _validate_pruned_logits(model, logits, seq_len, prune, module, last_token_indices)
         return ModelPackage({"model": model}, config=config)
 
     def _build_paged(
@@ -491,7 +501,7 @@ class CausalLMTask(ModelTask):
 class SmallThinkerGGUFCausalLMTask(CausalLMTask):
     """SmallThinker's exact dynamic concat-grow KV-cache ABI."""
 
-    def __init__(self, *, prune_prefill_prefix: bool = False):
+    def __init__(self, *, prune_prefill_prefix: PrefillPrefixPruning = False):
         super().__init__(
             static_cache=False,
             paged_cache=False,
@@ -522,11 +532,17 @@ class HybridCausalLMTask(ModelTask):
     Args:
         prune_prefill_prefix: If ``True``, insert ``Gather(axis=1, index=-1)``
             before the LM head so only the last token's logits are emitted.
-            See :class:`CausalLMTask` for full documentation.
+            ``"runtime"`` selects each sequence's position through a
+            ``last_token_indices`` input.  See :class:`CausalLMTask` for full
+            documentation.
     """
 
-    def __init__(self, *, prune_prefill_prefix: bool = False):
-        self._prune_prefill_prefix = prune_prefill_prefix
+    prefill_prefix_pruning_modes = frozenset({True, "runtime"})
+
+    def __init__(self, *, prune_prefill_prefix: PrefillPrefixPruning = False):
+        self._prune_prefill_prefix = self._validate_prefill_prefix_pruning(
+            prune_prefill_prefix
+        )
 
     def build(
         self,
@@ -558,7 +574,8 @@ class HybridCausalLMTask(ModelTask):
             past_seq_len,
         )
 
-        with prefill_prefix_pruning(self._prune_prefill_prefix):
+        prune = self._prune_prefill_prefix
+        with _prefill_prefix_pruning_scope(builder, prune, batch) as last_token_indices:
             result = module(
                 op,
                 input_ids=input_ids,
@@ -602,7 +619,7 @@ class HybridCausalLMTask(ModelTask):
                     # CUDA GQA cannot reuse past context for multi-token chunks
                     # with batch > 1. Preserve the exported cache contract.
                     node.metadata_props["mobius.attention.preserve_standard"] = "true"
-        _validate_pruned_logits(model, logits, seq_len, self._prune_prefill_prefix, module)
+        _validate_pruned_logits(model, logits, seq_len, prune, module, last_token_indices)
         if config.model_type in {"jamba", "nemotron_h"}:
             model.metadata_props["mobius.runtime_support"] = (
                 "Deferred: ORT GenAI 0.15.2 discovers sparse KV and conv/recurrent slots, "
@@ -611,39 +628,6 @@ class HybridCausalLMTask(ModelTask):
                 "tracked by https://github.com/onnxruntime/mobius/issues/605"
             )
         return ModelPackage({"model": model}, config=config)
-
-
-def _validate_pruned_logits(
-    model: ir.Model,
-    logits: ir.Value,
-    sequence_len: ir.SymbolicDim,
-    prune_prefill_prefix: bool,
-    module: nn.Module,
-) -> None:
-    """Fail when a custom model forward ignores the task's pruning request."""
-    if not prune_prefill_prefix:
-        return
-    if not _is_last_token_shape(logits.shape, sequence_len):
-        # The builder infers shapes only for ops with an ONNX schema, so custom-domain ops
-        # (e.g. MatMulNBits, QMoE) leave the logits shapeless until the optimizer runs.
-        SymbolicShapeInferencePass()(model)
-    if not _is_last_token_shape(logits.shape, sequence_len):
-        raise ValueError(
-            f"{type(module).__name__} does not support prune_prefill_prefix. "
-            "The model must select the final hidden state before its LM-head projection "
-            f"(logits shape: {logits.shape})."
-        )
-
-
-def _is_last_token_shape(shape: ir.Shape | None, sequence_len: ir.SymbolicDim) -> bool:
-    """Whether *shape* is ``[batch, 1, vocab]``.
-
-    A ``sequence_len`` axis anywhere, e.g. ``[sequence_len, 1, vocab]`` after a Gather on the
-    batch axis, means logits are still produced for every token.
-    """
-    return (
-        shape is not None and len(shape) == 3 and shape[1] == 1 and sequence_len not in shape
-    )
 
 
 def _register_intermediate_hidden_states(

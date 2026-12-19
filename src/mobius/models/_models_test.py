@@ -11,10 +11,12 @@ exercised by the parametrized tests there.
 
 from __future__ import annotations
 
+import numpy as np
 import onnx_ir as ir
 import pytest
 import torch
 
+from mobius._build_context import prefill_prefix_pruning
 from mobius._builder import build_from_module
 from mobius._configs import QuantizationConfig
 from mobius._registry import (
@@ -23,10 +25,217 @@ from mobius._registry import (
     registry,
 )
 from mobius._testing import create_test_builder, create_test_input, make_config
+from mobius._testing.ort_inference import OnnxModelSession
 from mobius.components import LayerNorm, Linear, QuantizedLinear, RMSNormBias
-from mobius.models.base import CausalLMModel, TextModel
+from mobius.models.base import CausalLMModel, TextModel, _retain_last_sequence_token
 from mobius.models.moe import MoECausalLMModel, Phi3MoECausalLMModel, PhiMoEGGUFCausalLMModel
-from mobius.tasks import CausalLMTask
+from mobius.models.qwen35 import Qwen35CausalLMModel
+from mobius.rewrite_rules._testing_utils import fill_random_weights
+from mobius.tasks import CausalLMTask, HybridCausalLMTask
+from mobius.tasks._base import _make_graph
+
+
+@pytest.mark.parametrize("sequence_length,positions", [(5, [1, 4, 2]), (1, [0, 0])])
+def test_runtime_last_token_indices_select_each_batch_row(
+    sequence_length, positions, tmp_path
+):
+    ort = pytest.importorskip("onnxruntime")
+    graph, builder = _make_graph()
+    hidden = builder.input(
+        "hidden_states", dtype=ir.DataType.FLOAT, shape=["batch", "sequence", 4]
+    )
+    indices = builder.input(
+        "last_token_indices", dtype=ir.DataType.INT32, shape=["batch", 1, 1]
+    )
+    with prefill_prefix_pruning(True, indices):
+        selected = _retain_last_sequence_token(builder.op, hidden)
+    selected.name = "selected"
+    selected.type = ir.TensorType(ir.DataType.FLOAT)
+    selected.shape = ir.Shape(["batch", 1, 4])
+    graph.outputs.append(selected)
+    model = ir.Model(graph, ir_version=10)
+    model_path = tmp_path / "last-token-indices.onnx"
+    ir.save(model, model_path)
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 1
+    session = ort.InferenceSession(
+        str(model_path),
+        sess_options=options,
+        providers=["CPUExecutionProvider"],
+    )
+    values = np.arange(len(positions) * sequence_length * 4, dtype=np.float32).reshape(
+        len(positions), sequence_length, 4
+    )
+    actual = session.run(
+        None,
+        {
+            "hidden_states": values,
+            "last_token_indices": np.asarray(positions, dtype=np.int32).reshape(-1, 1, 1),
+        },
+    )[0]
+    np.testing.assert_array_equal(
+        actual, values[np.arange(len(positions)), positions][:, None, :]
+    )
+
+
+def _zero_inputs(model: ir.Model, batch: int) -> dict:
+    """Zero-filled feeds for every graph input, with empty past sequence axes."""
+    feeds = {}
+    for value in model.graph.inputs:
+        dims = [
+            dim if isinstance(dim, int) else (batch if str(dim) == "batch" else 0)
+            for dim in value.shape
+        ]
+        feeds[value.name] = np.zeros(dims, dtype=value.dtype.numpy())
+    return feeds
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_runtime_prefill_pruning_text_generation_parity(hybrid):
+    if hybrid:
+        config = make_config(
+            num_hidden_layers=2,
+            hidden_size=32,
+            intermediate_size=64,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            layer_types=["linear_attention", "full_attention"],
+            linear_num_value_heads=2,
+            linear_num_key_heads=1,
+            linear_key_head_dim=8,
+            linear_value_head_dim=16,
+            linear_conv_kernel_dim=4,
+        )
+        module_cls, task_cls = Qwen35CausalLMModel, HybridCausalLMTask
+    else:
+        config = make_config()
+        module_cls, task_cls = CausalLMModel, CausalLMTask
+    full = build_from_module(module_cls(config), config, task=task_cls())["model"]
+    pruned = build_from_module(
+        module_cls(config), config, task=task_cls(), prune_prefill_prefix="runtime"
+    )["model"]
+    indices = next(v for v in pruned.graph.inputs if v.name == "last_token_indices")
+    assert indices.dtype == ir.DataType.INT32
+    assert list(indices.shape)[1:] == [1, 1]
+    fill_random_weights(full)
+    for name, initializer in pruned.graph.initializers.items():
+        if initializer.const_value is None:
+            initializer.const_value = full.graph.initializers[name].const_value
+
+    full_session = OnnxModelSession(full, device="cpu", intra_op_num_threads=1)
+    pruned_session = OnnxModelSession(pruned, device="cpu", intra_op_num_threads=1)
+    batch, sequence_length = 2, 5
+    attention_mask = np.asarray([[1, 1, 0, 0, 0], [1, 1, 1, 1, 0]], dtype=np.int64)
+    feeds = _zero_inputs(full, batch)
+    feeds["input_ids"] = np.random.default_rng(0).integers(
+        0, config.vocab_size, (batch, sequence_length), dtype=np.int64
+    )
+    feeds["attention_mask"] = attention_mask
+    feeds["position_ids"] = np.cumsum(attention_mask, axis=1) * attention_mask - attention_mask
+    selected = np.asarray([1, 3])
+    expected = full_session.run(feeds)["logits"][np.arange(batch), selected][:, None, :]
+    actual = pruned_session.run(
+        {**feeds, "last_token_indices": selected.astype(np.int32).reshape(batch, 1, 1)}
+    )["logits"]
+    np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-4)
+
+
+def test_runtime_prefill_pruning_static_cache_parity():
+    config = make_config()
+    max_seq_len = 16
+    full = build_from_module(
+        CausalLMModel(config),
+        config,
+        task=CausalLMTask(static_cache=True, max_seq_len=max_seq_len),
+        execution_provider="cpu",
+    )["model"]
+    pruned = build_from_module(
+        CausalLMModel(config),
+        config,
+        task=CausalLMTask(static_cache=True, max_seq_len=max_seq_len),
+        execution_provider="cpu",
+        prune_prefill_prefix="runtime",
+    )["model"]
+    indices = next(v for v in pruned.graph.inputs if v.name == "last_token_indices")
+    assert indices.dtype == ir.DataType.INT32
+    assert list(indices.shape)[1:] == [1, 1]
+    fill_random_weights(full)
+    for name, initializer in pruned.graph.initializers.items():
+        if initializer.const_value is None:
+            initializer.const_value = full.graph.initializers[name].const_value
+
+    full_session = OnnxModelSession(full, device="cpu", intra_op_num_threads=1)
+    pruned_session = OnnxModelSession(pruned, device="cpu", intra_op_num_threads=1)
+    batch, sequence_length = 2, 5
+    feeds = {}
+    for value in full.graph.inputs:
+        dims = [
+            dim if isinstance(dim, int) else (batch if str(dim) == "batch" else 0)
+            for dim in value.shape
+        ]
+        feeds[value.name] = np.zeros(dims, dtype=value.dtype.numpy())
+    feeds["input_ids"] = np.random.default_rng(0).integers(
+        0, config.vocab_size, (batch, sequence_length), dtype=np.int64
+    )
+    feeds["position_ids"] = np.tile(np.arange(sequence_length, dtype=np.int64), (batch, 1))
+    feeds["write_indices"] = np.zeros((batch,), dtype=np.int64)
+    feeds["nonpad_kv_seqlen"] = np.full((batch,), sequence_length, dtype=np.int64)
+    selected = np.asarray([1, 3])
+    full_out = full_session.run(feeds)
+    actual = pruned_session.run(
+        {**feeds, "last_token_indices": selected.astype(np.int32).reshape(batch, 1, 1)}
+    )
+    assert full_out["logits"].shape == (batch, sequence_length, config.vocab_size)
+    assert actual["logits"].shape == (batch, 1, config.vocab_size)
+    np.testing.assert_allclose(
+        actual["logits"],
+        full_out["logits"][np.arange(batch), selected][:, None, :],
+        rtol=1e-4,
+        atol=1e-4,
+    )
+    cache_outputs = [v.name for v in full.graph.outputs if v.name != "logits"]
+    assert cache_outputs
+    for name in cache_outputs:
+        np.testing.assert_allclose(actual[name], full_out[name], rtol=1e-4, atol=1e-4)
+
+
+def test_runtime_prefill_pruning_rejects_model_ignoring_indices():
+    class FixedLastTokenCausalLM(CausalLMModel):
+        def forward(self, op, input_ids, attention_mask, position_ids, past_key_values=None):
+            hidden_states, present = self.model(
+                op,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+            )
+            last = op.Gather(hidden_states, op.Constant(value_ints=[-1]), axis=1)
+            return self.lm_head(op, last), present
+
+    config = make_config()
+    build_from_module(FixedLastTokenCausalLM(config), config, prune_prefill_prefix=True)
+    with pytest.raises(
+        ValueError,
+        match=r"FixedLastTokenCausalLM does not support prune_prefill_prefix='runtime'",
+    ):
+        build_from_module(
+            FixedLastTokenCausalLM(config), config, prune_prefill_prefix="runtime"
+        )
+
+
+def test_prefill_pruning_rejects_paged_cache():
+    config = make_config()
+    with pytest.raises(
+        ValueError, match="prune_prefill_prefix is not supported with paged_cache"
+    ):
+        build_from_module(
+            CausalLMModel(config),
+            config,
+            task=CausalLMTask(paged_cache=True),
+            prune_prefill_prefix=True,
+        )
+
 
 _INT64_MAX = 2**63 - 1
 

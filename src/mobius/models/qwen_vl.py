@@ -24,7 +24,7 @@ from mobius.components._common import (
 from mobius.components._decoder import DecoderLayer
 from mobius.components._rms_norm import RMSNorm
 from mobius.components._rotary_embedding import initialize_rope
-from mobius.models.base import CausalLMModel, TextModel
+from mobius.models.base import CausalLMModel, TextModel, _retain_last_sequence_token
 
 if TYPE_CHECKING:
     import onnx_ir as ir
@@ -952,6 +952,7 @@ class Qwen3VLDecoderModel(nn.Module):
             inputs_embeds=inputs_embeds,
             deepstack_embeds=split_per_layer_inputs(op, per_layer_inputs, self.config),
         )
+        hidden_states = _retain_last_sequence_token(op, hidden_states)
         logits = self.lm_head(op, hidden_states)
         return logits, present_key_values
 

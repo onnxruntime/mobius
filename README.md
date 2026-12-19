@@ -133,6 +133,27 @@ pkg = build("meta-llama/Llama-3.2-1B")
 pkg.save("output/llama-3.2-1b/")
 ```
 
+`prune_prefill_prefix="runtime"` projects one caller-selected position per
+sequence while retaining full prompt attention and KV processing, returning
+logits shaped `[batch, 1, vocab]`. Text-generation, hybrid text-generation,
+and vision-language decoder tasks support this mode; the build fails if a
+model does not select its LM-head input through the shared prefill helper:
+
+```python
+pkg = build("Qwen/Qwen3-VL-2B-Instruct", prune_prefill_prefix="runtime")
+```
+
+The additional `last_token_indices` input is INT32 `[batch, 1, 1]`, including
+right-padded batches. It requires a runtime that supplies this input.
+ORT GenAI detects it by its reserved graph-input name, not a JSON input mapping.
+DeepStack remains enabled by default. Set `disable_deepstack=True` only to match
+an existing final-vision-feature-only recipe or runtime; this changes multimodal
+semantics and must be applied before constructing the model.
+
+Tasks declare supported pruning modes, and builds reject unsupported modes
+rather than silently exporting unpruned logits. Specialized hybrid, multimedia,
+Muse Glimmer, and Qwen4-Exp vision-language tasks do not support pruning.
+
 **Static cache** (opt-in) pre-allocates fixed-size KV cache buffers, which is
 useful when you know the maximum sequence length up front:
 

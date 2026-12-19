@@ -22,6 +22,7 @@ from onnxscript import OpBuilder, nn
 from mobius._build_context import (
     ep_capabilities,
     get_build_dtype,
+    get_last_token_indices,
     is_prefill_prefix_pruning_enabled,
 )
 from mobius._configs import ArchitectureConfig, CausalLMConfig, QuantizedWeightFormat
@@ -545,9 +546,18 @@ class CausalLMModel(nn.Module):
 
 
 def _retain_last_sequence_token(op: OpBuilder, hidden_states: ir.Value) -> ir.Value:
-    """Retain only the final sequence position when prefill-prefix pruning is active."""
+    """Retain one sequence position per batch row when prefill-prefix pruning is active.
+
+    The active task's runtime ``last_token_indices`` input selects the position;
+    otherwise the last physical position is kept.
+    """
     if not is_prefill_prefix_pruning_enabled():
         return hidden_states
+    last_token_indices = get_last_token_indices()
+    if last_token_indices is not None:
+        return op.GatherND(
+            hidden_states, op.Cast(last_token_indices, to=ir.DataType.INT64), batch_dims=1
+        )
     last_hidden = op.Gather(hidden_states, op.Constant(value_int=-1), axis=1)
     return op.Unsqueeze(last_hidden, op.Constant(value_ints=[1]))
 

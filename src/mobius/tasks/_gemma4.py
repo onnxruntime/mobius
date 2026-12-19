@@ -296,6 +296,8 @@ class Gemma4TextCausalLMTask(ModelTask):
         - updated_key_cache.{i} / updated_value_cache.{i}
     """
 
+    prefill_prefix_pruning_modes = frozenset({True})
+
     def __init__(
         self,
         *,
@@ -305,7 +307,9 @@ class Gemma4TextCausalLMTask(ModelTask):
     ):
         self._static_cache = static_cache
         self._max_seq_len = max_seq_len
-        self._prune_prefill_prefix = prune_prefill_prefix
+        self._prune_prefill_prefix = self._validate_prefill_prefix_pruning(
+            prune_prefill_prefix
+        )
 
     def build(
         self,
@@ -384,7 +388,7 @@ class Gemma4TextCausalLMTask(ModelTask):
                 past_seq_len,
             )
 
-        with prefill_prefix_pruning(self._prune_prefill_prefix):
+        with prefill_prefix_pruning(bool(self._prune_prefill_prefix)):
             result = module(
                 op,
                 input_ids=input_ids,
@@ -474,6 +478,8 @@ class Gemma4Task(ModelTask):
         "embedding": "embedding",
     }
 
+    prefill_prefix_pruning_modes = frozenset({True})
+
     def __init__(
         self,
         *,
@@ -483,7 +489,9 @@ class Gemma4Task(ModelTask):
     ):
         self._static_cache = static_cache
         self._max_seq_len = max_seq_len
-        self._prune_prefill_prefix = prune_prefill_prefix
+        self._prune_prefill_prefix = self._validate_prefill_prefix_pruning(
+            prune_prefill_prefix
+        )
 
     def build(
         self,
@@ -633,7 +641,7 @@ class Gemma4Task(ModelTask):
                 past_seq_len,
             )
 
-        with prefill_prefix_pruning(self._prune_prefill_prefix):
+        with prefill_prefix_pruning(bool(self._prune_prefill_prefix)):
             logits, present_key_values = decoder(
                 op,
                 inputs_embeds=inputs_embeds,
