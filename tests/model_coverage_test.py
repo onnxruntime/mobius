@@ -149,6 +149,9 @@ _COVERAGE_SKIP: dict[str, str] = {
     "full-checkpoint L4/L5 requires the 35B weights and runtime qualification.",
     "qwen4_moe_text": "Text-only Qwen4-35B-A3B shares the verified Qwen4-Exp core; "
     "public safetensors/GGUF fixtures cover binding and states, not full-checkpoint L4/L5.",
+    "nemotron_labs_sigma": "Continuous dual-head ABI: dedicated L1 and L3 in "
+    "build_graph/nemotron_sigma_test.py and integration/nemotron_sigma_test.py; "
+    "pinned L4/L5 use the nemotron-sigma golden task.",
     # --- Specialized-test models (covered by a co-located test class) ---
     "neo_chat": "SenseNova U1.5 is a 17.5B (~50 GB) five-component package; "
     "L1-L3 use the tiny config and co-located tests, while pinned L4/L5 text, "

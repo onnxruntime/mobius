@@ -29,6 +29,7 @@ multi-component export for pipelines.
 |---|---|
 | **Text Generation** | Llama 2/3/4, Mistral, Qwen 2/2.5/3/3.5/3.6, Phi-3/3.5, Gemma 1/2/3/4, Granite, GPT-2, OPT, OLMo, SmolLM3, and many more |
 | **Hybrid Convolution+Attention** | LiquidAI LFM2/2.5 and LFM3 (gated convolution, full/sliding attention, and sandwich norms) |
+| **Continuous diffusion text** | Nemotron-Labs-Sigma (diffusion drafts + autoregressive self-verification) |
 | **Mixture of Experts** | PhiMoE, GPTOSS, Mixtral, OLMoE, DeepSeek-V2/V3, Qwen2-MoE, Qwen3-MoE, Qwen3-Next, GLM-4-MoE, Arctic, DBRX, Jamba |
 | **Multimodal** | Gemma 3/4, Phi-4MM (vision + audio + LoRA), Nemotron Parse, LLaVA, InternVL2, Mage-VL (image + streaming video), MiniCPM-V 4.6, Qwen2.5-VL, Qwen3-VL, Qwen3.5/3.6-VL, Pixtral |
 | **Encoder-only** | BERT, RoBERTa, ALBERT, DeBERTa, DistilBERT, ELECTRA, XLNet |
@@ -49,6 +50,14 @@ LFM3 accepts unpacked sequences and growing KV/convolution caches; packed
 documents with restarting position IDs are not supported.
 The experimental opset 29 export uses standard `CausalConvWithState` and
 `SwiGLU` without changing the cache contract or the default opset 24 export.
+
+Nemotron-Labs-Sigma exports both heads in one FP32 or BF16 graph. BF16 retains
+FP32 diffusion projections/readout and FP64 sampling state, matching upstream.
+FP32 inference is qualified; BF16 export is available, but inference is not yet
+qualified (ORT 1.32 CPU lacks a BF16 `Where` kernel). Use
+`mobius.generation.nemotron_sigma.NemotronSigmaGenerator` with an ORT session
+for native diffusion or exact-greedy self-speculation; its explicit mask and
+rollback-cache ABI is not a standard ORT GenAI decoder.
 
 Supports **290+ Transformers model types** and **10 Diffusers component types**
 across **40+ task types** and **100+ reusable components**.
