@@ -268,7 +268,7 @@ class TestPinnedMtpCensus:
             architecture
             for architecture, capability in capabilities.items()
             if capability.support is Support.SUPPORTED
-        } == {"hy_v3", "qwen35"}
+        } == {"glm-dsa", "hy_v3", "qwen35"}
         assert census["mobius_supported_sidecars"] == ["hy_v3", "qwen35"]
         assert census["mobius_runtime_status"] == "DEFERRED"
 

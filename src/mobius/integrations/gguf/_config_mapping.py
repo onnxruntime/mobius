@@ -4267,6 +4267,7 @@ def _glm_dsa_postprocess(
     fields = _shallow_fields(config)
     fields.update(
         model_type="glm_moe_dsa",
+        dtype=ir.DataType.BFLOAT16,
         num_key_value_heads=config.num_attention_heads,
         head_dim=nope_dim,
         q_lora_rank=(

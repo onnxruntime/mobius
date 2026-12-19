@@ -6657,7 +6657,7 @@ def build_from_gguf(
             When ``None``, the task is auto-detected from the
             model type.
         dtype: Override model dtype (e.g. ``"f16"``). When ``None``,
-            defaults to float32.
+            defaults to float32, except GLM-DSA which defaults to bfloat16.
         keep_quantized: Keep quantized target storage when supported. This is
             the default. Supported affine blocks are repacked,
             text-only runtime-supported native IQ/MXFP4 projection blocks

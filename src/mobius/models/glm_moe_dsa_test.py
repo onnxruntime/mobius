@@ -245,24 +245,20 @@ class TestHFConfigExtraction:
 
 
 class TestGlmMoeDsaGraphBuild:
-    @override_flags(experimental_opset29=True)
-    def _build(self, **overrides):
+    def _build(self, *, opset29=True, execution_provider="onnx-standard", **overrides):
         config = _glm_config(**overrides)
         model = GlmMoeDsaCausalLMModel(config)
-        if config.quantization is not None:
-            package = build_from_module(model, config, task="glm-moe-dsa")
-        else:
-            # IndexShare is custom attention; the expert dispatch remains grouped.
-            _cast_module_dtype(model, config.dtype)
-            with build_context(ep_registry.require("onnx-standard"), config.dtype):
-                package = GlmMoeDsaTask().build(model, config)
-            optimize_model(package["model"], dtype=config.dtype)
+        with override_flags(experimental_opset29=opset29):
+            package = build_from_module(
+                model, config, task="glm-moe-dsa", execution_provider=execution_provider
+            )
         return config, package["model"]
 
-    def test_dsa_path_emits_one_index_share_per_hidden_layer_and_no_attention(self):
+    def test_dsa_path_gathers_selected_keys_and_values_without_dense_attention(self):
         config, onnx_model = self._build()
         graph = onnx_model.graph
-        assert count_op_type(graph, "IndexShare") == config.num_hidden_layers
+        assert count_op_type(graph, "GatherND") == 2 * config.num_hidden_layers
+        assert count_op_type(graph, "IndexShare") == 0
         assert count_op_type(graph, "Attention") == 0
         assert count_op_type(graph, "GroupQueryAttention") == 0
         assert count_op_type(graph, "MultiHeadAttention") == 0
@@ -304,7 +300,12 @@ class TestGlmMoeDsaGraphBuild:
         would otherwise only surface as a runtime dtype mismatch under a
         non-default dtype) is caught at graph-build time.
         """
-        config, onnx_model = self._build(dtype=ir.DataType.FLOAT16)
+        config, onnx_model = self._build(
+            dtype=ir.DataType.FLOAT16,
+            first_k_dense_replace=4,
+            opset29=False,
+            execution_provider="default",
+        )
         graph = onnx_model.graph
         assert graph.initializers["model.embed_tokens.weight"].dtype == ir.DataType.FLOAT16
         index_share_nodes = [n for n in graph if n.op_type == "IndexShare"]
@@ -342,10 +343,16 @@ class TestGlmMoeDsaGraphBuild:
         assert not any(".self_attn.indexer." in name for name in initializer_names)
         del config
 
-    def test_moe_layers_use_selected_expert_grouped_dispatch_without_quantization(self):
+    def test_moe_layers_use_only_selected_experts_without_quantization(self):
         config, onnx_model = self._build()
         assert count_op_type(onnx_model.graph, "QMoE") == 0
-        assert count_op_type(onnx_model.graph, "GroupedMatMul") == 3 * config.num_hidden_layers
+        assert count_op_type(onnx_model.graph, "GroupedMatMul") == 3 * (
+            config.num_hidden_layers - config.first_k_dense_replace
+        )
+        assert not any(
+            node.op_type == "MatMul" and ".experts." in (node.name or "")
+            for node in onnx_model.graph
+        )
 
     def test_moe_layers_fuse_to_qmoe_when_quantized(self):
         """Verify quantized MoE layers fuse to a single QMoE node.
@@ -358,6 +365,7 @@ class TestGlmMoeDsaGraphBuild:
         *routed-expert* dense loop must disappear).
         """
         config, onnx_model = self._build(
+            execution_provider="cpu",
             first_k_dense_replace=0,
             quantization=QuantizationConfig(
                 bits=4, group_size=16, quant_method="gptq", sym=True

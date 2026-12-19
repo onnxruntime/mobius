@@ -88,14 +88,20 @@ class GlmMoeDsaTask(ModelTask):
             )
             past_key_values.append((past_key, past_value))
 
-        logits, present_key_values = module(
+        result = module(
             op,
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
             past_key_values=past_key_values,
         )
+        logits, present_key_values = result[:2]
         builder.add_output(logits, "logits")
+        if config.output_layer_indices:
+            for index, hidden in zip(config.output_layer_indices, result[2]):
+                builder.add_output(hidden, f"hidden_states.{index}")
+        if config.output_final_hidden_state:
+            builder.add_output(result[3], "mtp_seed")
 
         # Stamp explicit present shapes/dtypes: ``pkg.nxrt::IndexShare`` has
         # no registered symbolic-shape-inference function (unlike the plain
@@ -117,6 +123,7 @@ class GlmMoeDsaTask(ModelTask):
             "expanded-value;dynamic-concat;shared-indexer-selection"
         )
         model.metadata_props["mobius.runtime_support"] = (
-            "deferred: MTP, packed expert, and real-weight package parity are not evidenced"
+            "export-only: full-checkpoint parity, runtime performance, and "
+            "speculative-engine integration are not qualified"
         )
         return ModelPackage({"model": model}, config=config)

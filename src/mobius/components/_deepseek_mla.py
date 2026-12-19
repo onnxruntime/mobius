@@ -235,7 +235,23 @@ class DeepSeekMLA(nn.Module):
         # Note: qk_head_dim (192) != v_head_dim (128).
         # The ONNX Attention op supports different Q/K head dim vs V head dim
         # via the q_num_heads, kv_num_heads, and the actual tensor shapes.
-        attn_output, present_key, present_value = op.Attention(
+        attn_output, present_key, present_value = self._attention(
+            op, query_states, key_states, value_states, attention_bias, past_key_value
+        )
+
+        attn_output = self.o_proj(op, attn_output)
+        return attn_output, (present_key, present_value)
+
+    def _attention(
+        self,
+        op: OpBuilder,
+        query_states: ir.Value,
+        key_states: ir.Value,
+        value_states: ir.Value,
+        attention_bias: ir.Value,
+        past_key_value: tuple[ir.Value, ir.Value] | None,
+    ) -> tuple[ir.Value, ir.Value, ir.Value]:
+        return op.Attention(
             query_states,
             key_states,
             value_states,
@@ -247,6 +263,3 @@ class DeepSeekMLA(nn.Module):
             scale=self.scaling,
             _outputs=3,
         )
-
-        attn_output = self.o_proj(op, attn_output)
-        return attn_output, (present_key, present_value)
