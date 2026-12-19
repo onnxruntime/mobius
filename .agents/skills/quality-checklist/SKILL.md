@@ -4,8 +4,8 @@ description: >
   Use this skill when verifying that a new model is truly done and ready to
   merge. Provides a Definition-of-Done checklist covering all five test
   confidence levels (L1 graph build through L5 generation), faithful runtime
-  metadata, optional downstream runtime probes, Olive quantization
-  compatibility, multi-dtype (f32/f16/bf16) and multi-EP (CPU/CUDA/DML)
+  metadata and package validation,
+  multi-dtype (f32/f16/bf16) and multi-EP (CPU/CUDA/DML)
   correctness, documentation requirements, and code review criteria.
 ---
 
@@ -44,6 +44,9 @@ reason — before the PR is merged.
       uninitialized/no-op lintrunner is not evidence)
       On Windows `WinError 206`, format explicit changed-file batches, then run
       `lintrunner -a`; disclose the all-files limitation.
+- [ ] Remote validation covers the exact committed snapshot, not selected model
+      files. Transfer every formatter change back (including scripts), commit it,
+      and verify the resulting head; record interpreter and commands.
 
 ### 2. L1 — Graph builds
 
@@ -123,6 +126,11 @@ token tasks; continuous generators need their own full-output contract.
 
 - [ ] Every claimed dtype runs real, nonzero input and checks semantic output,
       not merely export/session creation
+- [ ] Inspect pinned distributed weight tensors, not just config dtype hints.
+      If upstream distributes BF16 weights, support BF16 export and qualify the
+      full checkpoint with actual ONNX Runtime GPU L4/L5 in BF16 against an
+      independent pinned BF16 reference. FP32 emulation/output casts are not
+      BF16 support. FP32-only releases do not require BF16.
 - [ ] fp32 passes full-logit parity and deterministic semantic output
 - [ ] fp16/bf16 pass full-logit parity (`atol=1e-2`) plus
       architecture-appropriate tokens, frame IDs, transcript, or image output
@@ -130,6 +138,11 @@ token tasks; continuous generators need their own full-output contract.
       default; never silently downgrade
 - [ ] Dtype limits are checked at construction and actual graph creation;
       tiny-model success is not a substitute for full-checkpoint evidence
+
+For distributed BF16, an unsupported GPU/operator/runtime is an explicit blocker
+with version/device/error evidence, not an f32-only rejection or waiver that
+makes the addition complete. Preserve intentional upstream FP32 accumulation;
+verify the BF16 graph and executed compute rather than silently promoting it all.
 
 Use the example `--compare-hf --dtype f16/bf16` flag if a comparison script
 exists:
@@ -144,7 +157,7 @@ python examples/<model>_text_generation.py --compare-hf --dtype bf16
 - [ ] `mobius build --model <hf-model-id> --output /tmp/out` completes without error
 - [ ] Saved package reloads with `ModelPackage.load` and runs using persisted
       metadata, not only the original in-memory config
-- [ ] Output directory contains the expected ONNX files and `genai_config.json`
+- [ ] Output directory contains expected ONNX files and task-appropriate metadata
 - [ ] Multi-model tasks use standardised ModelPackage keys: `"decoder"`,
       `"vision_encoder"`, `"audio_encoder"`, `"embedding"` (not legacy names
       like `"model"`, `"vision"`, `"audio"`, or `"speech"`)
@@ -153,7 +166,12 @@ python examples/<model>_text_generation.py --compare-hf --dtype bf16
 
 ### 8a. Multi-EP correctness (CUDA)
 
-- [ ] Model runs correctly with `--ep cuda` (or `--device cuda`)
+- [ ] CLI export uses `--execution-provider cuda` (`--ep cuda`); inference and
+      golden commands preserve the selected CUDA index end-to-end
+- [ ] Verify the installed ORT runtime and available providers after setup:
+      CPU/GPU wheels share a module and can overwrite one another
+- [ ] Actual profiling places critical compute kernels on CUDA; GPU hardware
+      presence or registered providers alone is not execution evidence
 - [ ] CUDA results match CPU results (compare generation output)
 - [ ] No crashes from large tensor operations (see ORT Gather int32
       overflow: microsoft/onnxruntime#28107)
@@ -172,70 +190,13 @@ python examples/<model>_text_generation.py --compare-hf --dtype bf16
 - [ ] Final fusion claims use loaded weights/constants; no-weight graphs cannot
       prove initializer folding
 
-### 9. ORT GenAI metadata and downstream runtime
+### 9. Package metadata
 
 - [ ] Generated metadata faithfully reflects graph filenames, semantic I/O,
       representable cache templates, and global cache-slot indices
-- [ ] Intrinsic schema/config errors are tested without inferring downstream
-      runtime capability
+- [ ] Intrinsic schema/config errors are tested for emitted metadata
 
-Downstream evidence:
-
-- [ ] The network-free generic decoder test passes with the pinned latest stable
-      `onnxruntime-genai==0.15.2`.
-- [ ] Every runtime-supported real route has an `ort_genai` YAML marker with an
-      immutable evidence ID, exact tokenizer provenance, bounded download size,
-      CPU provider claim, and explicit released-version capabilities.
-- [ ] Real generation asserts the full generated length before token equality
-      and runs with an isolated Hub/Xet cache that is deleted after the test.
-- [ ] If ORT GenAI validation is run for a model with dual head dimensions,
-      determine whether that runtime requires
-      `search.past_present_share_buffer=false` for its uniform KV-cache
-      allocation, and override the generated config only for that probe.
-- [ ] Add an ORT GenAI integration test when useful, but do not require one for
-      export acceptance.
-
-Omitting these downstream probes requires no waiver or TODO.
-
-
-Waiver needed if any of the steps are not possible.
-
-Run the ORT GenAI integration test:
-
-```bash
-python -m pytest tests/ort_genai_e2e_test.py -m ort_genai_fast -v
-python -m pytest tests/gguf_small_model_runtime_integration_test.py \
-  -m ort_genai_real -v
-```
-
-### 10. Foundry Local package check
-
-- [ ] `genai_config.json` and all ONNX files are present and internally
-      consistent
-- [ ] If Foundry Local is available, record its version and load/generation
-      result as optional downstream evidence; limitations do not block export
-
-### 11. Olive quantization compatibility
-
-- [ ] Model can be loaded from the exported ONNX package by Olive
-- [ ] INT4 / INT8 quantization runs to completion without errors
-- [ ] Quantized model produces non-degenerate output (coherent text)
-- [ ] Quantization uses only required execution providers if unrelated provider
-      registration fails, and evidence includes size, load, and inference
-- [ ] If quantization changes the graph structure (e.g. MatMulNBits), verify
-      the `genai_config.json` still loads correctly in ORT GenAI
-
-Run the quantization integration test suite to confirm existing patterns
-are not broken:
-
-```bash
-python -m pytest tests/quantization_integration_test.py -v
-```
-
-For new architectures, add a quantized variant test if the architecture has
-novel weight layouts (e.g. fused QKV, non-standard expert routing).
-
-### 12. Documentation
+### 10. Documentation
 
 - [ ] Class docstring (first paragraph) clearly describes the model family
       and the HuggingFace class it replicates
@@ -245,14 +206,17 @@ novel weight layouts (e.g. fused QKV, non-standard expert routing).
       a comment in the source file or the skill notes explains it
 - [ ] README model table updated if this is a significant new addition
 
-### 13. Publication and CI triage
+### 11. Publication and CI triage
 
+- [ ] Give reviewers the exact interpreter, device contract, public task-object
+      API, and revision/checksum guarantees. Request correction/missing-context
+      feedback from interactive agents and retain actual replies; do not claim
+      noninteractive hosted bots were interviewed.
 - [ ] Run specialist review after L1-L3, before expensive L4/L5, and again
       after optimization or rebase changes
 - [ ] Rebase linearly onto `origin/main`; resolve shared registries/helpers
       semantically, run shared-surface tests, and push with `--force-with-lease`
 - [ ] After rebase, rerun metadata generation and intrinsic config validation.
-      If downstream runtime evidence is included, rerun that exact probe too.
 - [ ] Confirm the remote PR head SHA, mergeability, replacement lint, and
       architecture checks after the final push
 - [ ] Triage red CI at check/job/test granularity against the exact base SHA;
@@ -265,7 +229,8 @@ novel weight layouts (e.g. fused QKV, non-standard expert routing).
 ## Waiver policy
 
 Any required item that cannot be completed must be waived explicitly in the PR
-description:
+description, except distributed-BF16 support/qualification: missing evidence
+there remains a blocker, not a completion waiver.
 
 ```
 **Waivers:**
@@ -311,12 +276,6 @@ python scripts/generate_golden.py --level L5 --filter '<model>*'
 
 # L5 – run generation golden test
 python -m pytest tests/e2e_golden_test.py -m generation -k "<model>" -v
-
-# ORT GenAI runtime
-python -m pytest tests/ort_genai_test.py -m integration_slow -k "<model>" -sv
-
-# Quantization
-python -m pytest tests/quantization_integration_test.py -v
 
 # CLI build
 mobius build --model <hf-model-id> --output /tmp/out
