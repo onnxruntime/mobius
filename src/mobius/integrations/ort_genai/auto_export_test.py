@@ -73,11 +73,13 @@ def test_compact_sliding_kv_cache_requires_matching_graph_contract():
     model.graph.append(gqa)
 
     assert not _uses_compact_sliding_kv_cache(model, "cpu")
+    assert _uses_compact_sliding_kv_cache(model, "trt-rtx")
     gqa.attributes["sliding_window_cache"] = ir.AttrInt64("sliding_window_cache", 1)
     assert _uses_compact_sliding_kv_cache(model, "cpu")
     assert _uses_compact_sliding_kv_cache(model, "cuda")
     assert not _uses_compact_sliding_kv_cache(model, "dml")
-    assert _uses_compact_sliding_kv_cache(None, "trt-rtx")
+    assert not _uses_compact_sliding_kv_cache(_mock_model(), "trt-rtx")
+    assert not _uses_compact_sliding_kv_cache(None, "trt-rtx")
 
 
 def _mock_decoder_model(

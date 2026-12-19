@@ -1665,15 +1665,20 @@ def _write_audio_processor_config(
 
 def _uses_compact_sliding_kv_cache(decoder_model: ir.Model | None, ep: str) -> bool:
     """Whether the graph and EP can keep sliding layers in a compact KV cache."""
-    if ep == "trt-rtx":
-        return True
-    if decoder_model is None or ep not in {"cpu", "cuda"}:
+    if decoder_model is None or ep not in {"cpu", "cuda", "trt-rtx"}:
         return False
+    # Only GroupQueryAttention can evict down to the window. TRT-RTX does that
+    # inside the EP, so its nodes carry no sliding_window_cache marker.
     return any(
         node.op_type == "GroupQueryAttention"
         and node.domain == "com.microsoft"
-        and (attribute := node.attributes.get("sliding_window_cache")) is not None
-        and attribute.as_int() == 1
+        and (
+            ep == "trt-rtx"
+            or (
+                (attribute := node.attributes.get("sliding_window_cache")) is not None
+                and attribute.as_int() == 1
+            )
+        )
         for node in decoder_model.graph
     )
 
