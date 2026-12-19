@@ -2297,6 +2297,39 @@ class TestExportForOrtGenai:
             revision=revision,
         )
 
+    def test_hf_revision_is_used_for_generation_config(self, tmp_path):
+        """A pinned export reads generation_config.json from the pinned revision."""
+        from mobius.integrations.ort_genai.auto_export import write_ort_genai_config
+
+        pkg = self._make_pkg()
+        revision = "0123456789abcdef"
+        with (
+            mock.patch(
+                "mobius.integrations.ort_genai.auto_export._copy_tokenizer_files",
+                return_value=[],
+            ),
+            mock.patch("transformers.AutoConfig.from_pretrained") as mock_hf,
+            mock.patch(
+                "transformers.GenerationConfig.from_pretrained",
+                return_value=types.SimpleNamespace(
+                    bos_token_id=1, eos_token_id=[3, 2], pad_token_id=0
+                ),
+            ) as mock_generation,
+        ):
+            mock_hf.return_value = mock.MagicMock(
+                model_type="qwen2", bos_token_id=1, eos_token_id=2, pad_token_id=0
+            )
+            result = write_ort_genai_config(
+                pkg,
+                str(tmp_path),
+                hf_model_id="fake/model",
+                revision=revision,
+            )
+
+        mock_generation.assert_called_once_with("fake/model", revision=revision)
+        with open(result["genai_config"]) as f:
+            assert json.load(f)["model"]["eos_token_id"] == [3, 2]
+
     def test_ep_default_normalizes_to_cpu(self, tmp_path):
         """ep='default' is normalized to cpu (provider_options=[])."""
         from mobius.integrations.ort_genai.auto_export import write_ort_genai_config

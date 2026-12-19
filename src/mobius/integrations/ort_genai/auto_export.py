@@ -610,12 +610,14 @@ def _validate_dense_paged_decoder(model: ir.Model, config: Any) -> None:
         )
 
 
-def _load_generation_config(model_id: str):
+def _load_generation_config(model_id: str, revision: str | None = None):
     """Load optional Hugging Face generation settings without requiring the file."""
     import transformers
 
     try:
-        return transformers.GenerationConfig.from_pretrained(model_id)
+        return transformers.GenerationConfig.from_pretrained(
+            model_id, **_revision_kwargs(revision)
+        )
     except OSError:
         logger.debug(
             "No generation_config.json found for %s; using model config token IDs", model_id
@@ -2361,7 +2363,7 @@ def write_ort_genai_config(
 
     generation_config_source = hf_model_id or local_config_dir
     if generation_config_source and (
-        generation_config := _load_generation_config(generation_config_source)
+        generation_config := _load_generation_config(generation_config_source, revision)
     ):
         generation_bos_token_id = getattr(generation_config, "bos_token_id", None)
         generation_eos_token_id = getattr(generation_config, "eos_token_id", None)
