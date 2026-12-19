@@ -37,8 +37,13 @@ Read these when you need deeper detail on a specific topic:
   PyTorch implementation
 - Pin the checkpoint revision before collecting configs, weights, processors,
   parity data, or goldens
-- Before a long run, smoke-test the pinned upstream loader in the exact task
-  interpreter. Record its dependency versions and the selected CUDA provider.
+- Before selecting a candidate, execute the pinned independent upstream import
+  and loader path in the exact task interpreter. Resolve required transitive
+  dependencies through the configured package feed; accessible source or model
+  metadata alone does not prove a usable reference. Record dependency failures
+  as selection blockers, not as evidence of model support.
+  Record dependency versions and the selected CUDA provider. Inspect actual
+  checkpoint tensor-header dtypes separately from upstream internal compute casts.
 - Use the repository's pinned CI reference dependencies. Assert the validated
   layer vocabulary and supported compute dtype for raw JSON and trusted configs;
   validators can remap layer names or carry checkpoint storage dtypes.
