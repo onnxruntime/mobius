@@ -1,0 +1,33 @@
+{
+  "model_id": "allenai/olmicro-275m-base",
+  "prompt": "Here is my poem:",
+  "generated_tokens": [
+    330,
+    40,
+    1097,
+    264,
+    893,
+    889,
+    706,
+    1027,
+    9405,
+    311,
+    387,
+    264,
+    893,
+    1210,
+    358,
+    1097,
+    264,
+    893,
+    889,
+    706
+  ],
+  "generated_text": " \"I am a man who has been born to be a man.\" I am a man who has",
+  "provenance": {
+    "reference": {
+      "repository": "allenai/olmicro-275m-base",
+      "revision": "04437a6ce781aa9fbd3063f74d372cf7e1999c06"
+    }
+  }
+}

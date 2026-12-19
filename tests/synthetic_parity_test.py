@@ -803,6 +803,15 @@ def _create_hf_config(model_type: str, config_overrides: dict):
     for key in onnx_only_keys:
         hf_kwargs.pop(key, None)
 
+    if model_type == "olmicro":
+        from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+        config_class = get_class_from_dynamic_module(
+            "configuration_olmicro.OlmicroConfig",
+            "allenai/olmicro-275m-base",
+            revision="04437a6ce781aa9fbd3063f74d372cf7e1999c06",
+        )
+        return config_class(**hf_kwargs, head_dim=TINY_HEAD_DIM, eos_token_id=2)
     try:
         hf_config = AutoConfig.for_model(hf_model_type, **hf_kwargs)
     except (ValueError, KeyError) as e:
@@ -846,6 +855,16 @@ def _create_hf_model(model_type: str, hf_config, seed: int):
     from transformers import AutoModelForCausalLM
 
     torch.manual_seed(seed)
+    if model_type == "olmicro":
+        from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+        model_class = get_class_from_dynamic_module(
+            "modeling_olmicro.OlmicroForCausalLM",
+            "allenai/olmicro-275m-base",
+            revision="04437a6ce781aa9fbd3063f74d372cf7e1999c06",
+        )
+        hf_config._attn_implementation = "eager"
+        return model_class(hf_config).float().eval()
     if model_type == "lfm3":
         from mobius._testing.torch_reference import restore_lfm3_reference_layer_types
 
@@ -1268,7 +1287,7 @@ def test_synthetic_parity(model_type: str, config_overrides: dict):
     try:
         module, pkg = _build_onnx_model(model_type, config)
     except Exception as e:
-        if model_type == "lfm3":
+        if model_type in {"lfm3", "olmicro"}:
             raise
         pytest.skip(f"ONNX build failed for {model_type}: {e}")
 
@@ -1299,7 +1318,7 @@ def test_synthetic_parity(model_type: str, config_overrides: dict):
         for onnx_model in pkg.values():
             apply_weights(onnx_model, preprocessed)
     except Exception as e:
-        if model_type in {"qwen4_exp_text", "lfm3"}:
+        if model_type in {"qwen4_exp_text", "lfm3", "olmicro"}:
             raise
         pytest.skip(f"Weight transfer failed for {model_type}: {type(e).__name__}: {e}")
 
@@ -1369,7 +1388,7 @@ def test_synthetic_parity(model_type: str, config_overrides: dict):
         onnx_out = session.run(feeds)
     except Exception as e:
         session.close()
-        if model_type in {"qwen4_exp_text", "lfm3"}:
+        if model_type in {"qwen4_exp_text", "lfm3", "olmicro"}:
             raise
         pytest.skip(f"ONNX inference failed for {model_type}: {type(e).__name__}: {e}")
     onnx_logits = onnx_out["logits"]

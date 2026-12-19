@@ -56,6 +56,7 @@ from mobius._configs import (
     Nemotron3DiarizationConfig,
     NemotronHConfig,
     NemotronParseConfig,
+    OlmicroConfig,
     ParakeetCTCConfig,
     Plamo2Config,
     Qwen4ExpConfig,
@@ -332,6 +333,20 @@ CAUSAL_LM_CONFIGS: list[tuple[str, dict, bool]] = [
         "olmo3",
         {"attn_qk_norm": True, "attn_qk_norm_full": True},
         False,
+    ),
+    (
+        "olmicro",
+        {
+            "_config_cls": OlmicroConfig,
+            "embed_scale": TINY_HIDDEN**0.5,
+            "layer_types": ["linear_attention", "full_attention"],
+            "linear_num_value_heads": 4,
+            "linear_num_key_heads": 2,
+            "linear_key_head_dim": 16,
+            "linear_value_head_dim": 16,
+            "linear_conv_kernel_dim": 4,
+        },
+        True,
     ),
     (
         "qwen3_5_text",

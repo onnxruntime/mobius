@@ -45,6 +45,7 @@ from mobius._configs import (
     MoonshineStreamingConfig,
     MuseGlimmerConfig,
     NemotronParseConfig,
+    OlmicroConfig,
     ParakeetCTCConfig,
     Plamo2Config,
     Qwen4ExpConfig,
@@ -225,6 +226,7 @@ from mobius.models.muse_glimmer import (
     MuseGlimmerTextCausalLMModel,
 )
 from mobius.models.nemotron_h import NemotronHCausalLMModel
+from mobius.models.olmicro import OlmicroCausalLMModel
 from mobius.models.opt import OPTCausalLMModel
 from mobius.models.persimmon import PersimmonCausalLMModel
 from mobius.models.qwen3_asr import Qwen3ASRForConditionalGeneration
@@ -654,6 +656,12 @@ _REGISTRATIONS: dict[str, ModelRegistration] = {
     "nanochat": ModelRegistration(NanoChatCausalLMModel),
     "nemotron": ModelRegistration(NemotronCausalLMModel),
     "nemotron3_diarization": ModelRegistration(Nemotron3DiarizationModel, task="diarization"),
+    "olmicro": ModelRegistration(
+        OlmicroCausalLMModel,
+        config_class=OlmicroConfig,
+        test_model_id="allenai/olmicro-275m-base",
+        test_revision="04437a6ce781aa9fbd3063f74d372cf7e1999c06",
+    ),
     "olmo": ModelRegistration(OLMoCausalLMModel),
     "olmo2": ModelRegistration(OLMo2CausalLMModel),
     "olmo3": ModelRegistration(OLMo2CausalLMModel),
