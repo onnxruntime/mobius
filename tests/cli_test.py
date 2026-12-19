@@ -1286,6 +1286,34 @@ class TestCLIBuildRuntime:
         assert writer.call_args.kwargs["guidance_scale"] == pytest.approx(6.0)
         assert writer.call_args.kwargs["revision"] == "pinned-revision"
 
+    def test_runtime_onnx_genai_forwards_trust_remote_code(self):
+        pkg = mock.MagicMock()
+        pkg.items.return_value = []
+        pkg.__iter__.return_value = iter(("audio_encoder", "embedding", "decoder"))
+        pkg.config = object()
+        args = SimpleNamespace(
+            max_shard_size=None,
+            max_workers=8,
+            external_data="onnx",
+            execution_provider="cpu",
+            no_weights=True,
+            runtime="onnx-genai",
+            config=None,
+            model="LiquidAI/LFM3-Audio-2B",
+            revision="pinned-revision",
+            trust_remote_code=True,
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch(
+                "mobius.integrations.onnx_genai.write_onnx_genai_config",
+                return_value={},
+            ) as writer,
+        ):
+            _save_package(pkg, tmpdir, args, None, None)
+
+        assert writer.call_args.kwargs["trust_remote_code"] is True
+
     def test_runtime_onnx_genai_uses_effective_build_revision(self):
         model = mock.MagicMock()
         model.metadata_props = {

@@ -107,7 +107,7 @@ def test_vibevoice_assets_and_revision_are_forwarded(monkeypatch, tmp_path):
         assert names == ("processor_config.json", "generation_config.json")
         return {"processor_config": str(Path(output_dir) / "processor_config.json")}
 
-    def audio_processor(output_dir, source, *, revision=None):
+    def audio_processor(output_dir, source, *, revision=None, trust_remote_code=False):
         calls.append(("audio", revision))
         return str(Path(output_dir) / "audio_processor.json")
 
@@ -214,7 +214,7 @@ def test_vibevoice_streaming_asr_writes_pinned_advisory_contract(
         )
         return {"processor_config": str(Path(output_dir) / "processor_config.json")}
 
-    def audio_processor(output_dir, source, *, revision=None):
+    def audio_processor(output_dir, source, *, revision=None, trust_remote_code=False):
         calls.append(("audio", revision))
         return str(Path(output_dir) / "audio_processor.json")
 
@@ -1180,7 +1180,7 @@ def test_audio_package_forwards_the_pinned_revision(tmp_path, monkeypatch):
     audio_processor.write_text("{}")
     calls: list[tuple[str | None, str | None]] = []
 
-    def fake_audio_processor(output_dir, source, *, revision=None):
+    def fake_audio_processor(output_dir, source, *, revision=None, trust_remote_code=False):
         calls.append((source, revision))
         return str(audio_processor)
 
@@ -1196,6 +1196,45 @@ def test_audio_package_forwards_the_pinned_revision(tmp_path, monkeypatch):
     )
     assert artifacts["audio_processor"] == str(audio_processor)
     assert calls == [("zai-org/GLM-ASR-Nano-2512", "pinned-revision")]
+
+
+def test_audio_package_forwards_trust_remote_code(tmp_path, monkeypatch):
+    """The caller's trust_remote_code choice must reach the feature extractor load.
+
+    Left unset, transformers asks on stdin whether to run a checkpoint's custom
+    code, which stalls the build and drops ``audio_processor.json``.
+    """
+    loads: list[dict[str, object]] = []
+
+    class _FeatureExtractor:
+        def to_json_file(self, path):
+            Path(path).write_text("{}")
+
+    def fake_from_pretrained(source, **kwargs):
+        loads.append(kwargs)
+        return _FeatureExtractor()
+
+    monkeypatch.setattr(
+        "mobius.integrations.onnx_genai.auto_export._copy_runtime_assets",
+        lambda *args, **kwargs: {"tokenizer": str(tmp_path / "tokenizer.json")},
+    )
+    monkeypatch.setattr(
+        "transformers.AutoFeatureExtractor.from_pretrained", fake_from_pretrained
+    )
+    artifacts = write_onnx_genai_config(
+        _vlm_package(audio=True),
+        str(tmp_path),
+        source="fake/model",
+        revision="pinned-revision",
+        trust_remote_code=True,
+    )
+    write_onnx_genai_config(_vlm_package(audio=True), str(tmp_path), source="fake/model")
+
+    assert artifacts["audio_processor"] == str(tmp_path / "audio_processor.json")
+    assert loads == [
+        {"revision": "pinned-revision", "trust_remote_code": True},
+        {"revision": None, "trust_remote_code": False},
+    ]
 
 
 def test_dispatch_vision_and_audio_multimodal_pipeline(tmp_path):

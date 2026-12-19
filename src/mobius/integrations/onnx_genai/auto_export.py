@@ -418,6 +418,7 @@ def _write_hf_audio_processor(
     source: str | None,
     *,
     revision: str | None = None,
+    trust_remote_code: bool = False,
 ) -> str | None:
     """Emit the Hugging Face audio feature-extractor contract for ASR packages."""
     if not source:
@@ -430,7 +431,9 @@ def _write_hf_audio_processor(
         )
         return None
     try:
-        feature_extractor = AutoFeatureExtractor.from_pretrained(source, revision=revision)
+        feature_extractor = AutoFeatureExtractor.from_pretrained(
+            source, revision=revision, trust_remote_code=trust_remote_code
+        )
     except Exception as error:
         _LOGGER.warning(
             "Could not load an audio processor from %r: %s; "
@@ -1026,6 +1029,7 @@ def write_onnx_genai_config(
     guidance_scale: float | None = None,
     source: str | None = None,
     revision: str | None = None,
+    trust_remote_code: bool = False,
     grammar_guidance: bool = False,
     adaptive_k_max: int | None = None,
     **kwargs: Any,
@@ -1057,7 +1061,8 @@ def write_onnx_genai_config(
     For decoder and multimodal packages, ``config`` (or ``pkg.config``) supplies
     the decoder attention dimensions. Diffusion component filenames are taken
     from ``kwargs`` or discovered from the package; ``num_inference_steps`` /
-    ``scheduler`` / ``guidance_scale`` set the loop.
+    ``scheduler`` / ``guidance_scale`` set the loop. ``trust_remote_code`` lets
+    the audio feature extractor of ``source`` load from the checkpoint's own code.
     """
     package_config = getattr(pkg, "config", None)
     resolved_config = config if config is not None else package_config
@@ -1096,7 +1101,9 @@ def write_onnx_genai_config(
                 revision=revision,
             )
         )
-        audio_processor_path = _write_hf_audio_processor(output_dir, source, revision=revision)
+        audio_processor_path = _write_hf_audio_processor(
+            output_dir, source, revision=revision, trust_remote_code=trust_remote_code
+        )
         if audio_processor_path is not None:
             artifacts["audio_processor"] = audio_processor_path
         artifacts.update(
@@ -1434,6 +1441,7 @@ def write_onnx_genai_config(
             output_dir,
             source,
             revision=revision,
+            trust_remote_code=trust_remote_code,
         )
         if audio_processor_path is not None:
             artifacts["audio_processor"] = audio_processor_path
@@ -1499,7 +1507,7 @@ def write_onnx_genai_config(
         # parameters.
         if _has_audio_encoder(pkg):
             audio_processor_path = _write_hf_audio_processor(
-                output_dir, source, revision=revision
+                output_dir, source, revision=revision, trust_remote_code=trust_remote_code
             )
             if audio_processor_path is not None:
                 artifacts["audio_processor"] = audio_processor_path
@@ -1517,7 +1525,9 @@ def write_onnx_genai_config(
                 "workflow speech-to-text export derives KV state dtype from ONNX ports; "
                 "kv_native_dtype overrides are unsupported"
             )
-        audio_processor_path = _write_hf_audio_processor(output_dir, source, revision=revision)
+        audio_processor_path = _write_hf_audio_processor(
+            output_dir, source, revision=revision, trust_remote_code=trust_remote_code
+        )
         # An ASR decoder is still a text producer: ship its tokenizer and chat
         # template alongside the audio processor, before the metadata names them.
         artifacts = _write_text_runtime_assets(output_dir, source, revision=revision)
