@@ -56,6 +56,7 @@ from mobius._configs import (
     _shallow_fields,
 )
 from mobius.integrations.gguf._arch_registry import iter_arch_specs, try_get_arch_spec
+from mobius.integrations.gguf._minimax_m3 import minimax_m3_postprocess
 
 if TYPE_CHECKING:
     from mobius._configs import DFlashConfig, Eagle3Config
@@ -5400,6 +5401,7 @@ _CONFIG_POSTPROCESSORS: dict[str, Any] = {
     "t5": _t5_postprocess,
     "minimax": _minimax_postprocess,
     "minimax_m2": _minimax_m2_postprocess,
+    "minimax_m3": minimax_m3_postprocess,
     "mistral4": _mistral4_postprocess,
     "glm_dsa": _glm_dsa_postprocess,
     "kimi_linear": _kimi_linear_postprocess,

@@ -59,7 +59,7 @@ from mobius.integrations.gguf._upstream import upstream_architectures
 #: Number of importable architectures. Pinned so that adding support is a
 #: deliberate act that also updates the documented support matrix, and so that
 #: accidentally losing an architecture is a failure rather than a silence.
-_EXPECTED_SUPPORTED_COUNT = 106
+_EXPECTED_SUPPORTED_COUNT = 107
 _PROMOTED_CONVENTIONAL_DECODERS = frozenset(
     {
         "bitnet",
@@ -206,6 +206,7 @@ _EXPECTED_QUANTIZED_IMPORT_ARCHITECTURES = frozenset(
         "minicpm",
         "minicpm3",
         "minimax-01",
+        "minimax-m3",
         "modern-bert",
         "muse-glimmer",
         "nemotron",
@@ -757,7 +758,8 @@ class TestPinnedTensorClosure:
 
 class TestFinalCensusClosure:
     @pytest.mark.parametrize(
-        "architecture", sorted(_FINAL_CENSUS_CLOSURE - _PROMOTED_CONVENTIONAL_DECODERS)
+        "architecture",
+        sorted(_FINAL_CENSUS_CLOSURE - _PROMOTED_CONVENTIONAL_DECODERS - {"minimax-m3"}),
     )
     def test_every_newly_closed_id_has_one_nonimportable_spec(self, architecture: str) -> None:
         spec = try_get_arch_spec(architecture)

@@ -1,19 +1,15 @@
 # `build_from_gguf()`
 
-Build an ONNX `ModelPackage` directly from GGUF metadata and tensors without
-tracing PyTorch.
+Build an ONNX `ModelPackage` directly from GGUF metadata and tensors without tracing PyTorch.
 
-Metadata parsing, graph export, tokenizer packaging, and runtime validation have
-independent verdicts. See the [GGUF capability and evidence catalog](../gguf-capability-catalog.md).
+Metadata parsing, tensor mapping, graph export, weight storage, tokenizer
+packaging, and runtime validation have independent verdicts. Successful graph
+export does not imply validated runtime packaging. See the
+[GGUF capability and evidence catalog](../gguf-capability-catalog.md).
 
 ## Python usage
 
-```python
-from mobius import build_from_gguf
-
-package = build_from_gguf("model.gguf")
-package.save("output")
-```
+`build_from_gguf("model.gguf")` returns a `ModelPackage`; use `package.save("output")`.
 
 Quantized target storage is requested by default. Use
 `keep_quantized=False` when the output must use float storage.
@@ -98,6 +94,9 @@ PLE uses the model's `qwen4exp.ple.eos_token_id` to reset its token history;
 the tokenizer can use a different generation stop token.
 See [Qwen4 contracts and official safetensors usage](build.md#qwen4-35b-a3b)
 for state/precision limitations. Full-checkpoint runtime inference is not qualified.
+
+For MiniMax-M3.1-Flash variants, original-byte export, and sparse-cache contracts,
+see the [MiniMax GGUF guide](../minimax-m3-gguf.md).
 
 ## Signature
 

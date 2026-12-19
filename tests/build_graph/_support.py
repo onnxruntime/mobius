@@ -180,6 +180,8 @@ _SPECIALIZED_TEST_MODEL_TYPES: set[str] = {
     "gguf_legacy",
     # Mistral4 owns a K-only latent cache, covered by _remaining_dense_test.py.
     "mistral4_gguf",
+    # MSA index-key state has dedicated original-byte execution tests.
+    "minimax_m3_gguf",
     # T5 encoder-only hidden-state contract (co-located models/t5_test.py).
     "t5encoder",
     # LLaDA masked-diffusion LM (co-located src/mobius/models/llada_test.py):
