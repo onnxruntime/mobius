@@ -1363,14 +1363,23 @@ def _write_vision_processor_config(
 
         if hf_model_id is not None:
             try:
-                from transformers import AutoProcessor
+                from transformers import AutoImageProcessor, AutoProcessor
 
-                hf_proc = AutoProcessor.from_pretrained(
-                    hf_model_id,
-                    trust_remote_code=trust_remote_code,
-                    **_revision_kwargs(revision),
-                )
-                ip = getattr(hf_proc, "image_processor", None)
+                kwargs = {"trust_remote_code": trust_remote_code, **_revision_kwargs(revision)}
+                try:
+                    ip = getattr(
+                        AutoProcessor.from_pretrained(hf_model_id, **kwargs),
+                        "image_processor",
+                        None,
+                    )
+                except Exception:
+                    # The full processor can need optional extras (Qwen3-VL's video processor needs torchvision).
+                    logger.info(
+                        "AutoProcessor failed for %s; retrying AutoImageProcessor",
+                        hf_model_id,
+                        exc_info=True,
+                    )
+                    ip = AutoImageProcessor.from_pretrained(hf_model_id, **kwargs)
                 if ip is not None:
                     image_mean = list(getattr(ip, "image_mean", image_mean))
                     image_std = list(getattr(ip, "image_std", image_std))
