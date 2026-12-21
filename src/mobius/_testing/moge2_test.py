@@ -3,13 +3,20 @@
 
 from __future__ import annotations
 
+import importlib
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from mobius._testing import moge2
+
+
+def test_reference_preflight_import_does_not_require_pillow(monkeypatch):
+    monkeypatch.setitem(sys.modules, "PIL", None)
+    importlib.reload(moge2)
 
 
 @pytest.mark.parametrize("changed_package", ["moge", "utils3d_moge"])

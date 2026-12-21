@@ -12,7 +12,6 @@ import os
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
 
 from mobius.integrations._moge2 import (
     MOGE2_MODEL_ID,
@@ -50,6 +49,8 @@ def _reference_sources() -> dict[str, dict[str, str]]:
 
 
 def _images(case) -> np.ndarray:
+    from PIL import Image
+
     return np.stack(
         [
             np.asarray(
