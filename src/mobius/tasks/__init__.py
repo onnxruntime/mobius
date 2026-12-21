@@ -88,6 +88,7 @@ __all__ = [
     "MaskedDiffusionTask",
     "MoshiDepformerTask",
     "MoshiTemporalTask",
+    "MoGe2Task",
     "MiniMaxMusic3ConditionTask",
     "MiniMaxMusic3DenoisingTask",
     "MiniMaxMusic3LanguageTask",
@@ -151,6 +152,13 @@ from mobius.tasks._causal_lm import (
 )
 from mobius.tasks._codec import CodecTask
 from mobius.tasks._controlnet import ControlNetTask
+from mobius.tasks._cosmos3_omni import (
+    Cosmos3AudioDecoderTask,
+    Cosmos3MoTContextPrefillTask,
+    Cosmos3MoTDenoiserTask,
+    Cosmos3OmniTransformerTask,
+    WanVAETask,
+)
 from mobius.tasks._ctc_asr import CTCAsrTask, FeatureCTCAsrTask
 from mobius.tasks._decision import CLMTask, KevTask
 from mobius.tasks._deepseek_v4 import DeepSeekV4Task
@@ -201,6 +209,7 @@ from mobius.tasks._minimax_music3 import (
     MiniMaxMusic3VocoderTask,
 )
 from mobius.tasks._mistral4_gguf import Mistral4GGUFCausalLMTask
+from mobius.tasks._moge2 import MoGe2Task
 from mobius.tasks._moshi import MoshiDepformerTask, MoshiTemporalTask
 from mobius.tasks._multimodal import MultiModalTask
 from mobius.tasks._object_detection import ObjectDetectionTask
@@ -247,13 +256,6 @@ from mobius.tasks._vision_language_3model import (
     QwenVLTask,
     VisionLanguageTask,
 )
-from mobius.tasks._cosmos3_omni import (
-    Cosmos3AudioDecoderTask,
-    Cosmos3MoTContextPrefillTask,
-    Cosmos3MoTDenoiserTask,
-    Cosmos3OmniTransformerTask,
-    WanVAETask,
-)
 from mobius.tasks._world_model import WorldModelTask
 
 # ---------------------------------------------------------------------------
@@ -291,6 +293,7 @@ TASK_REGISTRY: dict[str, type[ModelTask]] = {
     "object-detection": ObjectDetectionTask,
     "seq2seq": Seq2SeqTask,
     "moshi-depformer": MoshiDepformerTask,
+    "moge2": MoGe2Task,
     "moshi-temporal": MoshiTemporalTask,
     "text-generation": CausalLMTask,
     "smallthinker-gguf-text-generation": SmallThinkerGGUFCausalLMTask,

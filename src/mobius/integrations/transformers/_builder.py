@@ -379,6 +379,40 @@ def build_transformers_model(
     if input_sampling_rate is not None and bwe_sampling_rate is not None:
         raise ValueError("input_sampling_rate and bwe_sampling_rate are mutually exclusive")
 
+    from mobius.integrations._moge2 import MOGE2_MODEL_ID, build_moge2
+
+    if model_id == MOGE2_MODEL_ID:
+        unsupported = {
+            "task": task is not None and task != "moge2",
+            "module_class": module_class is not None,
+            "output_layer_indices": output_layer_indices is not None,
+            "trace_optimization": trace_optimization,
+            "dequantize": not keep_quantized,
+            "matmul_nbits_accuracy_level": matmul_nbits_accuracy_level is not None,
+            "text_only": text_only,
+            "fp8_kv_cache": fp8_kv_cache,
+            "kv_cache_scales": kv_cache_scales is not None,
+            "prune_prefill_prefix": prune_prefill_prefix,
+            "glm_full_attention": glm_full_attention,
+            "export_paged_attention": export_paged_attention,
+            "input_sampling_rate": input_sampling_rate is not None,
+            "bwe_sampling_rate": bwe_sampling_rate is not None,
+        }
+        selected = sorted(name for name, enabled in unsupported.items() if enabled)
+        if selected:
+            raise ValueError(
+                "MoGe-2 does not support these build options: "
+                + ", ".join(selected)
+                + ". Remove them and use task='moge2' with dtype='f32'."
+            )
+        return build_moge2(
+            model_id,
+            revision=revision,
+            dtype=dtype,
+            execution_provider=execution_provider,
+            load_weights=load_weights,
+        )
+
     from mobius.integrations._moshi import (
         _build_personaplex,
         _is_personaplex_checkpoint,

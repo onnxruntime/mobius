@@ -220,6 +220,7 @@ from mobius.models.minicpmv4_6 import MiniCPMV46ForConditionalGeneration
 from mobius.models.minimax import MiniMaxCausalLMModel
 from mobius.models.mllama import MllamaCausalLMModel
 from mobius.models.modernbert import ModernBertDecoderModel, ModernBertModel
+from mobius.models.moge2 import MoGe2Config, MoGe2Model
 from mobius.models.muse_glimmer import (
     MuseGlimmerForConditionalGeneration,
     MuseGlimmerTextCausalLMModel,
@@ -1121,6 +1122,14 @@ _REGISTRATIONS: dict[str, ModelRegistration] = {
     "cvt": ModelRegistration(ViTModel, task="image-classification"),
     "data2vec-vision": ModelRegistration(ViTModel, task="image-classification"),
     "deit": ModelRegistration(ViTModel, task="image-classification"),
+    "moge2": ModelRegistration(
+        MoGe2Model,
+        task="moge2",
+        config_class=MoGe2Config,
+        test_model_id="microsoft/moge-2-vits-normal",
+        test_revision="3e105a1bb4e1b8e432f7533703854b9397fd8905",
+        family="moge2",
+    ),
     "depth_anything": ModelRegistration(
         DepthAnythingForDepthEstimation, task="image-classification"
     ),

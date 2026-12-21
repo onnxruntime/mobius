@@ -145,6 +145,8 @@ def _all_registered_with_test_id() -> dict[str, str]:
 #   - CausalLM / other models without YAML
 #
 _COVERAGE_SKIP: dict[str, str] = {
+    "moge2": "Native model.pt geometry checkpoint: dedicated co-located graph/parity "
+    "tests and continuous-output L4/L5 tests replace the text-model matrix.",
     "qwen4_moe": "Qwen4-35B-A3B has L1/L2 and reduced text/image parity coverage; "
     "full-checkpoint L4/L5 requires the 35B weights and runtime qualification.",
     "qwen4_moe_text": "Text-only Qwen4-35B-A3B shares the verified Qwen4-Exp core; "

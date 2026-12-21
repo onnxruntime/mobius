@@ -1,0 +1,16 @@
+model_id: "microsoft/moge-2-vits-normal"
+model_type: "moge2"
+revision: "3e105a1bb4e1b8e432f7533703854b9397fd8905"
+task_type: "moge2"
+dtype: "float32"
+level: "L4+L5"
+inputs:
+  images:
+    - "pipeline-cat-chonk.jpeg"
+    - "mage-vl-dog.jpg"
+notes: >-
+  Native 35M MoGe-2 normal/metric geometry checkpoint, not a DINOv2 alias.
+  L4 compares all raw outputs; L5 compares complete metric geometry, normals,
+  masks and intrinsics with recovered and supplied camera FOV. Reference is
+  independently pinned upstream code. Weights: CC-BY-NC-SA-4.0 and dataset
+  restrictions in pinned model card; not the source-code MIT license.

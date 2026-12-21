@@ -165,6 +165,8 @@ __all__ = [
     "MimiModel",
     "MoshiDepformerModel",
     "MoshiTemporalModel",
+    "MoGe2Config",
+    "MoGe2Model",
     "MiniMaxMusic3ConditionEncoder",
     "MiniMaxMusic3LanguageModel",
     "MiniMaxMusic3RVQDepthDecoder",
@@ -431,6 +433,7 @@ from mobius.models.moe import (
     PhiMoEGGUFCausalLMModel,
     Qwen2MoECausalLMModel,
 )
+from mobius.models.moge2 import MoGe2Config, MoGe2Model
 from mobius.models.moonshine import MoonshineForConditionalGeneration
 from mobius.models.moonshine_streaming import (
     MoonshineStreamingForConditionalGeneration,
