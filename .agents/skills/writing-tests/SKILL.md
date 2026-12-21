@@ -201,6 +201,11 @@ Compare ONNX outputs against pre-computed golden files in `testdata/golden/`.
 
 These are causal-LM examples, not mandatory output contracts. For embeddings,
 L5 checks semantic retrieval/rankings (including supported truncated dimensions).
+Bind embedding goldens to the ordered instructed prompts, checkpoint revision,
+export dtype, and independent reference-code pins; reject mismatched provenance.
+For geometry, test raw forward outputs separately from complete postprocessed
+points, depth, normals, masks, and intrinsics. Include sparse/empty sampled masks
+with and without supplied field of view; camera fallback must preserve it.
 For continuous outputs, compare the full horizon and postprocessing against an
 independent pinned reference across multiple host feedback blocks. Greedy
 refinement can still draw random permutations: record upstream draw orders when
@@ -290,6 +295,11 @@ integration test alongside any new custom function or Scan op.**
 
 ### Golden tests must be reproducible and exact
 
+- Pin and verify exact source revisions of output-changing reference dependencies
+  (including geometry/postprocessing), not just package versions or URL substrings.
+  Explicitly disable upstream CUDA-oriented FP16 autocast for a CPU FP32 reference.
+- Honor `MOBIUS_TEST_EP` and reject an unavailable requested provider before
+  expensive export; never silently replace the requested execution evidence.
 - Pin one revision through config, processor, weight shards, reference
   generation, and ONNX build; test that plumbing forwards it.
 - Assert sequence lengths before exact token/frame comparison. For CTC, compare

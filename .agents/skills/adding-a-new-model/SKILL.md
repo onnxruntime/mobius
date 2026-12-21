@@ -48,6 +48,12 @@ Read these when you need deeper detail on a specific topic:
 
 ## Step-by-step
 
+Identify the released task from checkpoint artifacts, not just `model_type` or
+the Hub pipeline tag: Sentence Transformers `modules.json` and pooling/
+normalization sidecars can change the backbone's public output contract.
+Keep reference-execution blockers separate from licensing approval and GPU
+qualification; public access is not permission for product use.
+
 ### 1. Check if the base `CausalLMModel` already works
 
 Many models (LLaMA, Mistral, Qwen2, DeepSeek) use the standard decoder-only
@@ -259,6 +265,11 @@ Preserve mapping-valued metadata (RoPE, sparse layer overrides, integer-keyed
 tables) when adapting config sections. Detect untagged native configs only from
 a distinctive complete signature; set compute dtype explicitly and test inherited
 `None` defaults rather than confusing checkpoint storage dtype with export dtype.
+For native checkpoints, test topology embedded in the weight payload through
+the public resolver, including nested config wrappers. Normalize nested
+full/sliding RoPE aliases before shared extraction, then compare raw and trusted
+configs. Preserve upstream vision layer scales and exact positional-resize
+semantics (antialiasing, bicubic mode, and coordinate offsets).
 
 ### 7. Write tests
 
@@ -483,6 +494,9 @@ config-driven features for the offending subclass.
 
 ### 8. Compatibility and optional dependency traps
 
+- Lazy-import optional task dependencies at their point of use; unrelated test
+  collection must work in the minimal CI environment without them. Add a
+  collection/import regression, not only a test with the dependency installed.
 - Guard imports of symbols from unpinned dependencies when older supported
   versions may not define them.
 - If remote code imports an optional package, first prove the selected model
