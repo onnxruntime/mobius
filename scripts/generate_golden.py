@@ -2178,12 +2178,81 @@ def _generate_diarization_streaming(case: TestCase, json_path: Path, device: str
     save_diarization_golden(json_path, arrays=arrays, provenance=provenance)
 
 
+def _generate_specter3(case: TestCase, json_path: Path, device: str) -> None:
+    """Generate full embedding and semantic references with Sentence Transformers."""
+    import importlib.metadata
+    import json
+
+    import torch
+    from sentence_transformers import SentenceTransformer
+
+    provenance = json.loads(
+        importlib.metadata.distribution("transformers").read_text("direct_url.json") or "{}"
+    )
+    expected_commit = "640a08a597034221ca1c4fc0c129cf0118179225"
+    if (
+        provenance.get("vcs_info", {}).get("commit_id") != expected_commit
+        or importlib.metadata.version("sentence-transformers") != "6.3.0"
+    ):
+        raise RuntimeError(
+            "SPECTER3 goldens require the independent pinned Transformers reference; "
+            "install requirements/ci/transformers.txt and requirements/ci/specter3.txt."
+        )
+    model = SentenceTransformer(
+        case.model_id,
+        revision=case.revision,
+        device=device,
+        model_kwargs={
+            "attn_implementation": "eager",
+            "dtype": _reference_dtype(case.dtype),
+        },
+    )
+    encoded = model.preprocess(case.prompts)
+    embeddings = model.encode(case.prompts, convert_to_tensor=True)
+    singles = torch.cat(
+        [model.encode([text], convert_to_tensor=True) for text in case.prompts]
+    )
+    similarities = {}
+    rankings = {}
+    for dim in (640, 512, 256):
+        vectors = torch.nn.functional.normalize(embeddings[:, :dim], dim=-1)
+        scores = vectors @ vectors.T
+        similarities[str(dim)] = scores.float().cpu().tolist()
+        rankings[str(dim)] = torch.argsort(scores[0, 1:], descending=True).cpu().tolist()
+    common = {
+        "model_id": case.model_id,
+        "revision": case.revision,
+        "dtype": case.dtype,
+        "prompts": case.prompts,
+        "reference": {
+            "device": device,
+            "torch": torch.__version__,
+            "transformers_commit": expected_commit,
+            "sentence_transformers": importlib.metadata.version("sentence-transformers"),
+        },
+    }
+    data = {
+        **common,
+        "inputs": {
+            name: encoded[name].cpu().tolist() for name in ("input_ids", "attention_mask")
+        },
+        "embeddings": embeddings.float().cpu().tolist(),
+        "singleton_embeddings": singles.float().cpu().tolist(),
+    }
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    semantic = {**common, "similarities": similarities, "rankings": rankings}
+    path = json_path.with_name(json_path.stem + "_generation.json")
+    path.write_text(json.dumps(semantic, indent=2) + "\n", encoding="utf-8")
+
+
 # ---- Dispatcher ----
 
 # Map task_type strings to generator functions.
 _GENERATORS = {
     "text-generation": _generate_causal_lm,
     "feature-extraction": _generate_encoder,
+    "specter3-embedding": _generate_specter3,
     "seq2seq": _generate_seq2seq,
     "image-text-to-text": _generate_vision_language,
     "image-to-text": _generate_image_to_text,

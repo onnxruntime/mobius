@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 __all__ = [
+    "Specter3SmallModel",
     "ApertusCausalLMModel",
     "ArcticGGUFCausalLMModel",
     "ArceeCausalLMModel",
@@ -523,6 +524,7 @@ from mobius.models.sensevoice_small import SenseVoiceSmallModel
 from mobius.models.smallthinker import SmallThinkerGGUFCausalLMModel
 from mobius.models.smollm import SmolLM3CausalLMModel
 from mobius.models.sortformer import SortformerConfig, SortformerDiarizationModel
+from mobius.models.specter3 import Specter3SmallModel
 from mobius.models.starcoder2 import StarCoder2CausalLMModel
 from mobius.models.t5 import T5EncoderModel, T5ForConditionalGeneration
 from mobius.models.talkie import TalkieForCausalLM

@@ -151,6 +151,13 @@ from mobius.tasks._causal_lm import (
 )
 from mobius.tasks._codec import CodecTask
 from mobius.tasks._controlnet import ControlNetTask
+from mobius.tasks._cosmos3_omni import (
+    Cosmos3AudioDecoderTask,
+    Cosmos3MoTContextPrefillTask,
+    Cosmos3MoTDenoiserTask,
+    Cosmos3OmniTransformerTask,
+    WanVAETask,
+)
 from mobius.tasks._ctc_asr import CTCAsrTask, FeatureCTCAsrTask
 from mobius.tasks._decision import CLMTask, KevTask
 from mobius.tasks._deepseek_v4 import DeepSeekV4Task
@@ -165,6 +172,7 @@ from mobius.tasks._feature_extraction import (
     FeatureExtractionTask,
     GGUFEmbeddingFeatureExtractionTask,
     GGUFEncoderFeatureExtractionTask,
+    Specter3EmbeddingTask,
 )
 from mobius.tasks._fun_asr_speech_language import FunASRSpeechLanguageTask
 from mobius.tasks._gemma3n import Gemma3nTask
@@ -247,13 +255,6 @@ from mobius.tasks._vision_language_3model import (
     QwenVLTask,
     VisionLanguageTask,
 )
-from mobius.tasks._cosmos3_omni import (
-    Cosmos3AudioDecoderTask,
-    Cosmos3MoTContextPrefillTask,
-    Cosmos3MoTDenoiserTask,
-    Cosmos3OmniTransformerTask,
-    WanVAETask,
-)
 from mobius.tasks._world_model import WorldModelTask
 
 # ---------------------------------------------------------------------------
@@ -278,6 +279,7 @@ TASK_REGISTRY: dict[str, type[ModelTask]] = {
     "diarization": DiarizationTask,
     "diarization-streaming": DiarizationStreamingTask,
     "feature-extraction": FeatureExtractionTask,
+    "specter3-embedding": Specter3EmbeddingTask,
     "gguf-encoder-feature-extraction": GGUFEncoderFeatureExtractionTask,
     "gguf-embedding-feature-extraction": GGUFEmbeddingFeatureExtractionTask,
     "gguf-audio-projector": GGUFAudioProjectorTask,

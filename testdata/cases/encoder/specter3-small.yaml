@@ -1,0 +1,16 @@
+model_id: "allenai/specter3-small"
+model_type: "specter3"
+revision: "8a5075f072373099637dddf69e66e4d9c1ab5e16"
+task_type: "specter3-embedding"
+dtype: "float32"
+level: "L4+L5"
+inputs:
+  prompts:
+    - "Instruct: Given a query, find relevant scientific papers using their title and abstract.\nQuery: scientific paper embeddings for document retrieval"
+    - "Title: Citation-aware Embeddings for Scientific Search\n\nAbstract: A contrastive representation model retrieves research papers using citations and semantic similarity."
+    - "Title: Baking a Chocolate Cake\n\nAbstract: A recipe mixes flour, cocoa, butter and sugar before baking."
+notes: >
+  Full 270M checkpoint. L4 compares all 640 embedding coordinates for a padded
+  batch, including independent individual encoding. L5 checks scientific retrieval
+  ranking and Matryoshka 512/256-dimensional cosine scores. CPU reference data is
+  not GPU qualification.

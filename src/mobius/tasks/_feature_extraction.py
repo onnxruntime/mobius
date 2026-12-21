@@ -75,6 +75,13 @@ class GGUFEncoderFeatureExtractionTask(FeatureExtractionTask):
         )
 
 
+class Specter3EmbeddingTask(FeatureExtractionTask):
+    """Stateless SPECTER3-small sentence embeddings."""
+
+    def output_name(self, config: BaseModelConfig) -> str:
+        return "sentence_embedding"
+
+
 class GGUFEmbeddingFeatureExtractionTask(ModelTask):
     """Two-input stateless ABI for canonical GGUF embedding architectures."""
 
