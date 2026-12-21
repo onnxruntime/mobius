@@ -76,6 +76,7 @@ from mobius._configs import (
     Zamba2Config,
 )
 from mobius.models import EsmConfig, ReUseConfig
+from mobius.models.specter3 import Specter3Config
 
 # ---------------------------------------------------------------------------
 # Tiny model dimensions shared by all configs
@@ -2042,6 +2043,17 @@ CAUSAL_LM_CONFIGS: list[tuple[str, dict, bool]] = [
 # Encoder-only configs  (task: feature-extraction)
 # ---------------------------------------------------------------------------
 ENCODER_CONFIGS: list[tuple[str, dict, bool]] = [
+    (
+        "specter3",
+        {
+            "_config_cls": Specter3Config,
+            "hidden_act": "gelu_pytorch_tanh",
+            "attn_qk_norm": True,
+            "layer_types": ["full_attention"] * TINY_LAYERS,
+            "rope_local_base_freq": 10_000.0,
+        },
+        True,
+    ),
     (
         "gemma_embedding_gguf",
         {

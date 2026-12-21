@@ -234,6 +234,12 @@ from mobius.models.sam2 import Sam2VisionModel
 from mobius.models.segformer import SegformerForSemanticSegmentation
 from mobius.models.sensenova_u1 import SenseNovaU1Model
 from mobius.models.sensevoice_small import SenseVoiceSmallModel
+from mobius.models.specter3 import (
+    SPECTER3_MODEL_ID,
+    SPECTER3_REVISION,
+    Specter3Config,
+    Specter3SmallModel,
+)
 from mobius.models.starcoder2 import StarCoder2CausalLMModel
 from mobius.models.t5 import T5EncoderModel, T5ForConditionalGeneration
 from mobius.models.talkie import TalkieForCausalLM
@@ -574,6 +580,14 @@ _REGISTRATIONS: dict[str, ModelRegistration] = {
     "gemma2": ModelRegistration(Gemma2CausalLMModel),
     "gemma3": ModelRegistration(Gemma3MultiModalModel, task="gemma3-vision-language"),
     "gemma3_text": ModelRegistration(Gemma3CausalLMModel),
+    "specter3": ModelRegistration(
+        Specter3SmallModel,
+        task="specter3-embedding",
+        config_class=Specter3Config,
+        test_model_id=SPECTER3_MODEL_ID,
+        test_revision=SPECTER3_REVISION,
+        family="specter3",
+    ),
     "gemma3n_text": ModelRegistration(Gemma3nCausalLMModel),
     "gemma4_text": ModelRegistration(Gemma4CausalLMModel, config_class=Gemma4Config),
     "gemma4_unified_text": ModelRegistration(Gemma4CausalLMModel, config_class=Gemma4Config),

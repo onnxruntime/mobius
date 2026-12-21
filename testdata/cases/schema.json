@@ -50,6 +50,7 @@
         "diarization-streaming",
         "dflash-draft",
         "feature-extraction",
+        "specter3-embedding",
         "feature-ctc-asr",
         "fun-asr-speech-language",
         "gemma4-assistant",

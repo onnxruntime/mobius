@@ -1,0 +1,83 @@
+{
+  "model_id": "allenai/specter3-small",
+  "revision": "8a5075f072373099637dddf69e66e4d9c1ab5e16",
+  "dtype": "float32",
+  "prompts": [
+    "Instruct: Given a query, find relevant scientific papers using their title and abstract.\nQuery: scientific paper embeddings for document retrieval",
+    "Title: Citation-aware Embeddings for Scientific Search\n\nAbstract: A contrastive representation model retrieves research papers using citations and semantic similarity.",
+    "Title: Baking a Chocolate Cake\n\nAbstract: A recipe mixes flour, cocoa, butter and sugar before baking."
+  ],
+  "reference": {
+    "device": "cpu",
+    "torch": "2.15.0+cpu",
+    "transformers_commit": "640a08a597034221ca1c4fc0c129cf0118179225",
+    "sentence_transformers": "6.3.0"
+  },
+  "similarities": {
+    "640": [
+      [
+        1.0,
+        0.5959079265594482,
+        -0.049762140959501266
+      ],
+      [
+        0.5959079265594482,
+        1.0000001192092896,
+        -0.016983455047011375
+      ],
+      [
+        -0.049762140959501266,
+        -0.016983455047011375,
+        1.0
+      ]
+    ],
+    "512": [
+      [
+        1.0,
+        0.5813318490982056,
+        -0.042287059128284454
+      ],
+      [
+        0.5813318490982056,
+        1.0,
+        -0.04240919649600983
+      ],
+      [
+        -0.042287059128284454,
+        -0.04240919649600983,
+        0.9999999403953552
+      ]
+    ],
+    "256": [
+      [
+        1.0,
+        0.5622075796127319,
+        0.009477894753217697
+      ],
+      [
+        0.5622075796127319,
+        1.0,
+        -0.10874409973621368
+      ],
+      [
+        0.009477894753217697,
+        -0.10874409973621368,
+        0.9999999403953552
+      ]
+    ]
+  },
+  "rankings": {
+    "640": [
+      0,
+      1
+    ],
+    "512": [
+      0,
+      1
+    ],
+    "256": [
+      0,
+      1
+    ]
+  }
+}

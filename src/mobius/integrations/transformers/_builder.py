@@ -421,7 +421,21 @@ def build_transformers_model(
         _config_from_hf,
         _default_task_for_model,
     )
+    from mobius.models.specter3 import SPECTER3_REVISION, is_specter3_checkpoint
 
+    specter3_source = is_specter3_checkpoint(model_id)
+    if specter3_source:
+        if revision not in (None, SPECTER3_REVISION):
+            raise ValueError(
+                f"SPECTER3-small supports revision {SPECTER3_REVISION}; "
+                "omit revision or pass that immutable SHA."
+            )
+        revision = SPECTER3_REVISION
+        if task not in (None, "specter3-embedding"):
+            raise ValueError(
+                "SPECTER3-small supports task='specter3-embedding' only; "
+                "remove the task override to export normalized sentence embeddings."
+            )
     detection_revision = revision
     vibevoice_sources = None
     config_model_id = model_id
@@ -536,6 +550,9 @@ def build_transformers_model(
         )
 
     hf_config, parent_config, model_type = _select_primary_config(hf_config)
+
+    if specter3_source and module_class is None:
+        model_type = "specter3"
 
     compressed_tensors_config = CompressedTensorsConfig.from_hf_config(parent_config)
     source_model_type = model_type
