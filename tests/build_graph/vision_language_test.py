@@ -52,6 +52,15 @@ _VL_TWO_MODEL_TASKS = {"vision-encoder-decoder"}
 class TestBuildGraphVisionLanguage:
     """Verify multimodal models build correctly."""
 
+    def test_build_moge2(self):
+        from mobius.models import MoGe2Config, MoGe2Model
+        from mobius.tasks import MoGe2Task
+
+        config = MoGe2Config.tiny()
+        package = MoGe2Task().build(MoGe2Model(config), config)
+        _run_onnx_checker(package, "moge2")
+        _assert_outputs_have_shapes_and_dtypes(package, "moge2")
+
     def test_phi4mm_multimodal_graph(self):
         """Build Phi4MM with Phi4MMMultiModalTask and verify 4-model split."""
         config = _base_config(

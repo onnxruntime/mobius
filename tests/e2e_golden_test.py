@@ -2374,6 +2374,11 @@ class TestL4CheckpointVerified:
 
     @pytest.mark.parametrize("case", _L4_CASES)
     def test_prefill_argmax_matches_golden(self, case: GoldenTestCase, tmp_path) -> None:
+        if case.task_type == "moge2":
+            from mobius._testing.moge2 import run_moge2_golden
+
+            run_moge2_golden(case, golden_path_for_case(case), tmp_path, semantic=False)
+            return
         if case.task_type == "lfm3-audio":
             from tests._lfm3_audio_golden import run_lfm3_audio_l4
 
@@ -3196,6 +3201,11 @@ class TestL5GenerationE2E:
 
     @pytest.mark.parametrize("case", _L5_CASES)
     def test_generation_matches_golden(self, case: GoldenTestCase, tmp_path) -> None:
+        if case.task_type == "moge2":
+            from mobius._testing.moge2 import run_moge2_golden
+
+            run_moge2_golden(case, golden_path_for_case(case), tmp_path, semantic=True)
+            return
         if case.task_type == "lfm3-audio":
             from tests._lfm3_audio_golden import run_lfm3_audio_l5
 

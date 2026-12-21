@@ -1,0 +1,154 @@
+{
+  "format": "moge2-continuous-v1",
+  "model_id": "microsoft/moge-2-vits-normal",
+  "revision": "3e105a1bb4e1b8e432f7533703854b9397fd8905",
+  "reference_revision": "7ff472ddecc2f05fa2efc5396337b3e0de5f7247",
+  "reference_device": "cpu",
+  "reference_versions": {
+    "torch": "2.15.0",
+    "torchvision": "0.29.2",
+    "numpy": "2.5.5",
+    "scipy": "1.18.1",
+    "moge": "3.0.0",
+    "utils3d_moge": "1.7"
+  },
+  "weights_dtype": "float32",
+  "weights_license": "CC-BY-NC-SA-4.0",
+  "images": [
+    "pipeline-cat-chonk.jpeg",
+    "mage-vl-dog.jpg"
+  ],
+  "image_sha256": [
+    "88b9eb3e6ec026c5ab96aab516f4a4a2773522a474abc52e934a52d86bba21e5",
+    "164d8dfe707fb854e288ad2eea65c2db87e90af11f689c85502860eeaf3f4794"
+  ],
+  "num_tokens": 1200,
+  "arrays_sha256": "1fdd113559485fe1380a0e8b4833d7ff1853e2caee563dc2857580ee842b83da",
+  "arrays": {
+    "pixel_values": {
+      "shape": [
+        2,
+        3,
+        224,
+        224
+      ],
+      "dtype": "float32"
+    },
+    "raw_points": {
+      "shape": [
+        2,
+        224,
+        224,
+        3
+      ],
+      "dtype": "float32"
+    },
+    "raw_normal": {
+      "shape": [
+        2,
+        224,
+        224,
+        3
+      ],
+      "dtype": "float32"
+    },
+    "raw_mask": {
+      "shape": [
+        2,
+        224,
+        224
+      ],
+      "dtype": "float32"
+    },
+    "raw_metric_scale": {
+      "shape": [
+        2
+      ],
+      "dtype": "float32"
+    },
+    "semantic_points": {
+      "shape": [
+        2,
+        224,
+        224,
+        3
+      ],
+      "dtype": "float32"
+    },
+    "semantic_intrinsics": {
+      "shape": [
+        2,
+        3,
+        3
+      ],
+      "dtype": "float32"
+    },
+    "semantic_depth": {
+      "shape": [
+        2,
+        224,
+        224
+      ],
+      "dtype": "float32"
+    },
+    "semantic_mask": {
+      "shape": [
+        2,
+        224,
+        224
+      ],
+      "dtype": "bool"
+    },
+    "semantic_normal": {
+      "shape": [
+        2,
+        224,
+        224,
+        3
+      ],
+      "dtype": "float32"
+    },
+    "fov60_points": {
+      "shape": [
+        2,
+        224,
+        224,
+        3
+      ],
+      "dtype": "float32"
+    },
+    "fov60_intrinsics": {
+      "shape": [
+        2,
+        3,
+        3
+      ],
+      "dtype": "float32"
+    },
+    "fov60_depth": {
+      "shape": [
+        2,
+        224,
+        224
+      ],
+      "dtype": "float32"
+    },
+    "fov60_mask": {
+      "shape": [
+        2,
+        224,
+        224
+      ],
+      "dtype": "bool"
+    },
+    "fov60_normal": {
+      "shape": [
+        2,
+        224,
+        224,
+        3
+      ],
+      "dtype": "float32"
+    }
+  }
+}

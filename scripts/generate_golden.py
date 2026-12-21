@@ -2180,8 +2180,16 @@ def _generate_diarization_streaming(case: TestCase, json_path: Path, device: str
 
 # ---- Dispatcher ----
 
+
+def _generate_moge2(case: TestCase, json_path: Path, device: str) -> None:
+    from mobius._testing.moge2 import generate_moge2_golden
+
+    generate_moge2_golden(case, json_path, device)
+
+
 # Map task_type strings to generator functions.
 _GENERATORS = {
+    "moge2": _generate_moge2,
     "text-generation": _generate_causal_lm,
     "feature-extraction": _generate_encoder,
     "seq2seq": _generate_seq2seq,

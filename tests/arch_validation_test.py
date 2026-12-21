@@ -78,6 +78,10 @@ def _build_arch_params(extra_xfails: dict[str, str]):
         registration = registry.get_registration(model_type)
         if registration.test_model_id is None:
             continue
+        if model_type == "moge2":
+            # Native model.pt embeds its config; the dedicated test below
+            # validates it without pretending a config.json exists.
+            continue
         reason = _PARSE_AND_GRAPH_XFAILS.get(model_type) or extra_xfails.get(model_type)
         marks = [pytest.mark.xfail(reason=reason, strict=True)] if reason is not None else []
         params.append(
@@ -96,6 +100,39 @@ def _build_arch_params(extra_xfails: dict[str, str]):
 _PARSE_PARAMS = _build_arch_params({})
 # Graph tests see both always-failing and graph-only failures.
 _GRAPH_PARAMS = _build_arch_params(_GRAPH_ONLY_XFAILS)
+
+
+@pytest.mark.arch_validation
+def test_moge2_native_checkpoint_config_and_full_graph():
+    """Validate embedded native metadata (requires downloading model.pt)."""
+    import torch
+    from huggingface_hub import hf_hub_download
+
+    from mobius.models.moge2 import MoGe2Config, MoGe2Model
+    from mobius.tasks import MoGe2Task
+
+    registration = registry.get_registration("moge2")
+    path = hf_hub_download(
+        registration.test_model_id,
+        filename="model.pt",
+        revision=registration.test_revision,
+    )
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    config = MoGe2Config.from_native(checkpoint["model_config"])
+    assert config.model_config == MoGe2Config().model_config
+    adapted = _config_from_hf(
+        {"model_type": "moge2", "model_config": checkpoint["model_config"]},
+        module_class=MoGe2Model,
+    )
+    assert adapted.model_config == config.model_config
+    package = MoGe2Task().build(MoGe2Model(config), config)
+    assert {output.name for output in package["model"].graph.outputs} == {
+        "points",
+        "normal",
+        "mask",
+        "metric_scale",
+    }
+    assert package["model"].graph.initializers
 
 
 def _load_hf_config(model_id: str, revision: str | None = None):
