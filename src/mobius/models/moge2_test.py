@@ -16,6 +16,8 @@ import numpy as np
 import onnx_ir as ir
 import pytest
 
+from mobius._configs import _as_attribute_config
+from mobius.integrations.transformers._config_resolver import _config_from_hf
 from mobius.models.moge2 import MoGe2Config, MoGe2Model
 from mobius.tasks._moge2 import MoGe2Task
 
@@ -66,6 +68,16 @@ def test_native_config_adapters_preserve_export_geometry():
     assert MoGe2Config.from_transformers(SimpleNamespace(**serialized)) == config
     with pytest.raises(ValueError, match="only float32"):
         MoGe2Config.from_transformers(dict(serialized, dtype="bfloat16"))
+
+
+@pytest.mark.parametrize("as_object", [False, True])
+def test_hf_resolver_preserves_native_topology(as_object):
+    config = MoGe2Config(image_height=140, image_width=182, num_tokens=64)
+    serialized = config.to_dict()
+    source = _as_attribute_config(serialized) if as_object else serialized
+    resolved = _config_from_hf(source, module_class=MoGe2Model)
+    assert resolved == config
+    assert resolved.to_dict() == serialized
 
 
 @pytest.mark.integration

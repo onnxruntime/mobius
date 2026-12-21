@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Mapping
 from copy import deepcopy
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -59,6 +60,17 @@ def _native_config(width: int = 384, layers: tuple[int, ...] = (5, 11)) -> dict[
         "remap_output": "exp",
         "num_tokens_range": [1200, 3600],
     }
+
+
+def _unwrap_native_config(value: Any) -> Any:
+    """Undo the HF resolver's attribute normalization for native mappings."""
+    if isinstance(value, SimpleNamespace):
+        value = vars(value)
+    if isinstance(value, Mapping):
+        return {key: _unwrap_native_config(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_unwrap_native_config(item) for item in value]
+    return value
 
 
 def _matches_config(value: Any, expected: Any) -> bool:
@@ -116,8 +128,8 @@ class MoGe2Config(BaseModelConfig):
             return getattr(source, name, default)
 
         source = config if field(config, "model_config") is not None else parent_config
-        native = field(source, "model_config")
-        if not isinstance(native, Mapping):
+        native = _unwrap_native_config(field(source, "model_config"))
+        if not isinstance(native, dict):
             raise TypeError("MoGe-2 requires the native checkpoint model_config mapping")
         dtype = field(source, "dtype")
         if dtype is None:
@@ -134,7 +146,7 @@ class MoGe2Config(BaseModelConfig):
         ):
             raise ValueError("MoGe-2 supports only float32")
         return cls.from_native(
-            dict(native),
+            native,
             image_height=field(source, "image_height", 224),
             image_width=field(source, "image_width", 224),
             num_tokens=field(source, "num_tokens", 1200),
