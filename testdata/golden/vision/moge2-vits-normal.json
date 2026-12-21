@@ -3,6 +3,16 @@
   "model_id": "microsoft/moge-2-vits-normal",
   "revision": "3e105a1bb4e1b8e432f7533703854b9397fd8905",
   "reference_revision": "7ff472ddecc2f05fa2efc5396337b3e0de5f7247",
+  "reference_sources": {
+    "moge": {
+      "revision": "7ff472ddecc2f05fa2efc5396337b3e0de5f7247",
+      "url": "https://github.com/microsoft/MoGe/archive/7ff472ddecc2f05fa2efc5396337b3e0de5f7247.zip"
+    },
+    "utils3d_moge": {
+      "revision": "62f09d58509485564e24d5d9f6aac9ee9ebc0c37",
+      "url": "https://github.com/EasternJournalist/utils3d-moge/archive/62f09d58509485564e24d5d9f6aac9ee9ebc0c37.zip"
+    }
+  },
   "reference_device": "cpu",
   "reference_versions": {
     "torch": "2.15.0",

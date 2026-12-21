@@ -23,6 +23,30 @@ from mobius.integrations._moge2 import (
 )
 
 _TESTDATA = Path(__file__).resolve().parents[3] / "testdata"
+_UTILS3D_REVISION = "62f09d58509485564e24d5d9f6aac9ee9ebc0c37"
+_REFERENCE_SOURCES = {
+    "moge": {
+        "revision": MOGE2_REFERENCE_REVISION,
+        "url": f"https://github.com/microsoft/MoGe/archive/{MOGE2_REFERENCE_REVISION}.zip",
+    },
+    "utils3d_moge": {
+        "revision": _UTILS3D_REVISION,
+        "url": f"https://github.com/EasternJournalist/utils3d-moge/archive/{_UTILS3D_REVISION}.zip",
+    },
+}
+
+
+def _reference_sources() -> dict[str, dict[str, str]]:
+    for name, source in _REFERENCE_SOURCES.items():
+        provenance = json.loads(
+            importlib.metadata.distribution(name).read_text("direct_url.json") or "{}"
+        )
+        if provenance.get("url") != source["url"]:
+            raise RuntimeError(
+                f"MoGe-2 reference package {name} has origin {provenance.get('url')!r}; "
+                f"install the pinned source archive {source['url']} from docs/moge2.md."
+            )
+    return _REFERENCE_SOURCES
 
 
 def _images(case) -> np.ndarray:
@@ -40,17 +64,10 @@ def _images(case) -> np.ndarray:
 
 def generate_moge2_golden(case, json_path: Path, device: str) -> None:
     """Run unmodified, independently installed upstream code, never Mobius."""
+    sources = _reference_sources()
     import torch
     from moge.model.v2 import MoGeModel
 
-    provenance = json.loads(
-        importlib.metadata.distribution("moge").read_text("direct_url.json") or "{}"
-    )
-    if MOGE2_REFERENCE_REVISION not in provenance.get("url", ""):
-        raise RuntimeError(
-            "Install the immutable MoGe source archive documented in docs/moge2.md "
-            "before generating reference fixtures."
-        )
     if (case.model_id, case.revision) != (MOGE2_MODEL_ID, MOGE2_REVISION):
         raise ValueError("MoGe-2 reference generation requires the pinned checkpoint.")
     if device.startswith("cuda") and not torch.cuda.is_available():
@@ -77,6 +94,7 @@ def generate_moge2_golden(case, json_path: Path, device: str) -> None:
         "model_id": case.model_id,
         "revision": case.revision,
         "reference_revision": MOGE2_REFERENCE_REVISION,
+        "reference_sources": sources,
         "reference_device": device,
         "reference_versions": {
             name: importlib.metadata.version(name)
@@ -108,13 +126,22 @@ def run_moge2_golden(case, json_path: Path, tmp_path: Path, *, semantic: bool) -
     assert metadata["model_id"] == case.model_id == MOGE2_MODEL_ID
     assert metadata["revision"] == case.revision == MOGE2_REVISION
     assert metadata["reference_revision"] == MOGE2_REFERENCE_REVISION
+    assert metadata["reference_sources"] == _REFERENCE_SOURCES
     assert metadata["image_sha256"] == [
         hashlib.sha256((_TESTDATA / name).read_bytes()).hexdigest() for name in case.images
     ]
     array_path = json_path.with_suffix(".npz")
     assert hashlib.sha256(array_path.read_bytes()).hexdigest() == metadata["arrays_sha256"]
-    device = os.environ.get("MOBIUS_TEST_DEVICE", "cpu")
-    provider = "CUDAExecutionProvider" if device.startswith("cuda") else "CPUExecutionProvider"
+    device = os.environ.get("MOBIUS_TEST_DEVICE", "cpu").strip().lower()
+    provider = os.environ.get("MOBIUS_TEST_EP", "") or (
+        "CUDAExecutionProvider" if device.startswith("cuda") else "CPUExecutionProvider"
+    )
+    build_ep = os.environ.get("MOBIUS_TEST_BUILD_EP", "default").strip().lower()
+    if build_ep == "cuda" and device != "cuda":
+        raise ValueError(
+            "MOBIUS_TEST_BUILD_EP=cuda requires MOBIUS_TEST_DEVICE=cuda; "
+            "select a CUDA runtime as well or build a portable default graph."
+        )
     if provider not in ort.get_available_providers():
         raise RuntimeError(
             f"MoGe-2 requires the requested {provider}, but available providers are "
@@ -124,7 +151,7 @@ def run_moge2_golden(case, json_path: Path, tmp_path: Path, *, semantic: bool) -
         case.model_id,
         revision=case.revision,
         dtype="f32",
-        execution_provider=os.environ.get("MOBIUS_TEST_BUILD_EP", "default"),
+        execution_provider=build_ep,
     )
     directory = tmp_path / "moge2"
     package.save(str(directory))

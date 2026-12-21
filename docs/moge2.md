@@ -76,6 +76,8 @@ The committed reference arrays cover two distinct real images, all four raw
 outputs, and complete camera-space results both with recovered FOV and with a
 supplied 60-degree FOV. Inputs, fixture hashes, reference revisions, dependency
 versions and reference device are recorded alongside the arrays.
+Regeneration verifies the exact pinned source archive URLs for both MoGe and
+its `utils3d_moge` geometry dependency.
 
 Reference generation requires the independent upstream packages in an isolated
 environment, in addition to Mobius test dependencies:

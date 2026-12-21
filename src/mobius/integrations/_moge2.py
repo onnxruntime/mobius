@@ -181,7 +181,8 @@ def postprocess_moge2(
         focal = None if fov_x is None else span_x / math.tan(math.radians(fov_x) / 2)
         if len(target) < 2:
             # Upstream's explicit no-valid-points geometry contract.
-            focal, shift = 1.0, np.float32(0)
+            focal = 1.0 if focal is None else focal
+            shift = np.float32(0)
         else:
 
             def residual(shift, xyz=xyz, target=target, focal=focal):

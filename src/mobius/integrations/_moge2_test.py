@@ -61,6 +61,28 @@ def test_unprojected_points_preserve_predicted_xy_and_apply_metric_scale():
     np.testing.assert_array_equal(result["points"][..., 2], result["depth"])
 
 
+@pytest.mark.parametrize("valid_samples", [0, 1])
+@pytest.mark.parametrize("fov_x", [None, 60])
+def test_sparse_mask_camera_fallback(valid_samples, fov_x):
+    raw = _plane_outputs()
+    raw["mask"][:] = 0
+    raw["mask"][:, 0, 0] = valid_samples
+    result = postprocess_moge2(raw, fov_x=fov_x, apply_mask=False)
+    focal_x = (
+        np.sqrt(1 + (97 / 65) ** 2) / (2 * 97 / 65)
+        if fov_x is None
+        else 1 / (2 * np.tan(np.radians(fov_x / 2)))
+    )
+    np.testing.assert_allclose(result["intrinsics"][:, 0, 0], focal_x)
+    np.testing.assert_allclose(result["intrinsics"][:, 1, 1], focal_x * 97 / 65)
+    np.testing.assert_array_equal(
+        result["depth"], raw["points"][..., 2] * raw["metric_scale"][:, None, None]
+    )
+    np.testing.assert_allclose(
+        result["points"][:, 0, 0, 0], (0.5 / 97 - 0.5) / focal_x * result["depth"][:, 0, 0]
+    )
+
+
 @pytest.mark.parametrize("fov", [0, 180, np.nan])
 def test_reject_invalid_fov(fov):
     with pytest.raises(ValueError, match="between 0 and 180"):
