@@ -256,6 +256,12 @@ Then add the new module to `src/mobius/_configs/per_model/__init__.py` so its
 side-effect registration runs at import time. The dispatcher filters hooks by
 the declared model_type strings, so unrelated models never see your hook.
 
+For native checkpoints, test topology embedded in the weight payload through
+the public resolver, including nested config wrappers. Normalize nested
+full/sliding RoPE aliases before shared extraction, then compare raw and trusted
+configs. Preserve upstream vision layer scales and exact positional-resize
+semantics (antialiasing, bicubic mode, and coordinate offsets).
+
 Match upstream config semantics, not just field names: preserve transformation
 order (rounding/scaling), explicit `None`, alias precedence, zero-as-disabled
 sentinels, and wrapped/unwrapped composite configs. Add focused tests for each
@@ -265,11 +271,6 @@ Preserve mapping-valued metadata (RoPE, sparse layer overrides, integer-keyed
 tables) when adapting config sections. Detect untagged native configs only from
 a distinctive complete signature; set compute dtype explicitly and test inherited
 `None` defaults rather than confusing checkpoint storage dtype with export dtype.
-For native checkpoints, test topology embedded in the weight payload through
-the public resolver, including nested config wrappers. Normalize nested
-full/sliding RoPE aliases before shared extraction, then compare raw and trusted
-configs. Preserve upstream vision layer scales and exact positional-resize
-semantics (antialiasing, bicubic mode, and coordinate offsets).
 
 ### 7. Write tests
 
