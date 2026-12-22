@@ -46,6 +46,7 @@ from mobius._configs import (
     Lfm3Config,
     LongcatFlashConfig,
     Mamba2Config,
+    Mamba3Config,
     MambaConfig,
     MiniMaxConfig,
     MllamaConfig,
@@ -2816,6 +2817,22 @@ SSM_CONFIGS: list[tuple[str, dict, bool]] = [
             "n_groups": 2,
             "conv_kernel": 4,
             "expand": 2,
+        },
+        True,
+    ),
+    # mamba3: Mamba-3 SISO (no attention) in mamba-ssm's format — requires
+    # Mamba3Config. Two B/C groups exercise the grouped heads; 4 of 8 rotary
+    # pairs exercise partial rotation.
+    (
+        "mamba3",
+        {
+            "_config_cls": Mamba3Config,
+            "num_heads": 4,
+            "head_dim": 16,
+            "state_size": 16,
+            "n_groups": 2,
+            "num_rope_angles": 4,
+            "tie_word_embeddings": True,
         },
         True,
     ),

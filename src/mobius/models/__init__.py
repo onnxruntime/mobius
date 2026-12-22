@@ -152,6 +152,7 @@ __all__ = [
     "LongcatFlashCausalLMModel",
     "MPTCausalLMModel",
     "Mamba2CausalLMModel",
+    "Mamba3CausalLMModel",
     "MambaCausalLMModel",
     "MaincoderCausalLMModel",
     "MiniMaxCausalLMModel",
@@ -405,6 +406,7 @@ from mobius.models.longcat_flash import LongcatFlashCausalLMModel
 from mobius.models.mage_vl import MageVLForConditionalGeneration
 from mobius.models.maincoder import MaincoderCausalLMModel
 from mobius.models.mamba import Mamba2CausalLMModel, MambaCausalLMModel
+from mobius.models.mamba3 import Mamba3CausalLMModel
 from mobius.models.mimi import MimiModel
 from mobius.models.minicpm import MiniCPM3CausalLMModel, MiniCPMCausalLMModel
 from mobius.models.minicpmv4_6 import MiniCPMV46ForConditionalGeneration

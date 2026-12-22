@@ -215,6 +215,7 @@ from mobius.models.layoutlmv3 import LayoutLMv3Model
 from mobius.models.llava import LLaVAModel
 from mobius.models.longcat_flash import LongcatFlashCausalLMModel
 from mobius.models.mamba import Mamba2CausalLMModel, MambaCausalLMModel
+from mobius.models.mamba3 import Mamba3CausalLMModel
 from mobius.models.minicpm import MiniCPM3CausalLMModel, MiniCPMCausalLMModel
 from mobius.models.minicpmv4_6 import MiniCPMV46ForConditionalGeneration
 from mobius.models.minimax import MiniMaxCausalLMModel
@@ -819,10 +820,17 @@ _REGISTRATIONS: dict[str, ModelRegistration] = {
     "deepseek_vl_v2": ModelRegistration(DeepSeekOCR2CausalLMModel),
     # --- GLM-5.2 (MLA + DeepSeek Sparse Attention (DSA) + MoE) ---
     "glm_moe_dsa": ModelRegistration(GlmMoeDsaCausalLMModel, task="glm-moe-dsa"),
-    # --- SSM (Mamba / Mamba2) ---
+    # --- SSM (Mamba / Mamba2 / Mamba-3) ---
     "falcon_mamba": ModelRegistration(MambaCausalLMModel),
     "mamba": ModelRegistration(MambaCausalLMModel),
     "mamba2": ModelRegistration(Mamba2CausalLMModel),
+    # mamba-ssm checkpoints carry no model_type; the config resolver infers
+    # "mamba3" from ssm_cfg.layer == "Mamba3".
+    "mamba3": ModelRegistration(
+        Mamba3CausalLMModel,
+        test_model_id="state-spaces/mamba3-siso-187m",
+        test_revision="6792c27c00f3bb41506db1066dcd1c51bb0f4b02",
+    ),
     # --- Hybrid SSM+Attention ---
     "bamba": ModelRegistration(BambaCausalLMModel),
     "jamba": ModelRegistration(JambaCausalLMModel),
@@ -1686,6 +1694,7 @@ _FAMILY_OVERRIDES: dict[str, str] = {
     "falcon_mamba": "falcon",
     "mamba": "mamba",
     "mamba2": "mamba",
+    "mamba3": "mamba",
     "bloom": "bloom",
     "gpt2": "gpt2",
     "gpt_neo": "gpt2",
@@ -1742,6 +1751,7 @@ _VARIANT_LABELS: dict[str, str] = {
     "phi3small": "blocksparse",
     "mamba": "ssm",
     "mamba2": "ssm",
+    "mamba3": "ssm",
     "falcon_mamba": "ssm",
     "jamba": "hybrid-ssm+attn",
     "bamba": "hybrid-mamba2+attn",
