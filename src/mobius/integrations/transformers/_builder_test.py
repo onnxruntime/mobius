@@ -15,6 +15,8 @@ import torch
 from onnxscript import nn
 
 from mobius._configs import (
+    Mamba2Config,
+    MambaConfig,
     QuantizationConfig,
     QuantizationOverride,
     QuantizedWeightFormat,
@@ -1685,3 +1687,45 @@ def test_glm_full_attention_rejects_diffusers_dispatch(monkeypatch) -> None:
         transformers_builder.build_transformers_model(
             "fake/diffusers", glm_full_attention=True
         )
+
+
+class _ReachedWeightDownloadError(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        MambaConfig(vocab_size=32, hidden_size=16, num_hidden_layers=1),
+        Mamba2Config(vocab_size=32, hidden_size=16, num_hidden_layers=1),
+    ],
+    ids=["mamba", "mamba2"],
+)
+def test_ssm_config_without_block_quant_scheme_reaches_weight_loading(
+    monkeypatch, config
+) -> None:
+    """SSM configs have no block_quant_scheme field; loading weights must not need one."""
+    assert not hasattr(config, "block_quant_scheme")
+    package = ModelPackage(
+        {"model": ir.Model(ir.Graph([], [], nodes=[], name="model"), ir_version=10)}
+    )
+    monkeypatch.setattr(
+        transformers_builder,
+        "_load_transformers_config",
+        lambda *a, **k: (SimpleNamespace(model_type=config.model_type), False),
+    )
+    monkeypatch.setattr(
+        transformers_builder,
+        "_resolve_module_class",
+        lambda *a, **k: (_DummyFp8Module, "ssm-text-generation", config.model_type),
+    )
+    monkeypatch.setattr(_config_resolver, "_config_from_hf", lambda *a, **k: config)
+    monkeypatch.setattr(transformers_builder, "build_from_module", lambda *a, **k: package)
+
+    def download(*_args, **_kwargs):
+        raise _ReachedWeightDownloadError
+
+    monkeypatch.setattr(transformers_builder, "_download_weights", download)
+
+    with pytest.raises(_ReachedWeightDownloadError):
+        transformers_builder.build_transformers_model("local-ssm", load_weights=True)

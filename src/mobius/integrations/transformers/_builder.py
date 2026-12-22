@@ -743,7 +743,8 @@ def build_transformers_model(
                 config,
                 revision=revision,
             )
-        elif config.block_quant_scheme is not None and hasattr(
+        # Only ArchitectureConfig has block_quant_scheme; SSM configs do not.
+        elif getattr(config, "block_quant_scheme", None) is not None and hasattr(
             model_module, "build_fp8_streaming_plan"
         ):
             if len(package) != 1:
