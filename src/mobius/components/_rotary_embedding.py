@@ -377,12 +377,16 @@ class YarnRope(BaseRope):
                 return 1.0
             return 0.1 * ms * math.log(scale) + 1.0
 
-        if mscale and mscale_all_dim:
-            attention_factor = float(
-                get_mscale(factor, mscale) / get_mscale(factor, mscale_all_dim)
-            )
-        else:
-            attention_factor = get_mscale(factor)
+        # An explicit ``attention_factor`` in the config takes precedence over
+        # the mscale-derived default, as in HF ``_compute_yarn_parameters``.
+        attention_factor = rope_scaling.get("attention_factor")
+        if attention_factor is None:
+            if mscale and mscale_all_dim:
+                attention_factor = float(
+                    get_mscale(factor, mscale) / get_mscale(factor, mscale_all_dim)
+                )
+            else:
+                attention_factor = get_mscale(factor)
 
         # Compute correction range for frequency interpolation
         def find_correction_dim(num_rotations):
@@ -392,8 +396,15 @@ class YarnRope(BaseRope):
                 / (2 * math.log(base))
             )
 
-        low = max(math.floor(find_correction_dim(beta_fast)), 0)
-        high = min(math.ceil(find_correction_dim(beta_slow)), dim - 1)
+        # GPT-OSS sets ``truncate: false``: the ramp bounds stay fractional
+        # instead of being rounded outward with floor/ceil (HF default: True).
+        low = find_correction_dim(beta_fast)
+        high = find_correction_dim(beta_slow)
+        if rope_scaling.get("truncate", True):
+            low = math.floor(low)
+            high = math.ceil(high)
+        low = max(low, 0)
+        high = min(high, dim - 1)
 
         # Linear ramp between interpolation and extrapolation
         # ramp=0 → extrapolation (use base freq), ramp=1 → interpolation

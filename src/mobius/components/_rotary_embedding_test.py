@@ -367,6 +367,64 @@ class TestApplyRotaryPosEmb:
         assert sin is not None
 
 
+def _hf_yarn_cos(hf_config, num_positions: int) -> np.ndarray:
+    """Reference cos cache from HuggingFace ``_compute_yarn_parameters``."""
+    torch = pytest.importorskip("torch")
+    rope_utils = pytest.importorskip("transformers.modeling_rope_utils")
+    inv_freq, attention_factor = rope_utils.ROPE_INIT_FUNCTIONS["yarn"](hf_config, "cpu")
+    angles = torch.outer(torch.arange(num_positions, dtype=torch.float32), inv_freq.float())
+    return (torch.cos(angles) * attention_factor).numpy()
+
+
+class TestYarnRopeHFParity:
+    """YarnRope cos/sin caches must match HuggingFace for real YaRN configs."""
+
+    @pytest.mark.parametrize(
+        "extra_rope_params",
+        [
+            # GPT-OSS (gpt-oss-20b / gpt-oss-120b): fractional correction range.
+            {"truncate": False},
+            # Default YaRN: floor/ceil correction range.
+            {},
+            # Explicit attention_factor overrides the mscale-derived default.
+            {"attention_factor": 1.0},
+        ],
+        ids=["truncate_false", "truncate_default", "explicit_attention_factor"],
+    )
+    def test_cos_cache_matches_hf(self, extra_rope_params):
+        from mobius._configs import ArchitectureConfig
+
+        transformers = pytest.importorskip("transformers")
+        rope_parameters = {
+            "rope_type": "yarn",
+            "rope_theta": 150000.0,
+            "factor": 32.0,
+            "beta_fast": 32.0,
+            "beta_slow": 1.0,
+            "original_max_position_embeddings": 4096,
+            **extra_rope_params,
+        }
+        hf_config = transformers.GptOssConfig(
+            hidden_size=128,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=64,
+            num_hidden_layers=2,
+            layer_types=["sliding_attention", "full_attention"],
+            max_position_embeddings=131072,
+            rope_parameters=rope_parameters,
+        )
+        config = ArchitectureConfig.from_transformers(hf_config)
+        rope = initialize_rope(config)
+        assert rope is not None
+
+        num_positions = 4096
+        cos = rope.cos_cache.const_value.numpy()[:num_positions]
+        np.testing.assert_allclose(
+            cos, _hf_yarn_cos(hf_config, num_positions), atol=1e-4, rtol=0
+        )
+
+
 class TestYarnRopeAttnScale:
     """Tests for YarnRope with llama_4_attn_scale (Ministral3)."""
 
