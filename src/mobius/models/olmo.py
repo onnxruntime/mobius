@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import copy
+
 import numpy as np
 import onnx_ir as ir
 from onnxscript import OpBuilder, nn
@@ -152,7 +154,14 @@ class OLMoCausalLMModel(CausalLMModel):
 
 
 class _PostNormTextModel(nn.Module):
-    """Text model with post-norm decoder layers (OLMo-2/OLMo-3 style)."""
+    """Text model with post-norm decoder layers (OLMo-2/OLMo-3 style).
+
+    OLMo-3 interleaves sliding-window and full-attention layers
+    (``config.layer_types``). As in HF ``Olmo3Model``, sliding-window layers
+    use a sliding-window causal mask and plain (``"default"``) RoPE; only the
+    full-attention layers use the configured RoPE scaling (YaRN for the
+    long-context OLMo-3 checkpoints).
+    """
 
     def __init__(self, config: ArchitectureConfig):
         super().__init__()
@@ -168,6 +177,17 @@ class _PostNormTextModel(nn.Module):
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.rotary_emb = initialize_rope(config)
 
+        layer_types = config.layer_types or ["full_attention"] * config.num_hidden_layers
+        self.layer_types = list(layer_types)
+        self.sliding_window = config.sliding_window
+        self.rotary_emb_local = None
+        if "sliding_attention" in self.layer_types:
+            local_config = copy.deepcopy(config)
+            local_config.rope_theta = config.rope_local_base_freq or config.rope_theta
+            local_config.rope_type = "default"
+            local_config.rope_scaling = None
+            self.rotary_emb_local = initialize_rope(local_config)
+
     def forward(
         self,
         op: OpBuilder,
@@ -181,23 +201,33 @@ class _PostNormTextModel(nn.Module):
             hidden_states = inputs_embeds
         else:
             hidden_states = self.embed_tokens(op, input_ids)
-        position_embeddings = self.rotary_emb(op, position_ids)
-
-        attention_bias = create_attention_bias(
-            op,
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            dtype=self._dtype,
-        )
+        position_embeddings = {"full_attention": self.rotary_emb(op, position_ids)}
+        attention_bias = {
+            "full_attention": create_attention_bias(
+                op,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                dtype=self._dtype,
+            )
+        }
+        if self.rotary_emb_local is not None:
+            position_embeddings["sliding_attention"] = self.rotary_emb_local(op, position_ids)
+            attention_bias["sliding_attention"] = create_attention_bias(
+                op,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                sliding_window=self.sliding_window,
+                dtype=self._dtype,
+            )
 
         present_key_values = []
         past_kvs = past_key_values or [None] * len(self.layers)
-        for layer, past_kv in zip(self.layers, past_kvs):
+        for layer, layer_type, past_kv in zip(self.layers, self.layer_types, past_kvs):
             hidden_states, present_kv = layer(
                 op,
                 hidden_states=hidden_states,
-                attention_bias=attention_bias,
-                position_embeddings=position_embeddings,
+                attention_bias=attention_bias[layer_type],
+                position_embeddings=position_embeddings[layer_type],
                 past_key_value=past_kv,
             )
             present_key_values.append(present_kv)
