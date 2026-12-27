@@ -54,6 +54,7 @@ __all__ = [
     "Ernie45MoEGGUFCausalLMModel",
     "ErnieCausalLMModel",
     "ExaOne4CausalLMModel",
+    "ExaOneCausalLMModel",
     "FalconCausalLMModel",
     "FalconH1ForCausalLM",
     "FluxTransformer2DModel",
@@ -336,6 +337,7 @@ from mobius.models.doge import DogeCausalLMModel
 from mobius.models.eagle3 import Eagle3DraftModel
 from mobius.models.ernie import ErnieCausalLMModel
 from mobius.models.esm import EsmConfig, EsmModel
+from mobius.models.exaone import ExaOneCausalLMModel
 from mobius.models.exaone4 import ExaOne4CausalLMModel
 from mobius.models.falcon import (
     BloomCausalLMModel,
